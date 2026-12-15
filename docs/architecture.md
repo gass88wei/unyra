@@ -49,10 +49,18 @@
   iframe 三条路都拦——markdown 里的链接没有 target，点下去就是一次主框架导航，不拦整个界面会被
   那个网页顶掉；判定是纯函数，见 `electron/link-core.ts` 与 `tests/linkNav.test.ts`）；
   单实例锁防止双开并发写同一份本地数据
-- **壳上的 logo**：窗口图标（任务栏 / Alt+Tab）与托盘图标都用 `public/logo.png`，
-  与应用内左上角那个是同一份文件，不另存副本。**任务栏那颗另有出处**：Windows 按
-  AppUserModelID 找带这个身份的开始菜单快捷方式、取它的图标，窗口自己的 `icon` 只在
-  没有那条快捷方式时才算数（见 `electron/app/identity.ts`）
+- **壳上的 logo**：任务栏 / Alt+Tab 与托盘图标用 `public/logo-badge.png`（圆角底板版，
+  底板默认浅色主题纸色，运行时随主题换；只给壳上这两处）；favicon、通知等其他位置仍用
+  品牌原图 `public/logo.png`。两张都是设计源 `public/logo.svg` 的光栅化结果
+  （`npm run icons` 生成，另出一份 1024² 的安装包图标）；
+  界面里那枚字标由 `src/components/Logo.tsx` 内联同一份矢量绘制，不读位图、不另存副本。
+  **颜色跟主题走**：标志里只有一个墨色（`currentColor`），四个渐变都是它的明暗衍生——
+  界面内由 `theme.css` 的 `.moji-logo` 按主题给 `--color-seal`，壳上那颗由渲染层把设计源
+  里的默认印章红换成当前强调色后重画（`lib/appIcon`；任务栏 / 托盘版同时垫主题纸色底板）。
+  **任务栏那颗另有出处**：Windows 按 AppUserModelID 找带这个身份的开始菜单快捷方式、取它的图标，
+  窗口自己的 `icon` 只在没有那条快捷方式时才算数（见 `electron/app/identity.ts`）。因此
+  `logo-badge.png` 主要保证**运行中的窗口 / Alt+Tab** 与托盘；安装版已固定到任务栏的快捷方式
+  仍可能显示安装包图标，这是 Windows 的固定项行为，不是窗口图标那条链路能改的。
 - **应用身份（AppUserModelID）**：打包版用 `com.moji.guiyi`（与 `electron-builder.yml` 的
   `appId`、安装器建的快捷方式一致），**源码运行用 `com.moji.guiyi.dev`**。分两个身份是因为
   源码运行的 exe 是 node_modules 里的 electron.exe：把开发版固定到任务栏 / 开始菜单时，
@@ -78,9 +86,10 @@
   `web.ts`（抓网页的唯一出口：只读、有上限、不碰内网）与 `web-core.ts`（地址能不能抓、算什么内容、
   按什么编码读——纯逻辑，用例在 `tests/webCore.test.ts`）、`proxy.ts`（`llm-proxy://` 转发，
   AI 请求的唯一出口）与 `proxy-core.ts`（转发目标的解析与白名单判据——纯逻辑，不 import electron，
-  因此 Node 探针跑得动）、`storage.ts`（全局设置与本机文件读写，含越界防护；`root`、关窗行为与
-  **内置插件的开关**都在这里）、`plugins.ts`（插件目录 `{root}/plugins/` 的扫描、读源码与启用清单
-  ——只递源码，执行在渲染层）、`update.ts`（自动更新的状态机：定时检查、后台下载、安装）与 `update-core.ts`（相位、轮询策略、
+  因此 Node 探针跑得动）、`storage.ts`（全局设置与本机文件读写，含越界防护；`root` 与关窗行为
+  都在这里）、`plugins.ts`（插件目录 `{root}/plugins/{uuid}/` 的扫描、入口 + 模块源码递送、封面与
+  启用清单 / `data.jsonl` / 脚手架创建——只递源码与数据，执行在渲染层）、`plugin-assets.ts`
+  （`unyra-plugin:` 只读资产协议）、`update.ts`（自动更新的状态机：定时检查、后台下载、安装）与 `update-core.ts`（相位、轮询策略、
   失败归类、更新说明整理——纯逻辑因此可在 Node 里测）、`preload.ts`（contextBridge 桥）
 - `scripts/` —— `dev.mjs`（Vite + Electron 联合启动与热重启）、`electron-compile.mjs`（esbuild 编译
   主进程）、`build-electron.mjs`（生产构建）、`release.mjs`（发布构建全流程）、
@@ -96,8 +105,8 @@
   工具（模型写一段 JS，经沙箱里的 api 编排一切），`sandboxWorker` / `sandboxRuntime.js` 负责在
   Worker 里跑这段代码并把 api 调用转回宿主，`runtime` 负责「思考 → 工具 → 观察」循环（不设轮次上限），
   `retry` 是请求失败后的两条纯判据——哪类错值得重发、等多久再发（运行时只照它行事）
-- `src/agent/persona.ts` —— 导师人格：三种模式的指令文本、共同底线、以及「这一轮要不要补一句」的
-  判据（纯函数）；人格以隐藏 user 消息进上下文，不进系统提示词。见 [agent.md](agent.md)
+- `src/agent/strategy.ts` —— 按 Agent 存的两层策略：策略类 / 具体策略、导师默认策略、旧设置迁移与
+  切换摘要；role 层进入系统提示词，work 层进入 work 系统提示词。见 [agent.md](agent.md)
 - `src/learn/` —— 学习领域：`types`（`NoteFile` 的一节点多笔记模型、`LearnTab` 页签与
   `LearningState`）/ `groups`（文档区的分组与分割：布局树、页签的移动与落点、关掉之后谁接管焦点，
   纯函数；`groups/goals` 另管**目标页签归属**——哪些页签属于哪个目标、切目标看得见哪些，
@@ -121,7 +130,8 @@
   / `avatar` 与 `background`（头像与全局背景图这两类静态资源的落盘、取用与老数据迁移——
   配置里只放地址，图片本体是磁盘上的文件，理由见 data-and-privacy.md）
 - `src/components/learn/` —— 学习页的几块界面：`LearnWorkspace`（工作区与顶栏）/
-  `ExplorerSidebar`（资源管理器）/ `OutlineView`（大纲页：目标级的思维导图）/
+  `resource-explorer/FloatingResourceExplorer`（全局浮动资源管理器：不占布局，可拖动、可缩放，弹出 / 收起都朝最近一侧滑动，带新建目标按钮，Alt+1 开关）/
+  `OutlineView`（大纲页：目标级的思维导图）/
   `outline/MindmapView`（导图本体：相机、选中、折叠、连线跳转、节点底栏的文档 tip。
   **相机的拖动与滚轮不经过 React**：手势期间只改 ref + 直接写那一层的 `style.transform`，
   松手（或滚轮停下）才提交给 state——一次 mousemove 一次 setState 会让整棵导图每秒重
@@ -160,8 +170,10 @@
   `agentFocus`（Ctrl+Q 的落点）、`native`（原生桥的类型与取用）、`localFiles`（外部文件读写的渲染层
   入口）、`route`（导航守卫）、`update`（更新状态的订阅与失败归类）、`storage`（渲染层的落盘入口与写队列）、
   `boot`（启动编排：用户 → 会话 → 该用户的数据）、`userSettings`、`markdown`、`codeHighlight`、
-  `sanitize`（消毒白名单：正文与插件共用一份）、`plugins`（**插件宿主**）、
-  `renderPlugins`（**Markdown 文档插件**这一类）、`builtinPlugins`（内置的 plot）、`annotation`、
+  `sanitize`（消毒白名单：正文与围栏共用一份）、`plugins` + `pluginApi`（**统一插件管理器**：
+  编译入口、注入 `unyra`、配置页与音视频来源注册）、
+  `documentFences`（七个内置文档围栏的唯一注册表与统一水合）、`fenceContext`（围栏上下文与转义）、
+  `componentBlock`（设计资源组件解析、注册表与预览）、`annotation`、
   `clock`、`plot` / `plotExpr`（函数图像与表达式归一化）、`exportDoc` + `export.css`、
   `nodeLink`、`annotationStyle`、`autofill`、`closeBehavior`
 - `src/ai/` —— AI 接入层，按协议分文件：`types`（公共契约）、`content`（中立的图片片段 → 各家格式）、
@@ -187,14 +199,11 @@
   教学文档一律从大纲里点进去。因此资源管理器里点目标文字 = **切目标页签组**，不再打开教学文档。
 - **组关联的文档从任何入口打开都回到它的组**（`openGroupedDoc`）：教学文档与工作区内部文件
   （项目文件，`{kind:'ws'}`，归属跟着工作区所属节点的目标走）都走这条——对应的大纲已经开着时，
-  文档落进大纲所在的那一格并置前；没开着（含整组停靠在 `parkedTabs` 里）时先开大纲把组建起来
-  （那一下同时让停靠的整组归队），再开文档——「不是从大纲打开的」那几条路因此不再开出
-  「孤零零一枚文档」。
-- **只有目标根节点的大纲是组锚**（`isAnchorOutline`）：关它 = 该目标名下还开着的页签整组
-  收进停靠场（`unloadAnchoredGroups`），再开它 = 原样归队（`openAnchorOutline`）。
-  子节点的大纲入口（「阶段大纲」）只是一枚普通页签，开关都不牵动任何一组——从前
-  「凡是 outline 都算锚」，于是关掉一枚别处的大纲会把正看着的文档一起弹走；
-  这条判据现在是开（归队）与关（卸载）两侧共用的同一个纯函数。
+  文档落进大纲所在的那一格并置前；没开着时先开大纲把组建起来，再开文档——「不是从大纲打开的」
+  那几条路因此不再开出「孤零零一枚文档」。组关闭后不保留页签缓存，旧组里的其它页签要按需重开。
+- **只有目标自己的大纲页签是组锚**（`nodeId = goalId`，旧数据兼容 `rootNodeId`）：关它 = 该目标名下还开着的页签整组
+  关闭（`unloadAnchoredGroups`），再开它 = 只重新加载大纲本身（`openAnchorOutline`），不存在组缓存。
+  子节点的大纲入口（「阶段大纲」）只是一枚普通页签，开关都不牵动任何一组。
 - **栏上只剩一枚空白页签时，新开的页签会让它消失**（`openInGroup` 的 `blankYieldsTo`）：
   判据按**栏上看得见什么**算——切目标后格子里还睡着别目标的页签，不能按物理数量判；
   正在看的那一片（分屏保底）照旧算看得见。`goalOfNode` 没传的调用方退回老判据
@@ -216,9 +225,10 @@
   显示名 / 别名），再到 `src/syntax/GrammarRegistry.ts` 的 `GRAMMAR_LOADERS` 加一行
   `() => import('@shikijs/langs/<那份语法>')`。两边不一致会被 `tests/syntax.test.ts` 当场指出；
   打包时这门语言自动成为一个独立分包，没人用到就不会被下载。
-- **加一种文档语法**：写一个插件即可，不必改应用的代码——认领围栏语言、给 `render`（同步产出 HTML）、
-  需要画图的再给 `hydrate`。内置的走 `src/lib/builtinPlugins.ts`，用户装的丢进 `{root}/plugins/`
-  并在设置里启用（见 [rendering.md](rendering.md)）。
+- **加一种文档视觉组件**：先看 `src/lib/componentBlock/registry.ts` 的 15 个内置组件能否覆盖；
+  新的领域视觉优先做成组件（带 `payload` 与 `example`），让 Agent 用 `api.design.component.*` 查询。
+  围栏集合本身是固定的七个（见 `src/lib/documentFences.ts`），不再接受外部插件扩展。
+  旧围栏语法继续解析渲染，仅作历史文档兼容。
 - **加一个沙箱 api**：四处要一起改——实现在 `src/agent/sandbox/api.ts` 的 `buildApi`
   （各组 `*Ops` 的实现住在 `src/learn/ops/`）、名单在 `src/agent/sandboxWorker.ts` 的 `API_NAMES`
   （不登记的话 Worker 侧不存在这个名字）、用法写进 `src/learn/ai/executeGuide.ts` 的 `EXECUTE_GUIDE`

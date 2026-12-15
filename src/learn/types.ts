@@ -14,23 +14,24 @@ export type {
   DocKind,
   NodeDocs,
   NoteFile,
+  NoteFormat,
   SuperDocFile,
-  DetachedPool,
   OutlineEntry,
   OutlineDoc,
-  OutlineEntity,
   MethodEntry,
   MethodStore,
   AnnotationKind,
   AnnotationStyle,
+  AnnotationRect,
+  AnnotationAnchor,
   Annotation,
+  AnnotationTurn,
   DocNotepadItem,
   AiqaChatMessage,
   AiqaChatSession,
-  KnowledgeNode,
-  DependencyEdge,
   LearningGoal,
 } from './types/node'
+export type { KnowledgeNode } from './v4/viewTypes'
 export {
   DOC_KINDS,
   DOC_LABEL,
@@ -64,28 +65,19 @@ export type {
   FileNodeEntity,
 } from './types/media'
 
-/* ---------- 随笔（types/essay） ---------- */
-export type {
-  EssayEntry,
-  EssayStore,
-  EssayCommitChange,
-  EssayCommit,
-  EssayCommitStore,
-  EssayDockState,
-  EssayDockRect,
-  DockNoteItem,
-} from './types/essay'
-
 /* ---------- 记忆（types/memory） ---------- */
-export type { MemoryType, MemoryItem, MemoryStore } from './types/memory'
+export type { MemoryType, MemoryItem, MemoryStore, PersonalMemory } from './types/memory'
 
 /* ---------- 工作流（types/workflow） ---------- */
 export type { WorkflowEntry, WorkflowBook } from './types/workflow'
 
 /* ---------- 顶层 store / 滚动 / 临时变量（types/store） ---------- */
 export type { LearnStore, DocScroll, TmpEntry, TmpStore } from './types/store'
+export type { GoalKnowledgeItem } from './types/knowledge'
 
 /* ---------- 取值 / 兜底小工具（types/utils） ---------- */
 export { notesOf, docOf, superDocsOf, outlineOf } from './types/utils'
 
 export type { Conversation } from '../agent/types'
+
+

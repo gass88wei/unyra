@@ -3,16 +3,18 @@ import { describe, it, expect, vi } from 'vitest'
 import React, { act, createRef } from 'react'
 import { createRoot } from 'react-dom/client'
 import { SelectionMenuPopup, type SelectionMenu } from '../src/components/learn/note/selectionMenu'
-import { addAnnotation, removeAnnotation } from '../src/learn/graph/annotations'
-import type { LearnStore } from '../src/learn/types'
+import { addAnnotation, removeAnnotation } from '../src/learn/v4/viewSessions'
+import { docNode, makeV4Store } from './v4/storeFixture'
 
 ;(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true
 
 describe('SelectionMenuPopup mark action & annotation persistence', () => {
   const dummyMenu: SelectionMenu = {
-    x: 100,
     anchorTop: 50,
     anchorBottom: 80,
+    anchorLeft: 100,
+    caretX: 100,
+    caretY: 60,
     text: '高亮测试文本',
     term: '高亮测试文本',
     occurrence: 0,
@@ -21,10 +23,10 @@ describe('SelectionMenuPopup mark action & annotation persistence', () => {
     hasMark: false,
   }
 
-  it('renders mark action button with hotkey 5', () => {
+  it('renders mark action button with hotkey 3', () => {
     const runAction = vi.fn()
     const menuRef = createRef<HTMLDivElement>()
-    const inputRef = createRef<HTMLInputElement>()
+    const noteRef = createRef<HTMLTextAreaElement>()
     const container = document.createElement('div')
     document.body.appendChild(container)
     const root = createRoot(container)
@@ -35,22 +37,25 @@ describe('SelectionMenuPopup mark action & annotation persistence', () => {
           menu: dummyMenu,
           pending: false,
           menuRef,
-          inputRef,
-          asking: false,
-          question: '',
-          setQuestion: () => {},
-          setAsking: () => {},
+          noteRef,
+          noting: false,
+          note: '',
+          setNote: () => {},
+          setNoting: () => {},
+          onSaveNote: () => true,
           menuClosing: false,
           runAction,
-          submitAsk: () => {},
+          onClose: () => {},
         })
       )
     })
 
-    const markBtn = container.querySelector('button[data-hotkey="5"]') as HTMLButtonElement | null
+    const markBtn = container.querySelector('button[data-hotkey="3"]') as HTMLButtonElement | null
     expect(markBtn).not.toBeNull()
     expect(markBtn!.textContent).toContain('标记')
-    expect(markBtn!.textContent).toContain('5')
+    // 数字键不再画在按钮里，只留在 title 中（与 PDF 菜单同一长相）
+    expect(markBtn!.textContent).not.toContain('3')
+    expect(markBtn!.title).toContain('3')
 
     act(() => {
       markBtn!.click()
@@ -66,7 +71,7 @@ describe('SelectionMenuPopup mark action & annotation persistence', () => {
   it('renders "取消标记" when hasMark is true', () => {
     const runAction = vi.fn()
     const menuRef = createRef<HTMLDivElement>()
-    const inputRef = createRef<HTMLInputElement>()
+    const noteRef = createRef<HTMLTextAreaElement>()
     const container = document.createElement('div')
     document.body.appendChild(container)
     const root = createRoot(container)
@@ -77,19 +82,20 @@ describe('SelectionMenuPopup mark action & annotation persistence', () => {
           menu: { ...dummyMenu, hasMark: true },
           pending: false,
           menuRef,
-          inputRef,
-          asking: false,
-          question: '',
-          setQuestion: () => {},
-          setAsking: () => {},
+          noteRef,
+          noting: false,
+          note: '',
+          setNote: () => {},
+          setNoting: () => {},
+          onSaveNote: () => true,
           menuClosing: false,
           runAction,
-          submitAsk: () => {},
+          onClose: () => {},
         })
       )
     })
 
-    const unmarkBtn = container.querySelector('button[data-hotkey="5"]') as HTMLButtonElement | null
+    const unmarkBtn = container.querySelector('button[data-hotkey="3"]') as HTMLButtonElement | null
     expect(unmarkBtn).not.toBeNull()
     expect(unmarkBtn!.textContent).toContain('取消标记')
 
@@ -104,42 +110,72 @@ describe('SelectionMenuPopup mark action & annotation persistence', () => {
     container.remove()
   })
 
+  it('renders inline note editor when noting, saves without opening a dialog', () => {
+    const onSaveNote = vi.fn(() => true)
+    const menuRef = createRef<HTMLDivElement>()
+    const noteRef = createRef<HTMLTextAreaElement>()
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+
+    act(() => {
+      root.render(
+        React.createElement(SelectionMenuPopup, {
+          menu: dummyMenu,
+          pending: false,
+          menuRef,
+          noteRef,
+          noting: true,
+          note: '测试注解',
+          setNote: () => {},
+          setNoting: () => {},
+          onSaveNote,
+          menuClosing: false,
+          runAction: () => {},
+          onClose: () => {},
+        })
+      )
+    })
+
+    const save = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === '保存')!
+    expect(save).toBeDefined()
+    expect(container.querySelector('textarea')).not.toBeNull()
+    act(() => {
+      save.click()
+    })
+    expect(onSaveNote).toHaveBeenCalledWith('测试注解')
+
+    act(() => {
+      root.unmount()
+    })
+    container.remove()
+  })
+
   it('allows adding empty body annotation for mark note and removing it without stacking', () => {
-    const initialStore: LearnStore = {
-      nodes: [
-        {
-          id: 'n1',
-          title: '测试节点',
-          key: '测试节点',
-          description: '',
-          docs: { teaching: '高亮测试文本' },
-          notes: [],
-          annotations: [],
-          status: 'learning',
-          origin: 'user',
-          goalId: 'g1',
-          createdAt: 1000,
-          updatedAt: 1000,
-        },
-      ],
-      goals: [],
-      docScroll: {},
-      schedule: {},
-      favorites: [],
-    } as any
+    const initialStore = makeV4Store([docNode('n1', '测试节点', 'g1', '高亮测试文本')], [])
 
     // 1. 添加标记
-    const updated = addAnnotation(initialStore, 'n1', '高亮测试文本', '', 'note', undefined, 0)
-    let node = updated.nodes.find((n) => n.id === 'n1')
+    const updated = addAnnotation(initialStore, 'n1', {
+      term: '高亮测试文本',
+      body: '',
+      kind: 'note',
+      anchor: { type: 'doc', start: 0, end: 6, quote: '高亮测试文本' },
+    })
+    let node = updated.nodes.n1
     expect(node).toBeDefined()
-    expect(node!.annotations.length).toBe(1)
-    expect(node!.annotations[0].term).toBe('高亮测试文本')
-    expect(node!.annotations[0].body).toBe('')
-    expect(node!.annotations[0].kind).toBe('note')
+    const annotations = (node.data as { annotations: { id?: string; term: string; body: string; kind: string }[] }).annotations
+    expect(annotations.length).toBe(1)
+    expect(annotations[0].term).toBe('高亮测试文本')
+    expect(annotations[0].body).toBe('')
+    expect(annotations[0].kind).toBe('note')
+    expect(annotations[0].id).toBeTruthy()
 
-    // 2. 取消标记
-    const cancelled = removeAnnotation(updated, 'n1', '高亮测试文本')
-    node = cancelled.nodes.find((n) => n.id === 'n1')
-    expect(node!.annotations.length).toBe(0)
+    // 2. 取消标记：按 id 精确删除，不再按词条猜
+    const cancelled = removeAnnotation(updated, 'n1', annotations[0].id!)
+    node = cancelled.nodes.n1
+    expect(((node.data as { annotations: unknown[] }).annotations).length).toBe(0)
   })
 })
+
+
+

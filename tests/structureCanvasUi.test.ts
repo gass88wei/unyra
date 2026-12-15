@@ -5,44 +5,29 @@ import { createRoot } from 'react-dom/client'
 import { StructureCanvas } from '../src/components/learn/structure/StructureCanvas'
 import { emptyLearnStore } from '../src/learn/store/empty'
 import type { LearnStore } from '../src/learn/types'
+import { docNode } from './v4/storeFixture'
 
 ;(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true
 
 function createTestStore(): LearnStore {
-  const base = emptyLearnStore()
   return {
-    ...base,
-    goals: [{ id: 'g1', rootNodeId: 'node-root', question: '高数', createdAt: 1, updatedAt: 1 }],
-    nodes: [
-      {
-        id: 'node-root',
-        title: '第 0 站 · 工具箱重启：函数、三角与代数变形 先说个我自己的一段很长很长很长的标题',
-        key: 'g1_root',
-        description: '',
-        docs: { teaching: '# 正文' },
-        notes: [],
-        annotations: [],
-        status: 'learning',
-        origin: 'user',
-        goalId: 'g1',
-        createdAt: 1,
-        updatedAt: 1,
-        outline: {
-          intro: '',
-          children: [
-            {
-              key: 'slot_1',
-              title: '函数与定义域：先问「哪儿不舒服」一段超长超长超长目标项',
-              summary: '',
-            },
-          ],
-          updatedAt: 1,
-        },
+    ...emptyLearnStore(),
+    goals: [{ id: 'g1', title: '高数', rootNodeId: 'node-root', question: '高数', createdAt: 1, updatedAt: 1 }],
+    nodes: {
+      'node-root': docNode(
+        'node-root',
+        '第 0 站 · 工具箱重启：函数、三角与代数变形 先说个我自己的一段很长很长很长的标题',
+        'g1',
+        '# 正文',
+      ),
+      'o:node-root': {
+        id: 'o:node-root', goalId: 'g1', kind: 'outline', title: '高数大纲', createdAt: 1, updatedAt: 1,
+        data: { intro: '', children: [{ key: 'slot_1', title: '函数与定义域：先问「哪儿不舒服」一段超长超长超长目标项', summary: '' }] },
       },
-    ],
+    },
+    edges: [{ from: 'node-root', to: 'o:node-root', createdAt: 1 }],
   }
 }
-
 describe('StructureCanvas 节点宇宙 UI 优化测试', () => {
   it('节点列表卡移到顶部居中水平排列，只显示图标，悬停向下弹出 tip 显示类型', () => {
     const container = document.createElement('div')
@@ -74,7 +59,8 @@ describe('StructureCanvas 节点宇宙 UI 优化测试', () => {
 
     // 2. 验证各个项目只显示图标，不显示常驻的类型 label，而是在 hover tip 中向下弹出
     const items = palette?.querySelectorAll('[data-palette-kind]')
-    expect(items?.length).toBe(8)
+    // 现在有 10 项（含最后的「网页」：拖出来是一张待绑定地址的网页卡）
+    expect(items?.length).toBe(10)
 
     items?.forEach((item) => {
       // 包含图标
@@ -89,6 +75,43 @@ describe('StructureCanvas 节点宇宙 UI 优化测试', () => {
       expect(tip?.className).toContain('group-hover/palette-item:opacity-100')
       expect(tip?.textContent?.trim().length).toBeGreaterThan(0)
     })
+
+    act(() => {
+      root.unmount()
+    })
+    container.remove()
+  })
+
+  it('新节点在卡片右上角显示 NEW，按下卡片后回传清除', () => {
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    const store = createTestStore()
+    store.nodes['node-root'] = { ...store.nodes['node-root'], isNew: true }
+    const onMarkNodeSeen = vi.fn()
+
+    act(() => {
+      root.render(
+        React.createElement(StructureCanvas, {
+          store,
+          goalId: 'g1',
+          onChange: vi.fn(),
+          docs: {} as any,
+          exams: {} as any,
+          onMarkNodeSeen,
+        }),
+      )
+    })
+
+    const badge = container.querySelector('.topo-new-badge')
+    expect(badge?.textContent).toBe('NEW')
+
+    const card = badge?.closest('.topo-card') as HTMLElement | null
+    expect(card).toBeTruthy()
+    act(() => {
+      card?.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+    })
+    expect(onMarkNodeSeen).toHaveBeenCalledWith('node-root')
 
     act(() => {
       root.unmount()
@@ -300,3 +323,4 @@ describe('StructureCanvas 节点宇宙 UI 优化测试', () => {
     container.remove()
   })
 })
+

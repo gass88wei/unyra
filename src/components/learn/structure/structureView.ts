@@ -36,8 +36,9 @@ export type {
 } from './structureView/viewModel'
 
 export {
-  KIND_TONE,
-  KIND_BADGE,
+  toneOf,
+  badgeOf,
+  toneVarOf,
   SLOT_ACCENT,
   EDGE_ANCHOR_Y,
   slotAnchorY,
@@ -60,3 +61,4 @@ export {
   edgeDotAt,
   type Point,
 } from './structureView/geometry'
+

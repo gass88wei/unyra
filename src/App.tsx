@@ -2,9 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { createDefaultProvider, loadAiSettings, saveAiSettings } from './ai/settings'
 import LearnWorkspace from './components/learn/LearnWorkspace'
 import Toast, { type ToastData } from './components/Toast'
-import KeyCast from './components/KeyCast'
 import CloseDialog from './components/CloseDialog'
-import UserDialog from './components/user/UserDialog'
 import LoginPage from './components/user/LoginPage'
 import UpdateDialog from './components/update/UpdateDialog'
 import NoticeDialog from './components/notice/NoticeDialog'
@@ -14,6 +12,7 @@ import { bootstrapNotice, startNoticePolling } from './lib/notice'
 import { startupMark } from './lib/startupTrace'
 import { userRepo } from './user/api'
 import { removeUser, updateUser } from './user/store'
+import { displayName } from './user/profile'
 import { signIn as sessionSignIn, signOut as sessionSignOut, type Session } from './user/session'
 import { guardRoute, type Route } from './lib/route'
 import type { User, UserProfile } from './user/types'
@@ -27,6 +26,13 @@ import {
 import { getLocale, setLocaleBridge, t, useLocale } from './i18n'
 import GlobalBackground from './components/background/GlobalBackground'
 import { isDarkTheme, useAppearance } from './lib/appearance'
+import GlobalVimCommandBar from './components/learn/workspace/GlobalVimCommandBar'
+import { GroupMentionPushHost } from './components/learn/workspace/GroupMentionPushHost'
+import CalculatorWindow from './components/tools/calculator/CalculatorWindow'
+import { setPluginToastHost } from './lib/pluginHost'
+import { emitPluginEvent, markPluginAppReady } from './lib/pluginEvents'
+import { pluginTheme } from './lib/pluginTheme'
+import PluginDialogHost from './components/plugins/PluginDialogHost'
 
 /**
  * 启动结果（用户列表 + 会话）由 main.tsx 读盘后传进来：
@@ -44,7 +50,6 @@ export default function App({ boot }: Props) {
   // 这样即便某处忘了走 navigate，未登录也绝不可能落到受保护的页面。
   const [wanted, setWanted] = useState<Route>('learn')
   const route = guardRoute(signedIn, wanted)
-  const [userOpen, setUserOpen] = useState(false)
   /**
    * 更新确认弹窗。状态很薄：开不开这一件事，其余（有没有新版本、下没下完）
    * 都由主进程推过来的更新状态说了算（见 lib/update）——这里再存一份迟早会不一致。
@@ -73,9 +78,10 @@ export default function App({ boot }: Props) {
   // 菜单与原生对话框说不了 React 的语言（见 electron/i18n）。桥断了就断：尽力而为。
   useLocale()
   useEffect(() => {
-    const native = window as unknown as { mojiNative?: { setUiLocale?: (l: string) => void } }
-    setLocaleBridge((l) => native.mojiNative?.setUiLocale?.(l))
-    native.mojiNative?.setUiLocale?.(getLocale())
+    const native = window as unknown as { unyraNative?: { setUiLocale?: (l: string) => void }; mojiNative?: { setUiLocale?: (l: string) => void } }
+    const nativeBridge = native.unyraNative ?? native.mojiNative
+    setLocaleBridge((l) => nativeBridge?.setUiLocale?.(l))
+    nativeBridge?.setUiLocale?.(getLocale())
     return () => setLocaleBridge(null)
   }, [])
 
@@ -157,6 +163,16 @@ export default function App({ boot }: Props) {
     toastTimer.current = window.setTimeout(() => setToast(null), action ? 5000 : 2400)
   }, [])
 
+  // 插件的 ui.toast 落到这里：插件 API 在装载期就构造好了，只有 React 树知道
+  // 当前这个 Toast 实例在哪。卸载时清空，避免热更新后还指着旧组件。
+  useEffect(() => setPluginToastHost(showToast), [showToast])
+
+  // 插件只读事件：宿主就绪与主题切换都从这里广播，插件只能订阅。
+  useEffect(() => {
+    markPluginAppReady()
+    return pluginTheme().subscribe(() => emitPluginEvent('theme:change', { mode: pluginTheme().mode }))
+  }, [])
+
   /* ---------- 用户 ---------- */
 
   const handleCreateUser = useCallback(async (profile?: Partial<UserProfile>, apiKey?: string) => {
@@ -213,7 +229,6 @@ export default function App({ boot }: Props) {
     setSession(s)
     setActiveUserId(s.userId)
     setUserEpoch((n) => n + 1)
-    setUserOpen(false)
     setWanted('learn')
   }, [])
 
@@ -223,7 +238,6 @@ export default function App({ boot }: Props) {
     await enterUserScope(null)
     setSession(null)
     setActiveUserId(null)
-    setUserOpen(false)
     // 主动登出应回到干净的登录页，而不是被守卫拦下的样子
     setWanted('login')
   }, [])
@@ -239,7 +253,6 @@ export default function App({ boot }: Props) {
     setSession(res.boot.session)
     setActiveUserId(res.boot.session?.userId ?? null)
     setUserEpoch((n) => n + 1)
-    setUserOpen(false)
     setWanted(res.boot.session ? 'learn' : 'login')
     return res
   }, [])
@@ -262,7 +275,6 @@ export default function App({ boot }: Props) {
         {noticeOpen && <NoticeDialog onClose={() => setNoticeOpen(false)} />}
       {lanOpen && <LanConnectDialog open={lanOpen} onClose={() => setLanOpen(false)} onToast={showToast} />}
         <Toast toast={toast} onHide={() => setToast(null)} />
-        <KeyCast />
       </div>
     )
   }
@@ -274,34 +286,33 @@ export default function App({ boot }: Props) {
         // 换用户时重挂载：学习数据按作用域从本地重新载入
         key={`user-${userEpoch}`}
         user={activeUserRecord}
+        users={users}
+        onSelectUser={handleSignIn}
+        onCreateUser={handleCreateUser}
+        onUpdateUser={handleUpdateUser}
+        onDeleteUser={handleDeleteUser}
         onRootChanged={handleRootChanged}
-        onOpenUser={() => setUserOpen(true)}
         onSignOut={handleSignOut}
         onToast={showToast}
         onOpenUpdate={() => setUpdateOpen(true)}
         onOpenNotice={() => setNoticeOpen(true)}
         onOpenLan={() => setLanOpen(true)}
       />
+      {/* 群消息里 agent @用户：全局顶部推送，点击跳对应目标的智能体群聊 */}
+      <GroupMentionPushHost
+        userName={activeUserRecord ? displayName(activeUserRecord.profile, t('用户')) : undefined}
+      />
       {updateOpen && <UpdateDialog onClose={() => setUpdateOpen(false)} />}
       {noticeOpen && <NoticeDialog onClose={() => setNoticeOpen(false)} />}
       {lanOpen && <LanConnectDialog open={lanOpen} onClose={() => setLanOpen(false)} onToast={showToast} />}
-      {userOpen && activeUserRecord && (
-        <UserDialog
-          users={users}
-          activeUserId={activeUserId}
-          onClose={() => setUserOpen(false)}
-          onSelect={handleSignIn}
-          onCreate={handleCreateUser}
-          onUpdate={handleUpdateUser}
-          onDelete={handleDeleteUser}
-          onSignOut={handleSignOut}
-          onToast={showToast}
-        />
-      )}
       {closeAsk && <CloseDialog onDecide={handleCloseDecision} />}
       <Toast toast={toast} onHide={() => setToast(null)} />
-      {/* 教学模式下的按键浮层：跟着外观开关走，四个路由分支都挂着（见 KeyCast） */}
-      <KeyCast />
+      {/* 插件 ui.confirm / ui.prompt 的宿主；队列串行，避免多个插件互相盖框 */}
+      <PluginDialogHost />
+      {/* 全局 Vim 冒号命令行 (Shift+:) */}
+      <GlobalVimCommandBar />
+      {/* 独立可拖拽多功能计算器悬浮窗 */}
+      <CalculatorWindow />
     </>
   )
 }

@@ -1,3 +1,4 @@
+import { AGENT_VOICES, LEGACY_VOICE_ALIAS, type AgentVoice } from '../agent/agentProfile'
 import type { ContextSummary, Conversation, ConversationMessage } from '../agent/types'
 import { t } from '../i18n'
 
@@ -22,6 +23,69 @@ import { t } from '../i18n'
  *    与 \`text\`（正文摘要）。任务细节是压缩里最容易丢、也最要命的部分，所以它单独一个字段、
  *    拼进上下文时排在正文前面（见 summaryBlock）。
  */
+
+/**
+ * 手动「压缩」发给 agent 的系统指令（原文固定，不能改写）。
+ *
+ * 与 api.compact 的自动压缩不同：这一轮**不给工具**，模型只输出一份纯正文快照；
+ * 宿主再把快照原样存成 summary，之前的消息全部失活。见 applySnapshotCompression。
+ */
+export const CONTEXT_COMPRESSION_COMMAND = [
+  '[SYSTEM COMMAND: CONTEXT COMPRESSION]',
+  '请将以上所有对话历史压缩为一份高密度的“任务状态快照”，用于替换当前历史并无缝继续后续工作。',
+  '',
+  '### 严格约束',
+  '1. **输出方式**：直接将快照作为**纯正文内容**输出。严禁调用任何工具，严禁在最外层包裹代码块（如 ```markdown），严禁输出任何开场白、结束语、解释或思考过程。',
+  '2. **长度上限**：严格控制在 1500～2000 tokens 以内，使用极简要点，禁止流水账。',
+  '3. **只留指针，不抄原文**：禁止粘贴大段代码、完整工具日志或长文本；只保留文件路径、行号、函数/类名、关键配置项或数据 ID。',
+  '4. **事实零失真**：所有路径、命令、报错码、用户硬性要求必须原样保留，严禁脑补或模糊概括。',
+  '',
+  '### 输出格式（严格按以下 5 节直接输出正文，无内容写“无”）',
+  '',
+  '## 1. 核心目标与硬性约束',
+  '- 最终目标：',
+  '- 用户明确要求/禁止事项：',
+  '',
+  '## 2. 已完成且已验证的进展',
+  '- [产出物/修改点] -> [验证结果]（例：`src/auth.ts:45` 修复了 token 过期判断，单测通过）',
+  '',
+  '### 3. 失败尝试与避坑记录（防死循环）',
+  '- [尝试方案] -> [失败原因/关键报错]',
+  '',
+  '## 4. 关键上下文索引（Active Pointers）',
+  '- 后续仍需引用的核心文件、关键符号、环境变量或数据 ID，附 1 句作用说明。',
+  '',
+  '## 5. 当前断点与下一步动作',
+  '- 压缩完成后立刻要执行的具体操作（明确到工具、文件或步骤）。',
+].join('\n')
+
+/**
+ * 手动压缩的输出直接成为摘要，而不是让模型再调一次 api.compact。
+ * 太短的输出拒收（否则前文就真的没了）；成功时把**所有**消息标成失活，
+ * 连这一轮的隐藏指令与快照回复也折叠掉，摘要就是唯一的上下文。
+ */
+export function applySnapshotCompression(
+  conv: Conversation,
+  snapshot: string,
+  now = Date.now(),
+): Conversation | null {
+  const text = snapshot.trim()
+  if (text.length < MIN_SUMMARY_CHARS) return null
+  const live = activeMessages(conv.messages)
+  const summary: ContextSummary = {
+    at: now,
+    text: text.slice(0, MAX_SUMMARY_CHARS),
+    // 5 节快照里的未完成事项已经写在第 3 节正文里，不再拆一份 tasks
+    tasks: [],
+    messages: live.length,
+    chars: live.reduce((sum, message) => sum + messageChars(message), 0),
+  }
+  return {
+    ...conv,
+    summary,
+    messages: conv.messages.map((message) => (message.retired ? message : { ...message, retired: true })),
+  }
+}
 
 /** 摘要至少这么长才算数：几十个字的「摘要」只说明它没干这件事 */
 export const MIN_SUMMARY_CHARS = 80
@@ -58,6 +122,16 @@ export function activeMessages(messages: ConversationMessage[]): ConversationMes
 export function shouldCompact(activeCount: number, ratio: number, threshold: number): boolean {
   return ratio >= threshold && activeCount >= MIN_ACTIVE_MESSAGES
 }
+
+/**
+ * 自动压缩的阈值：上下文占用（input tokens ÷ 窗口）超过它就先压一轮。
+ *
+ * 固定 0.7，不做成设置项——没人会去调它，而调错的代价是长会话直接顶着窗口报错。
+ * 为什么不等到 0.9：一轮里模型要来回好几跳，每一跳的输入都比上一跳大（工具结果要回填），
+ * 压到只剩 10% 的余量时，最后那一跳很容易顶着窗口报错；而且**压缩本身**也要花一轮工作流。
+ * 留三成余量，够把这一轮跑完。
+ */
+export const AUTO_COMPACT_THRESHOLD = 0.7
 
 /**
  * api.compact 的入参校验与摘要成形。
@@ -140,7 +214,49 @@ export function compactLabel(s: ContextSummary): string {
  * 不做全字段校验——对话消息的形状由写入方保证（这是项目里既有的约定，见 files.ts）。
  * 老的 ContextSummary 没有 tasks / pending：折算之后一律当作「已应用」。
  */
+/* ---------- role 字段的载入修复 ---------- */
+
+/** 确定性会话 id 里自带的 role 段（cv:<role>:<goalId>，见 learn/roleWork/roles） */
+const CV_VOICE_RE = /^cv:([a-z]+):/
+
+/** 承接 role 固化提示词里的角色行：中间版本漏标 voice 的老会话据此修一次 */
+const VOICE_ROLE_MARKERS: ReadonlyArray<readonly [RegExp, AgentVoice]> = [
+  [/的命题官（examiner）：专精试卷命题/, 'examiner'],
+  // 判卷官已并入命题官：老会话的固化提示词签名映射到承接者
+  [/的判卷官（grader）：专精判分/, 'examiner'],
+  // 调研员 / 维修员 2026-12-04 并入导师：老会话的固化提示词签名映射到承接者
+  [/的资料员（researcher）：专精联网调研/, 'tutor'],
+  [/的调研角色（researcher）：专精联网调研/, 'tutor'],
+  [/的内容修复角色（fixer）：专精函数图像语法修复/, 'tutor'],
+]
+
+function voiceFromId(id: string): AgentVoice | undefined {
+  const seg = CV_VOICE_RE.exec(id)?.[1]
+  if (!seg) return undefined
+  if ((AGENT_VOICES as readonly string[]).includes(seg)) return seg as AgentVoice
+  return LEGACY_VOICE_ALIAS[seg]  // 已退役声部（grader / researcher / fixer）映射到承接者
+}
+
+/**
+ * 漏标 voice 的会话在载入时就地修复（幂等）：确定性 id 自带的 role 段最可信（它就是
+ * role 会话的地址），其次是固化系统提示词里的角色行（中间版本创建的 uuid 会话）。
+ * 不修的后果：承接会话被归进导师桶，用户的对话以导师身份进入一段命题官提示词的
+ * 会话——界面身份与模型身份分裂（2026-11-21 真机踩过）。
+ */
+function healConversationVoice(raw: Conversation): Conversation {
+  if (raw.voice) return raw
+  const byId = voiceFromId(raw.id)
+  if (byId) return { ...raw, voice: byId }
+  const prompt = raw.systemPrompt ?? ''
+  for (const [marker, voice] of VOICE_ROLE_MARKERS) {
+    if (marker.test(prompt)) return { ...raw, voice }
+  }
+  return raw
+}
+
 export function migrateConversation(raw: Conversation): Conversation {
+  const healed = healConversationVoice(raw)
+  if (healed !== raw) return healed
   const s = raw.summary as unknown
   if (!s || typeof s !== 'object') return raw
   const old = s as Record<string, unknown>

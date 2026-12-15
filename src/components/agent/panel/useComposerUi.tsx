@@ -8,9 +8,8 @@
 
 import { useState, type ReactNode } from 'react'
 import type { AskAnswers, AskFormPayload } from '../../../agent/tools'
-import type { Conversation, MessageUsage, PendingImage } from '../../../agent/types'
+import type { PendingImage } from '../../../agent/types'
 import type { QueuedMessage } from '../../../learn/agentQueue'
-import type { ReasoningEffort } from '../../../ai/types'
 import { Composer } from './Composer'
 import type { ComposerApi } from './useComposer'
 import { usePlusMenu, type PlusMenuApi } from './usePlusMenu'
@@ -20,6 +19,8 @@ import { CHIP_MIME, parseChipJson } from '../../../lib/chipSyntax'
 export interface ComposerUiProps {
   composer: ComposerApi
   running: boolean
+  /** 锁住输入区（不可交流声部的工作会话）：原样透传给 Composer */
+  locked?: boolean
   hasKey: boolean
   /** 当前提供商的显示名，仅用于「未配置」提示 */
   providerLabel: string
@@ -34,36 +35,21 @@ export interface ComposerUiProps {
   ask: { id: string; form: AskFormPayload } | null
   onAskSubmit: (answers: AskAnswers) => void
   onAskCancel: () => void
-  /** 这个对话里所有回复的 token 账：圆环据此汇总 */
-  usages: MessageUsage[]
   onModelChanged: () => void
   onStop: () => void
-  onNewConversation: () => void
-  conversations: Conversation[]
-  conversation: Conversation | null
-  onSelectConversation: (id: string) => void
-  onDeleteConversation: (id: string) => void
-  /** 斜杠 /superlab：跑内置工作流「超级实验室」（更多菜单不收它，斜杠命令还在） */
-  onSuperLab: () => void
-  onCompact: () => void
-  compacting: boolean
-  /** 自动压缩阈值（0~1），菜单项上如实说明「到多少会自己压」 */
-  compactThreshold: number
-  onOpenAgentSettings: () => void
-  /** 自由聊天（固定页签）：菜单与状态行的导师域功能全部收起 */
-  free?: boolean
-  /** 斜杠 /exam：跑内置工作流「出卷」 */
-  onExam: () => void
-  /** 全局推理等级与它的入口（斜杠 /effort） */
-  effort: ReasoningEffort
-  onSetEffort: (e: ReasoningEffort) => void
   /** 点开输入框里的缩略图看大图 */
   onOpenPreview: (image: PendingImage) => void
-  /** 子会话模式（见 Composer.subMode 的说明）：面板正看着一个子代理会话 */
-  subMode?: { name: string; running: boolean }
-  /** 子代理会话入口（按钮 + 弹出列表），插在模型选择器左侧 */
-  subAgentSlot?: ReactNode
-  /** 写作策略入口（导师人格 + 文档格式）：插在子代理按钮的右侧，与提供商切换同一排 */
+  /** 「更多 → 压缩」：把当前对话压成任务状态快照 */
+  onCompact: () => void
+  /** agent / work 忙时压缩入口置灰 */
+  compactDisabled?: boolean
+  /** 正在压缩 */
+  compacting?: boolean
+  /** work 模式（见 Composer.workMode 的说明）：面板正看着一个 work 会话 */
+  workMode?: { name: string; running: boolean }
+  /** work 会话入口（按钮 + 弹出列表），插在模型选择器左侧 */
+  workSlot?: ReactNode
+  /** 当前 Agent 的 role / work 策略入口：插在模型选择器右侧，与语音同一排 */
   strategySlot?: ReactNode
   /** 这枚面板是不是眼前的页签（原样透传给 Composer：隐藏面板不登记 chip 落点） */
   active?: boolean
@@ -72,43 +58,17 @@ export interface ComposerUiProps {
 }
 
 export function ComposerUi(props: ComposerUiProps): ReactNode {
-  const {
-    composer,
-    running,
-    compacting,
-    compactThreshold,
-    conversations,
-    conversation,
-    onNewConversation,
-    onSelectConversation,
-    onDeleteConversation,
-    onCompact,
-    onOpenAgentSettings,
-    free,
-  } = props
+  const { composer } = props
   /** 拖拽悬停：高亮输入框，告诉用户「松手就放这里」 */
   const [dragOver, setDragOver] = useState(false)
 
   const menu: PlusMenuApi = usePlusMenu({
-    conversations,
-    conversation,
-    running,
-    compacting,
-    compactThreshold,
     menuOpen: composer.menuOpen,
     menuMounted: composer.menuMounted,
     menuClosing: composer.menuClosing,
     setMenuOpen: composer.setMenuOpen,
     buttonMount: composer.onMenuButtonMount,
     panelMount: composer.onMenuPanelMount,
-    onNewConversation,
-    onSelectConversation,
-    onDeleteConversation,
-    onCompact,
-    onOpenAgentSettings,
-    free,
-    // 附件那两个入口由输入区提供（见 useComposer）
-    onAttach: () => void composer.pickAttachment(),
   })
 
   const dropInto = (e: React.DragEvent) => {
@@ -132,18 +92,13 @@ export function ComposerUi(props: ComposerUiProps): ReactNode {
       {...props}
       menuMounted={menu.menuMounted}
       menuClosing={menu.menuClosing}
-      menuSub={menu.menuSub}
       menuOpen={menu.menuOpen}
-      menuLeaving={menu.menuLeaving}
-      menuDir={menu.menuDir}
-      menuBodyH={menu.menuBodyH}
       panelMount={menu.panelMount}
-      panelBodyMount={menu.panelBodyMount}
       buttonMount={menu.buttonMount}
-      renderMenuPanel={menu.renderMenuPanel}
-      goRoot={menu.goRoot}
       toggle={menu.toggle}
       plusButtonClass={menu.plusButtonClass}
+      // 附件入口由输入区提供（见 useComposer）
+      onAttach={() => void composer.pickAttachment()}
       dragOver={dragOver}
       onDragOver={(e) => {
         // 文件与引用都亮起来：拖一段普通文字进来不该有反应。

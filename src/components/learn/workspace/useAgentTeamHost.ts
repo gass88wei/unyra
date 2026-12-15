@@ -1,0 +1,187 @@
+/**
+ * 智能体团队（Tab 页版 AgentPanel）宿主协调器。
+ *
+ * 职责：
+ * 1. 管理智能体团队单例页签（kind: 'agentTeam'）的打开、聚焦与 Ctrl+Q 往返切换；
+ * 2. 只在**用户主动打开**、Ctrl+Q 或新 ask 表单到来时切换页签；
+ *    agent 被激活 / 工作流启动**绝不自动跟踪跳页**，用户停在原页面。
+ */
+
+import { useCallback, useEffect, useRef } from 'react'
+import type { LearnStore, TabRef } from '../../../learn/types'
+import { conversationById, resolveDisplayedConversation } from '../../../learn/v4/view'
+import { upsertAgentTab, withAgentTabs } from '../../../learn/agentTabs'
+import { findTab, focusedTab } from '../../../learn/groups'
+import type { useAgent } from '../../../learn/useAgent'
+import { focusAgentInput } from '../../../lib/agentFocus'
+
+type AgentApi = ReturnType<typeof useAgent>
+
+/** resolving the target goalId for a conversation or current active store */
+function resolveTeamTabRef(store: LearnStore, convId?: string): TabRef {
+  if (convId) {
+    const conv = conversationById(store, convId)
+    if (conv?.goalId) return { kind: 'agentTeam', goalId: conv.goalId }
+  }
+  return store.activeGoalId ? { kind: 'agentTeam', goalId: store.activeGoalId } : { kind: 'agentTeam' }
+}
+
+/** 任意分屏组中当前激活的页签是否为智能体团队页签（传 goalId 时校验所属目标） */
+export function isAgentTeamVisible(store: LearnStore, goalId?: string | null): boolean {
+  return store.docArea.groups.some(
+    (g) =>
+      Boolean(
+        g.active &&
+          g.tabs.some(
+            (t) =>
+              t.id === g.active &&
+              t.ref.kind === 'agentTeam' &&
+              (!goalId || t.ref.goalId === goalId || !t.ref.goalId),
+          ),
+      ),
+  )
+}
+
+/**
+ * 将 agentActiveTab 同步到指定会话：目标会话会补齐并激活对应 goal 页签；
+ * 找不到会话时不动页签，也不再回落到已删除的自由对话。
+ */
+export function syncAgentTabForConversation(store: LearnStore, convId: string): LearnStore {
+  const conv = conversationById(store, convId)
+  if (!conv) return store
+  const { tabs, active } = upsertAgentTab(
+    store.agentTabs ?? [],
+    store.agentActiveTab ?? null,
+    { kind: 'goal', goalId: conv.goalId, conversationId: conv.id },
+    true,
+  )
+  const withTabs = withAgentTabs(store, tabs, active)
+  if (conv.goalId === withTabs.activeGoalId && withTabs.activeConversationId !== conv.id) {
+    return { ...withTabs, activeConversationId: conv.id }
+  }
+  return withTabs
+}
+
+export interface AgentTeamHostDeps {
+  getLatest: () => LearnStore
+  set: (s: LearnStore) => void
+  openTab: (ref: TabRef) => void
+  activateTab: (tabId: string) => void
+  agent: AgentApi
+}
+
+export function useAgentTeamHost({
+  getLatest,
+  set,
+  openTab,
+  activateTab,
+  agent,
+}: AgentTeamHostDeps) {
+  const lastNonTeamTabRef = useRef<string | null>(null)
+  const focusTimerRef = useRef<number | null>(null)
+  const prevAskIdsRef = useRef<Set<string>>(new Set())
+
+  // 持续记住最近一次在焦点格打开的非智能体团队页签，供 Ctrl+Q 切回
+  useEffect(() => {
+    const focused = focusedTab(getLatest().docArea)
+    if (focused && focused.ref.kind !== 'agentTeam') {
+      lastNonTeamTabRef.current = focused.id
+    }
+  })
+
+  useEffect(
+    () => () => {
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current)
+      }
+    },
+    [],
+  )
+
+  const scheduleFocusInput = useCallback(() => {
+    if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current)
+    focusTimerRef.current = window.setTimeout(() => {
+      focusTimerRef.current = null
+      focusAgentInput()
+    }, 60)
+  }, [])
+
+  const openAgentTeam = useCallback(
+    (opts?: { focusInput?: boolean; conversationId?: string }) => {
+      const s = getLatest()
+      const focused = focusedTab(s.docArea)
+      if (focused && focused.ref.kind !== 'agentTeam') {
+        lastNonTeamTabRef.current = focused.id
+      }
+
+      if (opts?.conversationId) {
+        const synced = syncAgentTabForConversation(s, opts.conversationId)
+        if (synced !== s) set(synced)
+      } else if (
+        s.activeGoalId &&
+        !(s.agentTabs ?? []).some((t) => t.kind === 'goal' && t.goalId === s.activeGoalId)
+      ) {
+        const convId = resolveDisplayedConversation(s, s.activeGoalId) ?? null
+        const t0 = upsertAgentTab(
+          s.agentTabs ?? [],
+          s.agentActiveTab ?? null,
+          { kind: 'goal', goalId: s.activeGoalId, conversationId: convId },
+          true,
+        )
+        set(withAgentTabs(s, t0.tabs, t0.active))
+      }
+
+      openTab(resolveTeamTabRef(s, opts?.conversationId))
+      if (opts?.focusInput) {
+        scheduleFocusInput()
+      }
+    },
+    [getLatest, set, openTab, scheduleFocusInput],
+  )
+
+  const toggleAgentTeam = useCallback(() => {
+    const s = getLatest()
+    const focused = focusedTab(s.docArea)
+    if (focused?.ref.kind === 'agentTeam') {
+      const lastId = lastNonTeamTabRef.current
+      if (lastId && lastId !== focused.id && findTab(s.docArea, lastId)) {
+        activateTab(lastId)
+        return
+      }
+      focusAgentInput()
+      return
+    }
+    openAgentTeam({ focusInput: true })
+  }, [getLatest, activateTab, openAgentTeam])
+
+  const expandAgentTeam = useCallback(() => {
+    openAgentTeam({ focusInput: true })
+  }, [openAgentTeam])
+
+  // 监听 api.ask 结构化表单：有新提问到来时对齐会话并确保页签可见
+  useEffect(() => {
+    const currentEntries = Object.entries(agent.pendingAskByConv).filter(([, ask]) => Boolean(ask))
+    const currentIds = new Set(currentEntries.map(([, ask]) => ask.id))
+    const newlyAdded = currentEntries.filter(([, ask]) => !prevAskIdsRef.current.has(ask.id))
+    prevAskIdsRef.current = currentIds
+
+    if (newlyAdded.length === 0) return
+
+    const [convId] = newlyAdded[newlyAdded.length - 1]
+
+    const s = getLatest()
+    const synced = syncAgentTabForConversation(s, convId)
+    if (synced !== s) set(synced)
+
+    const targetGoalId = conversationById(s, convId)?.goalId
+    if (!isAgentTeamVisible(getLatest(), targetGoalId)) {
+      openTab(resolveTeamTabRef(getLatest(), convId))
+    }
+  }, [agent.pendingAskByConv, getLatest, set, openTab])
+
+  return {
+    openAgentTeam,
+    toggleAgentTeam,
+    expandAgentTeam,
+  }
+}

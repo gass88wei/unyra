@@ -12,12 +12,11 @@ import type { Dispatch, SetStateAction } from 'react'
 import type { AgentPart, Conversation, ConversationMessage, MessageUsage } from '../../agent/types'
 import type { AgentRunTarget } from '../agent/sandboxOps'
 import type { AskFormPayload } from '../../agent/tools'
-import { hasDelivery, type DeliveryRecord } from '../../agent/delivery'
-import { resetPrefixGate } from '../../agent/prefixGate'
-import { loadAgentSettings } from '../../agent/settings'
+import { hasDelivery, mergeDelivery, type DeliveryRecord } from '../../agent/delivery'
+import { t } from '../../i18n'
 import { upsertAssistantInFlight } from '../agent/inflight'
-import { conversationById } from '../graph'
-import { activeMessages, applyCompaction, shouldCompact } from '../compact'
+import { conversationById } from '../v4/view'
+import { activeMessages, applyCompaction, applySnapshotCompression, AUTO_COMPACT_THRESHOLD, compactLabel, shouldCompact } from '../compact'
 import type { LearnStore } from '../types'
 import type { AgentTurnTally } from './streamLoop'
 import type { StreamingSlot } from './slots'
@@ -34,8 +33,12 @@ export function settleTurn(io: {
   tally: AgentTurnTally
   window: number
   turnDelivery: DeliveryRecord
+  /** 本轮最后一条成功发到用户通道的信封 id：收口时补挂本轮交付账（思维有、气泡没有） */
+  lastUserMessageId?: string
   /** 这一轮就是压缩轮（「压缩上下文」工作流）：跑完不再触发自动压缩，见 runTurnUnchecked 的参数说明 */
   isCompactTurn: boolean
+  /** 手动「压缩」轮：把模型这轮输出的纯正文快照直接装成摘要，全部旧消息失活 */
+  compressionMode: boolean
   persist: (next: Conversation) => void
   getLatest: () => LearnStore
   setRunning: Dispatch<SetStateAction<Record<string, true>>>
@@ -45,11 +48,11 @@ export function settleTurn(io: {
   setPendingAsk: Dispatch<SetStateAction<Record<string, { id: string; form: AskFormPayload }>>>
   /** wf.invoke 的出队口（见 hook 里 wfDrainRef 的说明） */
   wfDrainRef: { current: ((target: AgentRunTarget) => boolean) | null }
-  /** 到阈值自动压缩的触发口（见 hook 里 autoCompactRef 的说明） */
-  autoCompactRef: { current: ((ratio: number) => void) | null }
+  /** 到阈值自动压缩的触发口（见 hook 里 autoCompactRef 的说明）；target = 刚收口的这一轮（承接声部的会话要压自己） */
+  autoCompactRef: { current: ((ratio: number, target?: AgentRunTarget) => void) | null }
   onNoticeRef: { current: ((message: string) => void) | undefined }
 }) {
-  const { convKey, target, assistantId, parts, tally, window, turnDelivery, isCompactTurn, persist, getLatest, setRunning, setStreaming, setTps, setLiveUsage, setPendingAsk, wfDrainRef, autoCompactRef, onNoticeRef } = io
+  const { convKey, target, assistantId, parts, tally, window, turnDelivery, lastUserMessageId, isCompactTurn, compressionMode, persist, getLatest, setRunning, setStreaming, setTps, setLiveUsage, setPendingAsk, wfDrainRef, autoCompactRef, onNoticeRef } = io
   /**
    * 收口落库：同一条 id 整条替换（带上 token 账）并清掉在途标记——载入恢复从此
    * 不再认这条（用户点「停止」的轮次也算正常收口，不会被误标成中断）。
@@ -80,17 +83,35 @@ export function settleTurn(io: {
         ...(hasDelivery(turnDelivery) ? { delivery: turnDelivery } : {}),
         ts: Date.now(),
       }
-      persist(upsertAssistantInFlight(stored, assistantMsg, true))
+      /*
+       * 气泡侧兜底：模型可能在 delivery.submit 之前就把最终消息发出去了，
+       * 发送当时没有本轮账；也可能发送后又补登记了第二批文件。
+       * 收口时把本轮账合并到「最后一条用户通道消息」：已有 delivery（例如
+       * deliveryFrom 转发的 work 快照）保留并去重，不覆盖。
+       */
+      const closeBase =
+        lastUserMessageId && hasDelivery(turnDelivery)
+          ? {
+              ...stored,
+              channels: (stored.channels ?? []).map((m) => {
+                if (m.id !== lastUserMessageId) return m
+                const merged: DeliveryRecord = {
+                  files: m.delivery ? [...m.delivery.files] : [],
+                  sources: m.delivery ? [...m.delivery.sources] : [],
+                }
+                mergeDelivery(merged, turnDelivery)
+                return { ...m, delivery: merged }
+              }),
+            }
+          : stored
+      persist(upsertAssistantInFlight(closeBase, assistantMsg, true))
     }
   }
   /*
-   * 动态提示词注入（apiGroup / 内容触发，见 learn/ai/promptModules）：本轮 execute
-   * 报上来的模块在此刻统一落库——排在刚收口的回复之后、只在队尾追加（前缀缓存安全）。
-   * 去重以**活着的消息**为准（activeMessages 与请求走同一份口径）：已注过的不重注。
-   * 模块消息随后若被压缩折掉（retired），下次使用会重新注入——那是设计内行为。
+   * 动态提示词注入（apiGroup / 内容触发的轮末落库）已退役：2026-11 全量静态提示词后，
+   * 规程随系统提示词首轮在场，工作流触发的模块在轮首注入（见 hook 的 runTurnUnchecked）。
+   * 只清自己这一场：并发的其他导师的实时槽各归各
    */
-  // 动态提示词注入已退役（首轮注入全量提示词）
-  // 只清自己这一场：并发的其他导师的实时槽各归各
   setRunning((prev) => {
     if (!prev[convKey]) return prev
     const next = { ...prev }
@@ -124,6 +145,27 @@ export function settleTurn(io: {
   })
 
   /*
+   * 手动「压缩」轮：模型这轮只输出一份纯正文快照（工具面在挂载时已清空）。
+   * 这里把快照直接装成摘要，并把包括本轮指令 / 回复在内的全部消息标成失活——
+   * 压完之后上下文里只剩系统提示词 + 这份快照。
+   */
+  const afterCompression = conversationById(getLatest(), target.conversationId)
+  if (compressionMode) {
+    const snapshot = parts
+      .filter((part): part is Extract<AgentPart, { type: 'text' }> => part.type === 'text')
+      .map((part) => part.text)
+      .join('\n')
+      .trim()
+    const compressed = afterCompression ? applySnapshotCompression(afterCompression, snapshot) : null
+    if (compressed?.summary) {
+      persist(compressed)
+      onNoticeRef.current?.(compactLabel(compressed.summary))
+    } else {
+      onNoticeRef.current?.(t('压缩失败：模型没有输出足够长的正文快照，上下文保持不变'))
+    }
+    return
+  }
+  /*
    * wf.invoke 的出口（见 WorkflowOps.invoke）：这一轮里导师把活交给了某条工作流，
    * 在这一刻起它——工作流的指令要作为一条 user 消息进上下文，而刚才那一轮还在跑，
    * 在正在跑的循环底下插用户消息是不行的。drained 也用来挡掉顺手的那次自动压缩：
@@ -143,19 +185,15 @@ export function settleTurn(io: {
   const applied = after ? applyCompaction(after) : null
   if (after && applied && applied.label) {
     persist(applied.conv)
-    // 压缩把前面的消息整段换成了一条摘要——设计内的前缀重写，这一会话的账重新开始记
-    // （见 agent/prefixGate）
-    resetPrefixGate(target.conversationId)
     onNoticeRef.current?.(applied.label)
   } else if (after && !drained && autoCompactRef.current && !isCompactTurn) {
     /*
      * 没压成，看看该不该自动压：判据是**上一轮报回来的上下文占用**（服务端真的收了多少 token），
      * 不是估算。压缩轮自己不会再触发（它一定产生了 applied.label），所以不会自激。
      */
-    const cfg = loadAgentSettings().compact
     const ratio = window ? tally.context / window : 0
-    if (cfg.auto && shouldCompact(activeMessages(after.messages).length, ratio, cfg.threshold)) {
-      autoCompactRef.current(ratio)
+    if (shouldCompact(activeMessages(after.messages).length, ratio, AUTO_COMPACT_THRESHOLD)) {
+      autoCompactRef.current(ratio, target)
     }
   }
 }

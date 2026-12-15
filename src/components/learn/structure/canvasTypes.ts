@@ -4,17 +4,19 @@
  * 常量；渲染件自用的常量（图标笔画、缩略图窗口尺寸）跟着渲染件走。
  */
 
-import type { GNodeKind } from '../../../learn/nodeKinds'
+import type { NodeKind } from '../../../learn/v4/types'
 
 /** 统一通道的回执形状（与 NodeResult 同构；拒绝必须带一句人话） */
 export type ChannelResult = { ok: true; note?: string } | { error: string }
 
 /**
- * 左侧列表：挂件 + 视频节点。实体先行：拖到空白处就走统一通道建真实空实体，
- * 卡从落位那刻起就由 store 派生。入口、文档与大纲不在列表里——入口由目标绑定
- * 派生，子文档点大纲目标项，前置知识大纲走文档卡右键菜单。
+ * 顶部横向节点列表（palette）：挂件 + 视频节点 + 文件 / 网页节点。实体先行：拖到空白处
+ * 就走统一通道建真实空实体，卡从落位那刻起就由 store 派生。
+ * 入口、文档与大纲不在列表里——入口由目标绑定派生，子文档点大纲目标项，
+ * 前置知识大纲走文档卡右键菜单。
+ * 网页也在这里：从列表拖出来是一张**待绑定**的网页卡（地址写在卡上，写一次就锁死）。
  */
-export const PALETTE: GNodeKind[] = ['doc', 'outline', 'note', 'exam', 'superdoc', 'video', 'project', 'file']
+export const PALETTE: NodeKind[] = ['doc', 'outline', 'note', 'exam', 'superdoc', 'classroom', 'video', 'project', 'file', 'web']
 
 /** 网格背景的点距（世界坐标 px）：平移/缩放时按相机换算，见画布根的 backgroundImage */
 export const GRID_PX = 28
@@ -47,10 +49,10 @@ export type Gesture =
       /** 多选整组拖：这批卡按下时的原位置（含按下的这张）；单选拖没有它 */
       group?: Array<{ id: string; x: number; y: number }>
     }
-  | { mode: 'link'; from: string; fromKind: GNodeKind; slotKey?: string; moved?: boolean }
+  | { mode: 'link'; from: string; fromKind: NodeKind; slotKey?: string; moved?: boolean }
   | {
       mode: 'palette'
-      kind: GNodeKind
+      kind: NodeKind
       /** 指针是否离开过列表：没离开过就松手 = 把它放回去了，不建节点 */
       leftList?: boolean
     }
@@ -72,8 +74,12 @@ export const ICON_STROKE = {
 
 /** 右键菜单：贴指针弹出，作用在某个节点上 */
 export interface MenuState {
+  /** 画布容器内部坐标（不是 clientX/clientY：菜单是容器里的 absolute） */
   x: number
   y: number
+  /** 弹菜单时容器的内部尺寸：用来把菜单收回容器、算还剩多少高度 */
+  w?: number
+  h?: number
   uuid: string
   slotKey?: string
   mode: 'actions' | 'note' | 'rename' | 'projectPath' | 'fileEdit'

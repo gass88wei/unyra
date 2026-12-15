@@ -6,30 +6,28 @@
  */
 import type { AgentToolResult } from '../../types'
 import type { TmpEntry } from '../../../learn/types'
-import type { ResolvedNodeRef, ResolvedDocRef, SandboxDocKind } from '../refs'
-import type { NodeOps } from '../nodeObject'
+import type { ResolvedNodeRef, ResolvedDocRef } from '../refs'
+import type { V4NodeHost } from '../../../learn/v4/nodeHost'
 import type { SandboxRequest, SandboxReply } from './core'
-import type { PermissionOps } from './permission'
-import type { SubAgentSandboxApi } from './subagent'
+import type { PathListContext } from '../pathRegistry'
+import type { McpServerConfig } from '../../../../shared/ipc/mcp'
 import type { AskFormPayload } from './ask'
-import type { WorkspaceOps } from './workspace'
 import type { WebOps } from './web'
 import type { SeeRequest } from './see'
 import type { MemoryOps } from './memory'
 import type { ScheduleOps } from './schedule'
 import type { CompactOps } from './compact'
-import type { ChipOps } from './chip'
 import type { DeliveryOps } from './delivery'
 import type { MethodOps } from './method'
 import type { WorkflowOps } from './workflow'
-import type { CodeOps } from './code'
+import type { TaskOps } from '../../work/task'
+import type { WorkflowReadOps } from '../../workflow/types'
+import type { AgentAdminOps } from '../api/agentAdmin'
+import type { WorkSandboxApi, ChatSandboxApi, HostSandboxApi } from '../../roleWork/types'
+import type { AgentListOps } from './agent'
 import type { UserInfoOps } from './userInfo'
 import type { UiOps } from './ui'
 import type { BrowserOps } from './browser'
-import type { McpOps } from './mcp'
-import type { ResourceOps } from './resources'
-import type { VideoOps } from './video'
-import type { ProjectOps } from './project'
 
 /**
  * 沙箱要用的全部宿主能力。
@@ -45,17 +43,12 @@ export interface SandboxOptions {
   resolveNode: (path: string) => ResolvedNodeRef
   /** path → 节点 + 文档（ui.point / files 镜像同步还在用 path 这套寻址） */
   resolveDoc: (path: string) => ResolvedDocRef
-  /** 文档读写的最小面（ui.point 的定位文本与 files.* 的磁盘镜像同步用） */
-  docOps: {
-    read: (nodeId: string, kind: SandboxDocKind, note?: string) => string
-    write: (nodeId: string, kind: SandboxDocKind, note: string | undefined, content: string) => AgentToolResult
-  }
   /**
-   * 节点宇宙（api.node）：create / get / list / delete 四条传输 + 对象成员代调用。
-   * 行为在 learn/nodeKinds 的类型子类里（多态），通道见 sandbox/nodeObject。
+   * 节点宇宙（api.node）：8 条扁平值通道 + 文档正文的读写面（ui.point / files 镜像用）。
+   * 实现全部落在 `learn/v4/{ops,graph,registry}` 上（宿主见 learn/v4/bridge）。
    * 不注入就没有这一组。
    */
-  nodes?: NodeOps
+  nodes?: V4NodeHost
   /** 节点在数据根下的磁盘路径（files.* 空路径兜底与镜像对账用）；不注入就退回按标题拼 */
   docPath?: (nodeId: string) => string | null
   /** 临时变量：拿最新的一份，写入时回调给 store 落盘。作用域是当前节点；不注入就没有 tmp 这一组 */
@@ -64,16 +57,6 @@ export interface SandboxOptions {
     entries: Record<string, TmpEntry>
     onChange: (next: Record<string, TmpEntry>) => void
   }
-  /**
-   * 资源库（本目标 `static/` 下的文件，见 learn/static）；不注入就没有 res 这一组。
-   *
-   * 与 doc / node 两组的关键差别：它要碰磁盘（读文本、读图、删文件），所以方法是异步的；
-   * 而且「读图片」有个硬约定——**绝不把 base64 放进返回值**。返回值走的是文本通道
-   * （先 safeJson、再被裁到 3 万字符，见 AgentToolResult.images 的说明），
-   * 一张图的 base64 进去只会剩一段乱码。图片挂在返回值的 images 上，
-   * 由工具收集、由运行时作为图片片段送上下一跳。
-   */
-  resources?: ResourceOps
   /**
    * 未注入时沙箱里没有 state 这一组。
    */
@@ -112,16 +95,16 @@ export interface SandboxOptions {
   methods?: MethodOps
   /** 工作流登记表（wf.*，见 learn/workflows）；未注入就没有 wf 这一组 */
   workflows?: WorkflowOps
-  /** 代码块伪编译的交付口（见 lib/codeArtifacts）；未注入就没有 code 这一组 */
-  code?: CodeOps
+  /** 新的只读工作流面（workflow.list / workflow.get）；role 专用，work 不注入 */
+  workflow?: WorkflowReadOps
+  /** work 的 task 清单（task.*）；绑定到当前 WorkSession，role 不注入 */
+  task?: TaskOps
   /**
    * 学习者画像（userInfo.*，见 user/fields 与 learn/agentOps）；未注入就没有这一组。
    *
    * 与 memory 同一条边界：**画像不会被拼进系统提示词**——导师需要时自己 get。
    * 头像不走这条路（它是几百 KB 的 data URL，进上下文就是灾难）。
    */
-  /** 工作区目录（workspace.*，见 learn/workspace）；未注入就没有这一组 */
-  workspace?: WorkspaceOps
   /** 读网页（web.*，见 learn/webDocs）；未注入就没有这一组 */
   web?: WebOps
   /**
@@ -129,15 +112,13 @@ export interface SandboxOptions {
    * 下一跳。未注入就没有这个顶层 api（自由聊天、子代理都没有——前者没有目标资源库，
    * 后者刻意不敞）。
    *
-   * 与 res.read 读图是**同一条图像通道**：图片不进返回值文本（文本通道会把 base64
+   * 与读图类 api 是**同一条图像通道**：图片不进返回值文本（文本通道会把 base64
    * 截成乱码），宿主存好图后在返回值上挂 images，由 execute 收集、运行时送上下一跳。
    */
   see?: (input: SeeRequest) => Promise<unknown>
   /** 上下文压缩（compact，见 learn/compact）；未注入就没有它 */
   compact?: CompactOps
   userInfo?: UserInfoOps
-  /** 引用 chip 的生成与校验（chip.build / chip.check，见 learn/ops/chip）；未注入就没有这一组 */
-  chip?: ChipOps
   /** 交付账（delivery.submit，见 agent/delivery）；由当轮宿主注入，未注入就没有这一组 */
   delivery?: DeliveryOps
   /** 阻塞等待（wait，毫秒）；未注入就没有 wait */
@@ -152,22 +133,21 @@ export interface SandboxOptions {
    */
   ui?: UiOps
   /**
-   * 内置浏览器（browser.*，见 learn/web/browserOps）：界面上开着的网页页签的
-   * 打开、管理、页面读取与操作、截图。依赖界面注入（webview 元素在渲染层），
+   * 智能体浏览器页签（browser.*，见 learn/web/browserOps）：本 agent 作用域页签、页面读取与操作。
+   * 会话在全局 host 里运行，不占文档区页签；依赖界面注入（webview 元素在渲染层），
    * 未注入就没有这一组。
    */
   browser?: BrowserOps
   /**
-   * 外部 MCP 服务（mcp.*，见 agent/mcp/ops）：用户配置的真实外部工具
-   * （list 看服务与工具 / discover 现场探测 / call 调用）。
-   * MCP 总开关关着就没有这一组——与旧做法「关闭时不注入任何 MCP 工具」同一口径。
+   * 应用路径上下文（api.pathlist 的料）：宿主每轮现填用户根 / 当前目标 / 当前 agent。
+   * 给的是**函数**不是值——名册里的 resolver 在调用那一刻才问它，切换之后不会拿到旧路径。
    */
-  /** 外部 MCP 服务 */
-  mcp?: McpOps
-  /** 视频资源与选集信息（video.*） */
-  video?: VideoOps
-  /** 项目路径读写（project.*，见 learn/ops/project）：对已声明 project 节点的真实路径做文件操作 */
-  project?: ProjectOps
+  paths?: () => PathListContext
+  /**
+   * 当前 agent 挂的 MCP 服务器（api.mcp 的料）：同样是**函数**，每次调用现取——
+   * 用户在设置页改完服务器，下一轮就生效，不用重启 work。
+   */
+  mcp?: () => McpServerConfig[]
   /** 一次编排的中止信号：用户点「停止」时，正在等用户的 ask 等调用要能立刻退出 */
   signal?: AbortSignal
   timeoutMs?: number
@@ -179,28 +159,46 @@ export interface SandboxOptions {
    */
   apiAllow?: string[]
   /**
+   * 组内方法白名单：给出时只允许这些方法（如 role 的 `{ node: ['list', 'get'] }`），
+   * 同组其它方法在 execute 通道口被当场拒绝。用于「只读开放一个域」。
+   */
+  apiMethods?: Record<string, string[]>
+  /**
+   * 前台层（role）标记：给出时，越界调用（api.ask、node 写入）在通道口回
+   * `FOREGROUND_RESTRICTED` + 替代路径，而不是只丢一句「沙箱里没有这个 api」。
+   * work 层不设它（work 才是真正该 ask / 写节点的那一层）。
+   */
+  foreground?: boolean
+  /**
    * execute 参数说明里的 api 清单（子代理专用）：给了就替换默认的那份全量说明，
    * 让子代理只看到它真有的 api（清单从 apiCatalog 按组生成，见 subagent/groups）。
    */
   apiBrief?: string
   /**
-   * subagent 组（create / run / resume / intervene / interrupt / view / delete / wait）：
-   * **导师专用**的子代理管理通道（实现见 subagent/manager）。SUBAGENT_ALLOWED_GROUPS
-   * 不含这一组——子代理的 apiAllow 白名单永远放不进它，不递归在通道口就被挡死。
+   * role 层的已注册智能体名录（api.agent.list）。
+   * 只读；work 层不注入它。
    */
-  subagent?: SubAgentSandboxApi
+  agent?: AgentListOps
   /**
-   * permission 组（list / revoke / request）：外部路径放行的查看、撤销与审批。
-   * **导师专用**——SUBAGENT_ALLOWED_GROUPS 不含这一组（改放行配置是导师与用户
-   * 之间的事，不从子代理手里过）。宿主实现见 agent/permissions。
+   * 女娲龟专属：外部智能体的创建 / 读取 / 修改 / 删除。
+   * 只注入 role 层，且只对 nvwa 开放；work 层没有这一组。
    */
-  permission?: PermissionOps
+  agentAdmin?: AgentAdminOps
   /**
-   * 动态提示词注入的触发回调（**导师专用**，见 learn/ai/promptModules）：本次编排里
-   * 模型第一次用到某个低频 api 组（或写出了 plot / 动画内容）时，execute 把对应的
-   * 模块 key 报给宿主；宿主负责去重（同一上下文只注入一次）与落库。子代理不注入——
-   * 它们的规范在各自 def 的 system 里。
+   * role 层的 work 管理面（list / status / stop / create / kill / send）。
+   * work 层不注入它——work 不能再往下派 work。
    */
-  onPromptModule?: (key: string) => void
+  work?: WorkSandboxApi
+  /**
+   * role 层的通道发送面（chat.send）。
+   * work 层不注入它——work 只能 host.send。
+   */
+  chat?: ChatSandboxApi
+  /**
+   * work 层的唯一回传面（host.send）。
+   * role 层不注入它。
+   */
+  host?: HostSandboxApi
 }
+
 

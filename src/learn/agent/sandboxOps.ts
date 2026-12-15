@@ -6,18 +6,18 @@
  * 从 learn/useAgent 拆出（见 docs/refactor-plan.md 3.8）。
  */
 
-import type { AskAnswers, AskFormPayload, UiPointRequest, UiScrollRequest } from '../../agent/tools'
+import type { AskAnswers, AskFormPayload, SandboxOptions, UiPointRequest, UiScrollRequest } from '../../agent/tools'
+import type { McpServerConfig } from '../../../shared/ipc/mcp'
+import type { AgentVoice, AgentWfGrant } from '../../agent/agentProfile'
 import { createAgentOps, type AgentOps } from '../agentOps'
-import { examsOfNode } from '../graph'
+import { examsOfNode } from '../v4/view'
 import type { LearnStore } from '../types'
-import { loadImageByRel } from '../static'
-import { readUserText, removeUserPath, userPath, writeUserText } from '../../lib/storage'
-import { native } from '../../lib/native'
 import { fetchForAgent, searchForAgent } from '../webSearch'
 import { tmpEntriesOf, withTmpEntries } from '../../lib/tmpStore'
 import { activeProfile, activeUser, updateUser } from '../../user/store'
 import { patchFromAnswers } from '../../user/fields'
 import { createSeeOps } from '../see'
+import type { PathListContext } from '../../agent/sandbox/pathRegistry'
 
 export interface AgentRunTarget {
   /** 上下文归属的目标：一个目标一份对话，目标下所有节点共用 */
@@ -25,6 +25,13 @@ export interface AgentRunTarget {
   /** 这一轮冲着哪个节点来：它是沙箱里的「当前节点」，也是考试工具作用的对象；无特定节点时为 null（纯目标级对话） */
   nodeId: string | null
   conversationId: string
+  /**
+   * 这一轮由哪位 role 来说话（见 agent/agentProfile）：决定系统提示词、api 能力面与工作流面；
+   * 缺省 = 导师（老调用方零改动）。
+   */
+  voice?: AgentVoice
+  /** 外部智能体实体 id；缺省 = 直接用 voice 作为实体 */
+  agentId?: string
 }
 
 /**
@@ -62,10 +69,24 @@ export function learnSandboxOps(deps: {
   nodeId: () => string | null
   /** 会话与 path 的基准目标 */
   goalId: () => string
-  /** wf.invoke 的落点（见 AgentOpsDeps.invokeWorkflow）：不注入时 wf.invoke 明说这里触发不了 */
+  /** 新只读工作流面（workflow.list/get）；只注入给 role */
+  workflow?: SandboxOptions['workflow']
+  /** 旧 wf 触发面（已从沙箱移除；保留兼容字段，避免旧调用方类型中断） */
   invokeWorkflow?: (ref: string, opts: { params?: Record<string, string | number> }) => unknown
+  /** wf.* 的授权面（按 role 分工，见 AgentOpsDeps.workflowGrant）：缺省 = 不设限 */
+  workflowGrant?: AgentWfGrant
+  /** execute 通道的 api 组放行面（见 AgentOpsDeps.apiAllow）：不给 = 不设限 */
+  apiAllow?: readonly string[]
+  /** 组内方法白名单（只读开放：node 只给 list / get） */
+  apiMethods?: Record<string, string[]>
+  /** 前台层标记：越界调用回 FOREGROUND_RESTRICTED + 替代路径（见 sandbox/execute） */
+  foreground?: boolean
   /** 节点编辑成功后的宿主动作（出卷后的视觉自检等），由界面层注入 */
   afterNodeEdit?: (uuid: string, kind: string) => void
+  /** 应用路径名册的料（api.pathlist）；界面层用当前用户 / 目标 / agent 现填 */
+  paths?: () => PathListContext
+  /** MCP 服务器清单（api.mcp 的料）：界面层按当前 agent 的 profile 现取 */
+  mcp?: () => McpServerConfig[]
 }): AgentOps {
   return createAgentOps({
     getLatest: deps.getLatest,
@@ -73,7 +94,14 @@ export function learnSandboxOps(deps: {
     nodeId: deps.nodeId,
     goalId: deps.goalId,
     ...(deps.invokeWorkflow ? { invokeWorkflow: deps.invokeWorkflow } : {}),
+    ...(deps.workflow ? { workflow: deps.workflow } : {}),
+    ...(deps.workflowGrant ? { workflowGrant: deps.workflowGrant } : {}),
+    ...(deps.apiAllow ? { apiAllow: deps.apiAllow } : {}),
+    ...(deps.apiMethods ? { apiMethods: deps.apiMethods } : {}),
+    ...(deps.foreground ? { foreground: true } : {}),
     ...(deps.afterNodeEdit ? { afterNodeEdit: deps.afterNodeEdit } : {}),
+    ...(deps.paths ? { paths: deps.paths } : {}),
+    ...(deps.mcp ? { mcp: deps.mcp } : {}),
     /*
      * 出题阶段闸门（节点通道的业务守卫）：当前节点有一次考试等着收尾（待判分、或
      * 判完还缺错题讲解）时，不许再出新卷——先把那一场收完。判分与讲解走 exam.*，
@@ -99,57 +127,6 @@ export function learnSandboxOps(deps: {
         }
       }
       return null
-    },
-    /**
-     * 资源库的磁盘能力。图片走 loadImageByRel：与聊天气泡共用同一份缓存，
-     * 同一张图既挂在消息里、又被文档引用时只读一次盘。
-     */
-    resourceIo: {
-      // 资源路径是「相对当前用户」的（docs/{目标}/static/…）：
-      // 这里必须用 *User* 那一组，否则文件会落到 {root}/docs 下、与清单分家
-      readText: readUserText,
-      writeText: writeUserText,
-      readImage: loadImageByRel,
-      remove: removeUserPath,
-    },
-    /**
-     * 工作区目录的磁盘能力（users/<uid>/workspace/…，见 learn/workspace）：路径是
-     * 「相对当前用户」的，uid 前缀在这里补一次（与资源库同一条纪律）。直接走
-     * native 的 storage:list/read/write——错误原样透传，模型要靠它把路径改对。
-     */
-    workspaceIo: {
-      list: (rel) => {
-        const p = userPath(rel)
-        return p ? native().storage.list(p) : Promise.resolve({ ok: false as const, error: '当前没有登录用户' })
-      },
-      read: (rel) => {
-        const p = userPath(rel)
-        return p ? native().storage.read(p) : Promise.resolve({ ok: false as const, error: '当前没有登录用户' })
-      },
-      write: (rel, content) => {
-        const p = userPath(rel)
-        return p ? native().storage.write(p, content) : Promise.resolve({ ok: false as const, error: '当前没有登录用户' })
-      },
-      delete: (rel) => {
-        const p = userPath(rel)
-        return p ? native().storage.remove(p) : Promise.resolve({ ok: false as const, error: '当前没有登录用户' })
-      },
-      move: (fromRel, toRel) => {
-        const from = userPath(fromRel)
-        const to = userPath(toRel)
-        return from && to ? native().storage.move(from, to) : Promise.resolve({ ok: false as const, error: '当前没有登录用户' })
-      },
-      writeBinary: (rel, dataUrl) => {
-        const p = userPath(rel)
-        return p ? native().storage.writeBinary(p, dataUrl) : Promise.resolve({ ok: false as const, error: '当前没有登录用户' })
-      },
-    },
-    /**
-     * 项目路径的文件通道（project.*，见 learn/ops/project）：声明即授权——
-     * ops 每次调用现取 store 里的声明根随请求传给主进程，这里只把桥接上。
-     */
-    projectIo: {
-      send: (req) => native().projectFs(req),
     },
     /**
      * 学习者画像的读写：落在 user/store（当前用户那份 user.yaml，见 user/fields）。

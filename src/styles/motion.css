@@ -43,6 +43,63 @@
   }
 }
 
+/*
+ * 全局资源管理器：不占布局的浮窗，进退场都朝「离窗口中心最近的那一侧」滑。
+ * 方向由 React 侧按当前位置算好，塞进 --explorer-exit-x（正值从右进 / 向左出）。
+ * 出场比进场快一档：收起是用户已经按下决定，别让他等。
+ */
+@keyframes moji-explorer-in {
+  from {
+    opacity: 0;
+    transform: translateX(var(--explorer-exit-x, 0px)) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+@keyframes moji-explorer-out {
+  from {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(var(--explorer-exit-x, 0px)) scale(0.98);
+  }
+}
+
+/*
+ * 节点宇宙浮层（StructOverlay）：整窗出场 / 退场。
+ * 遮罩只管透明度；面板从略小、略低的位置浮起来（240ms），收起时落回去（140ms）。
+ */
+@keyframes moji-struct-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.965);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes moji-struct-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(8px) scale(0.975);
+  }
+}
+.moji-struct-in {
+  animation: moji-struct-in 240ms cubic-bezier(0.2, 0.9, 0.3, 1) both;
+}
+.moji-struct-out {
+  animation: moji-struct-out 140ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
 .moji-in-down {
   animation: moji-in-down 0.16s cubic-bezier(0.2, 0.9, 0.3, 1) both;
 }
@@ -64,6 +121,51 @@
   }
   to {
     opacity: 1;
+  }
+}
+
+/*
+ * 副栏形态的**入场**：顶栏形态点栏首那颗按钮转成副栏时，右列是「凭空长出来」的，
+ * 不给过渡就像画面跳了一下。正文从右沿滑入并略微收小、一条很淡的扫描线从上往下扫过右列，
+ * 时长 0.26s / 0.4s，配同一档缓动。
+ *
+ * 页签条本身不在这里做「从上沿落下」：它是同一条栏从顶栏平移到副栏（见
+ * workspace/tabBarMorph 的 FLIP）。先让它透明再位移，反而会把刚飞过来的栏藏掉半拍。
+ * 正文这一支**只动 opacity 与 transform**（合成器就能跑），早先还带一档 brightness
+ * 滤镜——大面积重绘，拖宽时肉眼可见地掉帧（用户 2026-12-03 的卡顿反馈），已经去掉。
+ * 收栏的补间不在这里：那一路靠 workspace.css 的常驻 transition 反向跑完。
+ */
+@keyframes moji-pane-body-in {
+  from {
+    opacity: 0;
+    transform: translateX(12px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 右列入场的扫描线：一条 1px 的主题色渐变，从页签条下沿扫到底部即消失（只演一次） */
+@keyframes moji-pane-sweep {
+  from {
+    opacity: 0.85;
+  }
+  to {
+    opacity: 0;
+    transform: translateY(var(--moji-pane-sweep-span, 60vh));
+  }
+}
+
+/* 形态切换按钮换挡时的那圈脉冲：从内往外淡开，别抢正文 */
+@keyframes moji-pane-pulse {
+  0% {
+    opacity: 0.7;
+    transform: scale(0.88);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.25);
   }
 }
 
@@ -203,6 +305,36 @@
 }
 .moji-bloom-up-out {
   animation: moji-bloom-up-out 0.16s ease-in both;
+}
+
+/* 消息气泡出场：轻微上浮 + 淡入，避免新消息像闪屏一样硬切出来 */
+@keyframes moji-message-in {
+  from {
+    opacity: 0;
+    transform: translateY(7px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.moji-message-in {
+  animation: moji-message-in 0.24s cubic-bezier(0.2, 0.9, 0.3, 1) backwards;
+}
+
+/* 查看详细 / 收起详细：正文换段时交叉淡入，容器高度由 JS 补间（见 BubbleBody） */
+@keyframes moji-bubble-swap {
+  from {
+    opacity: 0.35;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.moji-bubble-swap {
+  animation: moji-bubble-swap 0.18s ease-out both;
 }
 
 /*
@@ -611,9 +743,12 @@
   .moji-in-down,
   .moji-in-soft,
   .moji-dialog-in,
+  .moji-struct-in,
   .moji-fade-in,
   .moji-wipe-corner-in,
   .moji-bloom-up-in,
+  .moji-message-in,
+  .moji-bubble-swap,
   .moji-sheet-in,
   .moji-skeleton,
   .animate-soft-pulse,
@@ -632,6 +767,7 @@
   }
   .moji-out,
   .moji-dialog-out,
+  .moji-struct-out,
   .moji-fade-out,
   .moji-wipe-corner-out,
   .moji-bloom-up-out,
@@ -678,6 +814,18 @@
   .moji-tip-pop,
   .moji-tip-out {
     animation: none;
+  }
+  /* 副栏的入场同理：位置已经在对了，减动效下就别再挪一段 */
+  [data-doc-split] [data-doc-pane-strip],
+  [data-doc-split] [data-doc-right-flex] {
+    animation: none;
+  }
+  /* 开合两态的几何过渡也一并停掉：减动效下就该一帧到位 */
+  [data-doc-right-flex],
+  [data-doc-right],
+  [data-doc-float],
+  .moji-chat-layer {
+    transition: none;
   }
   /* 条纹留着（它也是「这是滑条」的形状提示），只是不再滚动 */
   .moji-effort-zebra-layer {
@@ -743,6 +891,91 @@
   .moji-center-pop,
   .moji-fs-in,
   .moji-energy-bubble {
+    animation: none;
+  }
+}
+
+/* ---------- Agent 在跑的动画背景：一道高光沿对角线扫过去，循环 ----------
+ * 名册卡（AgentSlot 左栏）、历史对话行、委托条的运行行共用同一份：
+ * 元素自己的底色（bg-card / hover:bg-line）照旧，这里只叠 background-image，
+ * 扫过去的那道高光用主题色 seal——「正在动」这件事一眼可见，又不喧宾夺主。 */
+@keyframes moji-agent-live-sweep {
+  0% {
+    background-position: -180% 0;
+  }
+  100% {
+    background-position: 280% 0;
+  }
+}
+.moji-agent-live {
+  background-image: linear-gradient(
+    110deg,
+    transparent 0%,
+    transparent 35%,
+    color-mix(in srgb, var(--color-seal) 10%, transparent) 50%,
+    transparent 65%,
+    transparent 100%
+  );
+  background-size: 220% 100%;
+  background-repeat: no-repeat;
+  animation: moji-agent-live-sweep 2.4s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* 关掉动效：退回一层静态的淡染色，状态仍然可读 */
+  .moji-agent-live {
+    animation: none;
+    background-image: linear-gradient(
+      110deg,
+      transparent,
+      color-mix(in srgb, var(--color-seal) 8%, transparent),
+      transparent
+    );
+  }
+}
+
+/* ---------- 正文内嵌 work 状态：第二行换步骤时的 3D 翻面 ----------
+ * 一个 17px 高的方形容器，旧面绕 X 轴向后倒 90°，新面从前方立起来。
+ * 只在步骤 key 变化时挂载；同一段流式文字增长不重播，避免每个 token 闪一下。 */
+@keyframes moji-work-inline-roll-out {
+  from {
+    opacity: 1;
+    transform: rotateX(0deg);
+  }
+  to {
+    opacity: 0;
+    transform: rotateX(-90deg);
+  }
+}
+@keyframes moji-work-inline-roll-in {
+  from {
+    opacity: 0;
+    transform: rotateX(90deg);
+  }
+  to {
+    opacity: 1;
+    transform: rotateX(0deg);
+  }
+}
+.moji-work-inline-face {
+  transform-style: preserve-3d;
+  backface-visibility: hidden;
+  transform-origin: 50% 0%;
+  white-space: nowrap;
+}
+.moji-work-inline-face-out {
+  animation: moji-work-inline-roll-out 220ms ease-in both;
+}
+.moji-work-inline-face-in {
+  animation: moji-work-inline-roll-in 260ms cubic-bezier(0.2, 0.9, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* 不翻转时旧面必须立刻让位，否则会和新面重叠 260ms */
+  .moji-work-inline-face-out {
+    display: none;
+  }
+  .moji-work-inline-face-in {
     animation: none;
   }
 }

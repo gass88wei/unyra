@@ -65,7 +65,7 @@ export function useExportFlow(deps: ExportFlowDeps) {
       if (rel) lines.push(rel)
     } else if (docNode) lines.push(nodePathOf(store, docNode.goalId, docNode.id))
     if (activeTab?.ref.kind === 'super') {
-      lines.push(t('超级文档「{0}」', activeTab.ref.name))
+      lines.push(t('超级文档「{0}」', superDoc?.name ?? ''))
       if (superDoc?.html.length) lines.push(t('{0} 字符', superDoc.html.length))
     } else if (docSource) {
       lines.push(docSource.kind === 'note' ? t('笔记「{0}」', docSource.note ?? '') : t('教学文档'))
@@ -94,10 +94,14 @@ export function useExportFlow(deps: ExportFlowDeps) {
       // 系统页没有可以导出的正文：说一句比弹一个空壳导出框强
       if (
         tab.ref.kind === 'settings' ||
+        tab.ref.kind === 'pluginPage' ||
+        tab.ref.kind === 'user' ||
+        tab.ref.kind === 'terminal' ||
         tab.ref.kind === 'usage' ||
         tab.ref.kind === 'schedule' ||
         tab.ref.kind === 'mind' ||
-        tab.ref.kind === 'agentSettings' ||
+        tab.ref.kind === 'agentProfile' ||
+        tab.ref.kind === 'agentTeam' ||
         tab.ref.kind === 'blank'
       ) {
         onToast(t('这一页没有可以导出的内容'))

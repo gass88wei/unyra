@@ -1,4 +1,4 @@
-import { ChartColumn, LogOut, Settings, UserCog } from 'lucide-react'
+import { ChartColumn, LogOut, Settings, Terminal, UserCog } from 'lucide-react'
 import type { User } from '../../user/types'
 import { displayName } from '../../user/profile'
 import { useHoverMenu } from '../../lib/hoverMenu'
@@ -53,7 +53,7 @@ export default function UserMenu({
         {...buttonProps}
         aria-haspopup="menu"
         aria-expanded={open}
-        className={`group relative flex h-8 items-center gap-1.5 rounded-lg border-0 bg-transparent px-1.5 text-[12px] font-medium transition-all duration-150 ${
+        className={`group relative flex h-7 items-center gap-1.5 rounded-md border-0 bg-transparent px-1.5 text-[12px] font-medium transition-all duration-150 ${
           open ? 'text-ink' : 'text-ink-soft hover:text-ink'
         }`}
       >
@@ -71,10 +71,10 @@ export default function UserMenu({
         <div className="absolute right-0 top-full z-30 pt-1.5">
           <div
             role="menu"
-            className={`w-56 rounded-2xl border border-line-strong/70 bg-card/95 p-1.5 shadow-2xl backdrop-blur-md ${panelProps.className}`}
+            className={`w-56 rounded-lg border border-line-strong/70 bg-card/95 p-1.5 shadow-2xl backdrop-blur-md ${panelProps.className}`}
           >
             {user && (
-              <div className="mb-1 flex items-center gap-2.5 rounded-xl border border-line/40 bg-paper/50 p-2.5 dark:bg-paper/30">
+              <div className="mb-1 flex items-center gap-2.5 rounded-md border border-line/40 bg-paper/50 p-2.5 dark:bg-paper/30">
                 <div className="shrink-0 overflow-hidden rounded-full ring-2 ring-seal/20 shadow-2xs">
                   <UserAvatar profile={user.profile} seed={user.id} size={32} />
                 </div>
@@ -135,6 +135,20 @@ export default function UserMenu({
                   <ChartColumn size={13} />
                 </span>
                 <span>{t('用量统计')}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpen(false)
+                  window.dispatchEvent(new CustomEvent('moji:open-tab', { detail: { kind: 'terminal' } }))
+                }}
+                className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-all hover:bg-line/60 cursor-pointer"
+              >
+                <span className="flex h-6 w-6 items-center justify-center rounded-md bg-line/40 text-ink-soft">
+                  <Terminal size={13} />
+                </span>
+                <span>{t('终端控制台')}</span>
               </button>
 
               <div className="my-1 border-t border-line/40" />

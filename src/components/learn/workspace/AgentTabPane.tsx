@@ -25,8 +25,7 @@ function sameAgentTabPane(prev: AgentTabPaneProps, next: AgentTabPaneProps): boo
     return (
       prev.running === next.running &&
       prev.streaming === next.streaming &&
-      prev.conversation === next.conversation &&
-      prev.compacting === next.compacting
+      prev.conversation === next.conversation
     )
   }
 
@@ -37,22 +36,18 @@ function sameAgentTabPane(prev: AgentTabPaneProps, next: AgentTabPaneProps): boo
     prev.streaming === next.streaming &&
     prev.streamingMessageId === next.streamingMessageId &&
     prev.running === next.running &&
-    prev.compacting === next.compacting &&
     prev.hasKey === next.hasKey &&
     prev.providerLabel === next.providerLabel &&
     prev.vision === next.vision &&
-    prev.effort === next.effort &&
-    prev.persona === next.persona &&
-    prev.docFormat === next.docFormat &&
-    prev.compactThreshold === next.compactThreshold &&
     prev.tps === next.tps &&
     prev.liveUsage === next.liveUsage &&
     // 等待队列（输入框上方那一块）：排进一条、撤回、被派发都要当场画出来。
     // 队列按会话存、没动过的会话数组还是同一个引用，所以这一条不会误伤别的页签
     prev.queue === next.queue &&
+    // work 会话（输入框上方那一块）：会话、实时流与当前 view 变化都要当场画出来
+    prev.work === next.work &&
     prev.ask === next.ask &&
-    prev.sub === next.sub &&
-    prev.viewSubId === next.viewSubId
+    prev.viewWorkId === next.viewWorkId
   )
 }
 

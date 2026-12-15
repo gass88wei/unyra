@@ -52,7 +52,7 @@ export {
   splitSpecOf,
 } from './groups/layout'
 
-export { groupOf, setSizes, settle, withDocs, withGroup } from './groups/core'
+export { ensureSettingsTab, groupOf, setSizes, settle, withDocs, withGroup } from './groups/core'
 
 export {
   findTab,
@@ -72,15 +72,16 @@ export {
   ensureAnchorOutlines,
   isAnchorOutline,
   landingAfter,
+  markActivityTab,
   moveTab,
   openAnchorOutline,
   openGroupedDoc,
   openInGroup,
   openOutlineTab,
   patchTab,
-  renameTabRef,
+  promoteActivityTab,
+  retargetTabRef,
   reorderIn,
-  restoreParkedTabs,
   splitWith,
   syncGoalOutlineTabs,
   unloadAnchoredGroups,
@@ -96,7 +97,11 @@ export {
   dropTab,
   dropTabs,
   focusTabsInGroup,
+  agentPageGoalOf,
+  goalOfAgentPageInView,
   goalTabsOf,
+  goalToFollow,
+  isTabVisibleForGoal,
   ownerOfTab,
   reconcileOwners,
   refOwner,
@@ -104,8 +109,12 @@ export {
   tabsOf,
   visibleTabs,
   withOwners,
-  withParked,
 } from './groups/goals'
 export type { TabOwners } from './groups/goals'
 
 export { closeGoalTabGroupStore } from './groups/goalTabGroupOps'
+
+/** 「当前目标」的唯一值：写入口统一收敛（见 groups/currentGoal 的由来） */
+export { reconcileCurrentGoal } from './groups/currentGoal'
+
+export { ensureGoalAgentTeamTab, goalAgentTeamRef, outlineGroupForGoal, syncGoalAgentTeamTabs } from './groups/goalAgentTeam'

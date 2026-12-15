@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { LearnStore } from './types'
 import { emptyLearnStore, flushLearnStore, loadLearnStore, saveLearnStore } from './store'
+import { reconcileCurrentGoal } from './groups/currentGoal'
+import { setLiveLearnStore } from './store/live'
 import { flushCommitsSync } from '../lib/storage'
 import { initVfsStoreSync, registerStoreSyncListener } from '../vfs'
 
@@ -28,10 +30,29 @@ export function useLearnStore() {
       return
     }
     const t = window.setTimeout(() => {
-      saveLearnStore(storeRef.current)
+      /*
+       * 落盘是**整份 store 的 JSON 序列化**（trace 里单次 10.7ms），插在任意一帧中间
+       * 就是一次可见的掉帧（2026-12-04 性能优化）。防抖到 500ms 之后再等浏览器空闲，
+       * 别和动画/输入抢主线程；`timeout` 兜住「一直不空闲」的情况，不会把数据拖着不写。
+       */
+      const write = (): void => {
+        saveLearnStore(storeRef.current)
+      }
+      if (typeof window.requestIdleCallback === 'function') {
+        window.requestIdleCallback(write, { timeout: 1200 })
+      } else {
+        write()
+      }
     }, 500)
     return () => window.clearTimeout(t)
   }, [store])
+
+  useEffect(() => {
+    // 给「不认识 store、却要按 id 反查实体」的深层组件一条只读通路（见 store/live）。
+    // 不在这里注销：组件重挂时新实例会立刻覆盖；留一份旧引用只是内存里多一个指针，
+    // 但能避免「新实例已挂、旧实例卸载把通路置空」的竞态。
+    setLiveLearnStore(storeRef.current)
+  }, [])
 
   useEffect(() => {
     // 关窗前：先把当前状态排进队列，再同步落盘。
@@ -76,8 +97,17 @@ export function useLearnStore() {
    * 交回来的还是渲染期那个对象，就说明他没动，以 ref 上的最新一份为准。
    */
   const set = useCallback((next: LearnStore) => {
-    storeRef.current = next
-    setStore(next)
+    /*
+     * 「当前目标」在**唯一写入口**收敛（见 groups/currentGoal）：tab 组里所有目标的页签
+     * 住在同一格，页签栏 / 资源管理器 / 顶栏读 activeGoalId，智能体页的会话却按页签自己
+     * 绑的目标分桶——中间那些 goal-blind 的落点（settle 修 active、切目标取「本目标第一枚
+     * 页签」）只要挑到别目标的智能体页，同屏就出现两套「当前目标」。逐个写入口对齐是
+     * 补不完的，放在这里一次收口。
+     */
+    const reconciled = reconcileCurrentGoal(next)
+    storeRef.current = reconciled
+    setLiveLearnStore(reconciled)
+    setStore(reconciled)
   }, [])
 
   /** 读取最新已提交的 store，供 await 之后的异步流程取基准 */
@@ -92,6 +122,7 @@ export function useLearnStore() {
    */
   const patchQuiet = useCallback((fn: (s: LearnStore) => LearnStore) => {
     storeRef.current = fn(storeRef.current)
+    setLiveLearnStore(storeRef.current)
     saveLearnStore(storeRef.current)
   }, [])
 

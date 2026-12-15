@@ -1,20 +1,18 @@
 /*
- * 这个文件负责：工作区的三块「外壳」视图——
- * 顶栏与面包屑（Topbar / NodeTrail）、文档列里的节点提示与空态（NodeHints / EmptyDoc）、
+ * 这个文件负责：工作区的两块「外壳」视图——
+ * 顶栏（Topbar）、文档列里的节点提示与空态（NodeHints / EmptyDoc）、
  * 以及还没有任何目标时的初始页（GoalInput）。
  *
  * 它们都是纯展示：数据与回调全部由 props 传入，不读 store 的派生逻辑、也不碰磁盘。
  * 原先它们与工作区本体挤在同一个文件里，搬出来之后「改顶栏一颗按钮」不必再翻三千行正文。
  */
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Check, ChevronDown, Compass, FilePlus, FolderOpen, Globe, History, Menu, Sparkles, Star, X } from 'lucide-react'
+import { useMemo, useRef, useState, type ReactNode } from 'react'
+import { Check, Compass, FilePlus, FolderOpen, Globe, History, Menu, Network, Sparkles, Star } from 'lucide-react'
 import type { FavoriteItem, FavoriteRef, KnowledgeNode, LearnStore } from '../../../learn/types'
 import { favoriteKey } from '../../../learn/favorites'
 import type { RecentOpen } from '../../../learn/recents'
 import { useClock } from '../../../lib/clock'
-import { nodeById, pathToRoot } from '../../../learn/graph'
-import { plainSnippet } from '../../../learn/text'
 import { isElectron, isMac } from '../../../lib/native'
 import { useClampToViewport, useDismissOn } from '../../../lib/useDismiss'
 import {
@@ -33,22 +31,14 @@ import UpdateButton from '../../update/UpdateButton'
 import NoticeButton from '../../notice/NoticeButton'
 import LanButton from '../../lan/LanButton'
 import WindowControls from '../../WindowControls'
-import Bullseye from '../../Bullseye'
 import Logo from '../../Logo'
 import { RecentRow } from '../explorer/sections'
 import { DocTypeIcon, WebTabTypeIcon } from '../docTypes'
+import { PluginButton } from '../../plugins/PluginButton'
 import { t } from '../../../i18n'
 
 export function Topbar({
-  activeNode,
-  onSelectNode,
-  goalQuestion,
-  tabGroups,
-  onSwitchGoalGroup,
-  onDropGoalCache,
-  store,
   user,
-  onOpenSidebar,
   onOpenUser,
   onSignOut,
   onOpenSettings,
@@ -56,34 +46,40 @@ export function Topbar({
   onOpenUpdate,
   onOpenNotice,
   onOpenLan,
+  onOpenPluginPage,
   onToast: _onToast,
-  schedule,
+  schedule: _schedule,
   tools,
   scheduleRinging,
+  onToggleExplorer,
+  explorerOpen = false,
+  onToggleTopology,
+  topologyOpen = false,
+  hasNewNodes = false,
+  hasActiveGoal,
+  onTabsSlot,
 }: {
-  /** 日程入口（今天还有什么 + 手动安排；到点提醒的弹层也在这里，见 ScheduleButton） */
-  schedule: ReactNode
+  /** 日程入口（若单独传入） */
+  schedule?: ReactNode
   /** 工具入口（截图、录屏等实用工具箱，见 ToolsButton） */
   tools?: ReactNode
   /** 有日程正在响：顶栏整体渐变呼吸（样式见 styles/workspace.css 的 .moji-schedule-glow） */
   scheduleRinging?: boolean
-  /** **当前文档指向的那个节点**（本地文件页签、或一个页签都没有时为 null） */
-  activeNode: KnowledgeNode | null
-  /** 面包屑点某一级 → 跳到那个祖先节点 */
-  onSelectNode: (id: string) => void
-  goalQuestion: string
-  /**
-   * **存活的 tab 组**：目标名下还有实体页签留在文档区里的目标（看得见 + 切走收起来的
-   * 都算），按目标的先后排。目标名点开的下拉菜单列的就是它，点一行切过去。
-   */
-  tabGroups: Array<{ goalId: string; title: string; count: number; current: boolean }>
-  /** 切到一个目标的 tab 组（不强制落回大纲：那个组正开着什么就接着看什么） */
-  onSwitchGoalGroup: (goalId: string) => void
-  /** 清空该目标的 tab 组缓存（移出停靠场与当前活动页签） */
-  onDropGoalCache?: (goalId: string) => void
-  store: LearnStore
+  /** 顶栏资源管理器按钮：开 / 关全局浮动窗（Alt+R 同一个动作，见 lib/shortcuts） */
+  onToggleExplorer?: () => void
+  /** 资源管理器是否正开着：开时按钮保持按下态，不再只靠 hover 提示 */
+  explorerOpen?: boolean
+  /** 顶栏拓扑图按钮：开 / 关节点宇宙浮层（与双击 Ctrl 同一个动作） */
+  onToggleTopology?: () => void
+  /** 拓扑浮层是否正开着：开时按钮保持按下态 */
+  topologyOpen?: boolean
+  /** 当前目标还有没被选中过的新节点：拓扑图按钮持续脉冲 */
+  hasNewNodes?: boolean
+  /** 当前是否真的有激活目标：没有目标时不显示拓扑图入口 */
+  hasActiveGoal?: boolean
+  /** 顶栏中段的页签栏挂载点：聚焦格把自己的页签栏 portal 到这里（空白区就是页签栏） */
+  onTabsSlot?: (el: HTMLDivElement | null) => void
   user: User | null
-  onOpenSidebar: () => void
   onOpenUser: () => void
   onSignOut: () => void
   onOpenSettings: () => void
@@ -94,14 +90,14 @@ export function Topbar({
   onOpenNotice: () => void
   /** 打开局域网互联传输弹窗 */
   onOpenLan?: () => void
+  /** 顶栏插件列表项：打开插件自己注册的配置页 */
+  onOpenPluginPage?: (pluginId: string, pageId?: string) => void
   /** 顶栏那几个「还没做好」的按钮据此说明一句，而不是点了没反应 */
   onToast: (msg: string) => void
 }) {
   const appearance = useAppearance()
   /** 主题按钮的右键菜单：完整主题列表弹在这；null = 没弹 */
   const [themeMenu, setThemeMenu] = useState<{ x: number; y: number } | null>(null)
-  /** 目标名的下拉菜单（存活的 tab 组列表）；null = 没弹 */
-  const [goalMenu, setGoalMenu] = useState<{ x: number; y: number } | null>(null)
 
   return (
     <>
@@ -116,7 +112,7 @@ export function Topbar({
       */}
       <div
         className={
-          'app-drag no-print relative isolate z-20 flex h-14 shrink-0 items-center gap-2 border-b border-line bg-gradient-to-b from-card/90 to-paper/70 px-3 ' +
+          'app-drag no-print relative isolate z-20 flex h-10 shrink-0 items-center gap-2 bg-gradient-to-b from-card/90 to-paper/70 px-2.5 ' +
           (isElectron() && isMac() ? 'pl-[76px]' : '')
         }
       >
@@ -127,79 +123,86 @@ export function Topbar({
         pointer-events-none 保证它不吃任何点击——它是光，不是控件。
       */}
       {scheduleRinging && <div aria-hidden="true" className="moji-schedule-glow pointer-events-none absolute inset-0 -z-10" />}
-      <button
-        type="button"
-        title={t('打开知识节点')}
-        onClick={onOpenSidebar}
-        className="flex h-8 w-8 items-center justify-center rounded-md border-0 bg-transparent text-ink-soft transition hover:text-ink md:hidden"
-      >
-        <Menu size={17} />
-      </button>
-
-      {/* 目标名：应用的身份区，同时也是拖窗口的手感区。
-          logo 与「已掌握 x/y」都不在这里了——侧栏本来就有 logo，掌握进度要看去状态面板，
-          顶栏每多一个徽标，真正要看的「目标是什么」就淡一分。
-          点它弹**存活的 tab 组**下拉（见 GoalGroupsMenu）：切目标不必绕回侧栏树。 */}
-      <div className="flex min-w-0 items-center gap-2.5">
-        {goalQuestion ? (
-          <>
-            <Bullseye size={14} className="shrink-0 text-seal" />
-            {/* 宽度收窄一档：右边还挤着「当前位置」那一簇（见 NodeTrail） */}
+      {/* 三大块：左侧 300px 身份区（logo 与按钮组各靠一端）/ 中段按内容宽度的页签 / 右侧按内容收缩 */}
+      <div className="flex w-[300px] shrink-0 items-center justify-between gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 rounded-lg px-1 py-0.5">
+          <Logo size={20} />
+          <span className="text-[13px] font-semibold tracking-wide text-ink-strong">{t('归一')}</span>
+          <span className="hidden text-[9px] font-medium tracking-[0.14em] text-ink-faint sm:inline">UNYRA</span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          {onToggleExplorer && (
             <button
               type="button"
-              title={t('切换目标页签组')}
-              aria-haspopup="menu"
-              aria-expanded={!!goalMenu}
-              onClick={(e) => {
-                const r = e.currentTarget.getBoundingClientRect()
-                setGoalMenu((cur) => (cur ? null : { x: r.left, y: r.bottom + 4 }))
-              }}
+              title={t('资源管理器（Alt+R）')}
+              aria-label={t('资源管理器')}
+              aria-pressed={explorerOpen}
+              onClick={onToggleExplorer}
               className={
-                'flex min-w-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[13px] font-medium transition hover:bg-line/60 ' +
-                (goalMenu ? 'bg-line/60 text-ink-strong' : 'text-ink-strong')
+                'flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 transition-all ' +
+                (explorerOpen
+                  ? 'bg-seal/12 text-seal-deep ring-1 ring-inset ring-seal/25'
+                  : 'text-ink-soft hover:bg-line/60 hover:text-ink')
               }
             >
-              <span className="max-w-[24vw] truncate">{goalQuestion}</span>
-              <ChevronDown size={12} className="shrink-0 text-ink-faint" />
+              <span className="text-sky-500 dark:text-sky-400"><Menu size={15} /></span>
+              <span className="text-[11px]">资源管理</span>
             </button>
-          </>
-        ) : tabGroups.length > 0 ? (
-          <button
-            type="button"
-            title={t('选择页签组')}
-            aria-haspopup="menu"
-            aria-expanded={!!goalMenu}
-            onClick={(e) => {
-              const r = e.currentTarget.getBoundingClientRect()
-              setGoalMenu((cur) => (cur ? null : { x: r.left, y: r.bottom + 4 }))
-            }}
-            className={
-              'flex min-w-0 items-center gap-1.5 rounded-lg border border-seal/60 bg-seal/10 px-2 py-0.5 text-[12px] font-medium text-seal transition hover:bg-seal/15 animate-pulse shadow-sm shadow-seal/20 ' +
-              (goalMenu ? 'ring-2 ring-seal/40' : '')
-            }
-          >
-            <Bullseye size={13} className="shrink-0 text-seal" />
-            <span>{t('请选择页签组')}</span>
-            <ChevronDown size={12} className="shrink-0 text-seal" />
-          </button>
-        ) : (
-          <span className="text-[13px] font-medium tracking-wide text-ink-soft">{t('归一')}</span>
-        )}
+          )}
+          {hasActiveGoal && onToggleTopology && (
+            <button
+              type="button"
+              title={t('拓扑图（双击 Ctrl）')}
+              aria-label={t('拓扑图')}
+              aria-pressed={topologyOpen}
+              data-new-nodes={hasNewNodes || undefined}
+              onClick={onToggleTopology}
+              className={
+                'flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 transition-all ' +
+                (topologyOpen
+                  ? 'bg-seal/12 text-seal-deep ring-1 ring-inset ring-seal/25'
+                  : 'text-ink-soft hover:bg-line/60 hover:text-ink') +
+                (hasNewNodes ? ' moji-topo-new-pulse' : '')
+              }
+            >
+              <span className="text-violet-500 dark:text-violet-400"><Network size={14} /></span>
+              <span className="text-[11px]">拓扑图</span>
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* 当前位置（面包屑）：从文档区顶上那条面包屑行上移过来，正文区因此省下一行 */}
-      <NodeTrail node={activeNode} store={store} onSelect={onSelectNode} />
+      {/* 顶栏不再画面包屑：当前位置由页签标题表达，顶栏只留应用入口与全局入口 */}
 
+      {/* 中段页签容器默认按内容宽度（flex-initial），不再用 flex-1 占满：
+          页签右侧的空白留给顶栏本身（可拖动窗口），不当成一条点不动的假页签栏 */}
+      <div
+        ref={onTabsSlot}
+        // 顶栏整条是 app-drag（拖窗口），而页签本体是 role="tab" 的 div：
+        // 全局 no-drag 兜底只认 button/a/input/role=button，不认 role=tab，
+        // 所以这一片必须自己声明 no-drag，否则按下页签会被当成拖窗口。
+        // items-stretch：页签栏要占满顶栏的 40px。
+        className="topbar-tabs no-drag flex min-w-0 max-w-full flex-initial items-stretch self-stretch"
+      />
 
+      {/* 页签栏中段之后不再挂应用页入口：设置 / 智能体已经做成「长得像页签的应用入口」，
+          常驻在这块中段的最前面（同样 portal 进来，见 workspace/AppPageEntries），
+          页签栏搬去副栏时它们**留在顶栏原地**——不跟着那条栏跑（用户 2026-12-02） */}
 
-      {/* 右侧只留账号与窗口控制：保存状态、「新建目标」与「新页签」都不在顶栏——
+      {/* 右侧：更新 / 赞助 / 插件 / 工具 / 账号 / 窗口控制。保存状态、「新建目标」与「新页签」都不在顶栏——
           数据本就是实时保存的；新建目标与知识节点栏右上角那颗按钮是同一件事；
           新页签搬去了它真正长出来的地方（文档区页签栏最后一枚页签后面，见 TabBar 的 onNewTab） */}
-      <div className="ml-auto flex shrink-0 items-center gap-1.5">
+      <div className="ml-auto flex shrink-0 items-center gap-1">
         {/* 更新入口：只有新版本**下载完成**之后它才存在，见 components/update/UpdateButton */}
         <UpdateButton onOpenUpdate={onOpenUpdate} />
-        {/* 日程入口：「今天还剩什么」，与账号那一簇同属右侧 */}
-        {schedule}
+        {/* 赞助支持独立开发入口：排在「插件」左边（用户 2026-12-06 定的位置）——
+            悬停浮出赞赏码与致谢名单，见 components/sponsor/SponsorButton */}
+        <SponsorButton />
+        {/* 插件入口：悬停列出所有已启用插件，点一项打开插件自己画的配置页 */}
+        {onOpenPluginPage && (
+          <PluginButton onOpenPage={onOpenPluginPage} onOpenSettings={onOpenSettings} />
+        )}
+        {/* 工具入口：已整合截图、日程与计算器 */}
         {tools}
         <UserMenu
           user={user}
@@ -208,9 +211,6 @@ export function Topbar({
           onOpenUsage={onOpenUsage}
           onSignOut={onSignOut}
         />
-
-        {/* 赞助支持独立开发入口（鼠标悬停浮出 Maxwell 的赞赏码与寄语） */}
-        <SponsorButton />
 
         {/*
           主题：点一下在「跟随系统 → 浅色 → 深色」之间轮换。
@@ -270,20 +270,7 @@ export function Topbar({
       {/*
         主题菜单必须渲染在顶栏那个 div **外面**：顶栏的 backdrop-blur 会把自己变成
         fixed 定位的包含块，菜单的 fixed 坐标会被解释成「相对顶栏」，弹到视口外去。
-        目标名的 tab 组菜单同一个道理。
       */}
-      {goalMenu && (
-        <GoalGroupsMenu
-          menu={goalMenu}
-          groups={tabGroups}
-          onPick={(goalId) => {
-            onSwitchGoalGroup(goalId)
-            setGoalMenu(null)
-          }}
-          onDropGoalCache={onDropGoalCache}
-          onClose={() => setGoalMenu(null)}
-        />
-      )}
       {themeMenu && (
         <ThemeMenu
           menu={themeMenu}
@@ -363,87 +350,6 @@ function ThemeMenu({
   )
 }
 
-/**
- * 顶栏目标名的下拉菜单：**存活的 tab 组**列表，点一行切过去。
- *
- * 「存活」= 这个目标的页签此刻真的有实体留在文档区里（看得见的那几枚 + 切走时收起来
- * 的那几枚都算）。空组（还没开过 / 全关光了）不在这里出现——那种目标从侧栏切就行；
- * 这里回答的是「我刚才那几个目标分别开着什么，一按切回去」。行尾的数字是那一组的页签数，
- * 当前所在的一组带勾。菜单与主题菜单同一套开合与夹取（见 useDismissOn / useClampToViewport）。
- */
-function GoalGroupsMenu({
-  menu,
-  groups,
-  onPick,
-  onDropGoalCache,
-  onClose,
-}: {
-  menu: { x: number; y: number }
-  groups: Array<{ goalId: string; title: string; count: number; current: boolean }>
-  onPick: (goalId: string) => void
-  onDropGoalCache?: (goalId: string) => void
-  onClose: () => void
-}) {
-  const ref = useRef<HTMLDivElement | null>(null)
-  useDismissOn({ onClose })
-  useClampToViewport(ref, menu)
-  return (
-    <div
-      ref={ref}
-      role="menu"
-      onMouseDown={(e) => e.stopPropagation()}
-      onContextMenu={(e) => {
-        e.preventDefault()
-        e.stopPropagation()
-      }}
-      className="moji-in-soft fixed z-[70] min-w-[220px] max-w-[330px] rounded-lg border border-line-strong bg-card p-1 shadow-[0_12px_36px_rgba(31,27,23,0.24)]"
-    >
-      <div className="px-2.5 py-1 text-[10.5px] text-ink-faint">{t('目标页签组（点一行切过去）')}</div>
-      {groups.length ? (
-        groups.map((g) => (
-          <div
-            key={g.goalId}
-            className="group/item flex w-full items-center gap-1 rounded-md py-0.5 pl-2 pr-1.5 transition hover:bg-line/60"
-          >
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => onPick(g.goalId)}
-              className={
-                'flex min-w-0 flex-1 items-center gap-2 py-1 text-left text-[12px] ' +
-                (g.current ? 'font-medium text-ink-strong' : 'text-ink')
-              }
-            >
-              <Bullseye size={12} className={'shrink-0 ' + (g.current ? 'text-seal' : 'text-ink-faint')} />
-              <span className="min-w-0 flex-1 truncate">{g.title}</span>
-              <span className="shrink-0 font-mono text-[10.5px] text-ink-faint">{g.count}</span>
-              {g.current && <Check size={12} className="shrink-0 text-seal" />}
-            </button>
-            {onDropGoalCache && (
-              <button
-                type="button"
-                title={t('清空该组缓存')}
-                aria-label={t('清空该组缓存')}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  onDropGoalCache(g.goalId)
-                }}
-                className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-faint opacity-0 transition-opacity hover:bg-line hover:text-ink-strong group-hover/item:opacity-100 cursor-pointer"
-              >
-                <X size={12} />
-              </button>
-            )}
-          </div>
-        ))
-      ) : (
-        <div className="px-2.5 py-2 text-[11px] leading-relaxed text-ink-faint">
-          {t('还没有存活的页签组：切到某个目标，开一份文档就会出现在这里')}
-        </div>
-      )}
-    </div>
-  )
-}
-
 /* ---------- 文档列里的节点提示 / 空态 ---------- */
 
 /**
@@ -493,6 +399,7 @@ export function EmptyDoc({
   onOpenFavorite,
   recents = [],
   onOpenRecent,
+  onRemoveRecent,
 }: {
   /** 新建文件：就地换成一枚临时编辑页签（见 learn/types 的 draft） */
   onNewFile?: () => void
@@ -509,6 +416,8 @@ export function EmptyDoc({
   /** 最近打开栏的数据：recentOpens(store) 的那一份 */
   recents?: RecentOpen[]
   onOpenRecent?: (item: RecentOpen) => void
+  /** 从最近打开里移除一条（节点只清最近时间，本地文件只移出列表，都不删本体） */
+  onRemoveRecent?: (item: RecentOpen) => void
 }) {
   /** 那一列相对时间（「刚刚」→「3 分钟前」）要跟着真实时间走：时钟只订在这一页上 */
   const now = useClock(30_000)
@@ -595,6 +504,7 @@ export function EmptyDoc({
                     item={item}
                     now={now}
                     onOpen={() => onOpenRecent?.(item)}
+                    onRemove={onRemoveRecent ? () => onRemoveRecent(item) : undefined}
                   />
                 ))}
               </div>
@@ -697,106 +607,5 @@ function FavoriteRow({ item, title, onOpen }: { item: FavoriteItem; title: strin
       )}
       <span className="min-w-0 flex-1 truncate text-[12.5px] text-ink">{title}</span>
     </button>
-  )
-}
-
-
-/**
- * 滚到最右端用的「足够大」的值。
- *
- * 为什么不是 `el.scrollWidth`：读它会把待处理的样式与布局**就地结算掉**（一次完整的
- * 布局，日志里量到约 0.5ms），而这一步在每次当前节点变化时都要走。给一个远超任何
- * 面包屑宽度的值，浏览器自己会夹到真实的最大滚动位置——同样滚到最右端，但不读几何。
- */
-const SCROLL_TO_END = 1e7
-
-/**
- * 顶栏里的「我在哪」：一条面包屑。
- *
- * 这一簇原先是文档区顶上的一条独立行，现在提到顶栏：左边是「学什么」（目标），
- * 右边是「学到哪」（当前节点），一行读完，正文区省下一行。
- *
- * 学习状态徽标与关系摘要（前置几个、被几个依赖）都从这儿撤了：它们是次要信息，
- * 常驻顶栏只会把面包屑挤成一段省略号——状态面板与节点详情才是它们该在的地方。
- *
- * 停在目标根节点上时不画面包屑——那一段与左边的目标名重复。
- */
-export function NodeTrail({
-  node,
-  store,
-  onSelect,
-}: {
-  node: KnowledgeNode | null
-  store: LearnStore
-  onSelect: (id: string) => void
-}) {
-  const scrollRef = useRef<HTMLDivElement>(null)
-  const rootId = node ? (store.goals.find((g) => g.id === node.goalId)?.rootNodeId ?? null) : null
-
-  /*
-   * 滚轮横滚：鼠标纵向滚轮也能横向平滑滚动面包屑，类似 tab 栏。
-   */
-  useEffect(() => {
-    const el = scrollRef.current
-    if (!el) return
-    const onWheel = (e: WheelEvent) => {
-      const dx = Math.abs(e.deltaX) >= Math.abs(e.deltaY) ? e.deltaX : e.deltaY
-      if (!dx || el.scrollWidth <= el.clientWidth) return
-      el.scrollLeft += dx
-      e.preventDefault()
-    }
-    el.addEventListener('wheel', onWheel, { passive: false })
-    return () => el.removeEventListener('wheel', onWheel)
-  }, [])
-
-  // 当前节点切换时，平滑滚动至最右端（当前节点）
-  useEffect(() => {
-    const el = scrollRef.current
-    if (!el) return
-    el.scrollTo({ left: SCROLL_TO_END, behavior: 'smooth' })
-  }, [node?.id])
-
-  if (!node) return null
-  const trail = (rootId ? pathToRoot(store, rootId, node.id) : null) ?? []
-
-  return (
-    <div
-      ref={scrollRef}
-      style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
-      className="no-drag flex min-w-0 max-w-[28vw] shrink-0 items-center gap-1 overflow-x-auto text-[11px] text-ink-faint [&::-webkit-scrollbar]:hidden"
-    >
-      <span className="mx-0.5 h-5 w-px shrink-0 bg-line-strong/60" />
-
-      {/* 面包屑本身就是入口：点任意一级回到那个祖先节点 */}
-      {trail.length > 1 &&
-        trail.map((id, i) => {
-          const n = nodeById(store, id)
-          if (!n) return null
-          const last = i === trail.length - 1
-          return (
-            <span key={id} className="flex shrink-0 items-center gap-1">
-              {i > 0 && <span className="shrink-0 select-none text-line-strong">›</span>}
-              <button
-                type="button"
-                onClick={() => onSelect(id)}
-                disabled={last}
-                // 悬停显示该节点的描述（描述不再占用正文版面）
-                title={n.description ? `${n.title}\n\n${plainSnippet(n.description, 600)}` : n.title}
-                className={`max-w-[120px] truncate rounded px-1 py-px transition ${
-                  last ? 'font-medium text-ink-strong' : 'hover:bg-line/60 hover:text-ink'
-                }`}
-              >
-                {n.title}
-              </button>
-            </span>
-          )
-        })}
-
-      {node.id === rootId && (
-        <span className="shrink-0 rounded border border-line bg-paper px-1.5 py-px text-[10px] text-ink-faint">
-          {t('目标')}
-        </span>
-      )}
-    </div>
   )
 }

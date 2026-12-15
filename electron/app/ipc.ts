@@ -11,22 +11,21 @@ import path from 'node:path'
 import { canOpenExternal } from '../link-core'
 import { setLocale, t } from '../i18n'
 import { registerPluginIpc } from '../plugins'
+import { registerPluginExtrasIpc } from '../pluginExtras'
 import { allowedHostList, setAllowedHosts } from '../proxy'
-import { registerRunnerIpc } from '../runner'
 import { closeBehavior, markLocalOwnWrite, registerStorageIpc, setCloseBehavior, setUiLocale, uiLocale } from '../storage'
 import { registerUpdateIpc } from '../update'
-import { registerVoiceIpc } from '../voice'
-import { registerOcrIpc } from '../ocr'
-import { registerTtsIpc } from '../tts'
+import { registerCapabilitiesIpc } from '../capabilities'
 import { registerExamIpc } from './examWindow'
 import { applyAppIcon } from './applyIcon'
 import { rebuildAppMenu, logoSvgPath, appIcon } from './icon'
 import { showMainWindow, flashMainWindow, mainWindow } from './windows'
-import { rebuildTrayMenu, hideToTray, quitApp, showTrayBalloon } from './tray'
+import { rebuildTrayMenu, hideToTray, quitApp, showTrayBalloon, clearCloseFallback, setTrayUnread } from './tray'
 import { pdfFooter, pdfPageSize, saveFilters } from './exportPdf'
 import type { ExportPdfPayload } from './exportPdf'
 import { getFocusedAppName } from './focusedApp'
 import { copyDataUrlToClipboard } from './clipboardHelper'
+import { queryImeViaHelper, setImeViaHelper } from './screenHelperHost'
 
 /* ---------- IPC ---------- */
 
@@ -68,18 +67,25 @@ export function registerIpc(): void {
   // 启动时渲染层读一次存档（见 src/lib/uiLocale 的 loadUiLocale）
   ipcMain.handle('ui-locale:get', () => uiLocale())
 
+  /**
+   * 输入法自动切换（vim 的普通模式要英文直通，见 src/lib/imeSwitch）：
+   * 走常驻的 screenHelper（认**前台窗口**的键盘布局 HKL——就是宿主窗口自己），
+   * 读回/切换都只是投递；助手不在场（非 win32、WebUI）时回 null/false。
+   */
+  ipcMain.handle('ime:get', () => queryImeViaHelper())
+  ipcMain.handle('ime:set', (_e, hkl: unknown) =>
+    setImeViaHelper(typeof hkl === 'number' && Number.isFinite(hkl) ? hkl : 0),
+  )
+
   // 全局设置与本机文件读写（window.mojiNative.storage）
   registerStorageIpc()
   // 插件目录：列出 / 读源码 / 开关（window.mojiNative.plugins，见 electron/plugins.ts）
   registerPluginIpc()
-  // 代码块伪编译：产物的持久化与运行时唯一的联网出口（见 electron/runner.ts）
-  registerRunnerIpc()
-  // 语音模型的下载与读取（见 electron/voice.ts）：渲染层够不着外网，这条通道由主进程走
-  registerVoiceIpc()
-  // OCR 文字识别模型与推理通道（见 electron/ocr.ts）
-  registerOcrIpc()
-  // TTS 语音合成模型与推理通道（见 electron/tts.ts）
-  registerTtsIpc()
+  // 插件第二批通道：KV 小存储与通用 HTTP（见 electron/pluginExtras.ts）
+  registerPluginExtrasIpc()
+  // 模型能力（TTS / STT / OCR / Files API，见 electron/capabilities/）：三个能力接入
+  // DeepSeek 或用户自架的本地适配器后，网络调用都由主进程发起（渲染层 CSP 够不着外网）
+  registerCapabilitiesIpc()
 
   // 自动更新（window.mojiNative.update）
   registerUpdateIpc()
@@ -145,8 +151,8 @@ export function registerIpc(): void {
   })
 
   /**
-   * 运行时图标换色（lib/appIcon）：主进程出 SVG 原文、收染色结果，
-   * 染色画在渲染层画布上（主进程没有 DOM，nativeImage 也解不了 SVG）。
+   * 运行时画图标（lib/appIcon）：主进程出 SVG 原文、收渲染层画好的 PNG，
+   * 绘制发生在渲染层画布上（主进程没有 DOM，nativeImage 也解不了 SVG）。
    */
   ipcMain.handle('app:logoSource', () => {
     try {
@@ -162,12 +168,40 @@ export function registerIpc(): void {
     applyAppIcon(image)
     return true
   })
+  /**
+   * 托盘未读：图标由渲染层画好（红点、主题底板都在那边），主进程只负责设置与
+   * tooltip / 右键菜单。count=0 时走普通图标并清空未读摘要。
+   */
+  ipcMain.handle('app:setTrayUnread', (_e, payload: unknown) => {
+    if (!payload || typeof payload !== 'object') return false
+    const record = payload as Record<string, unknown>
+    const icon = typeof record.icon === 'string' ? record.icon : ''
+    if (!icon.startsWith('data:image/png')) return false
+    const image = nativeImage.createFromDataURL(icon)
+    if (image.isEmpty()) return false
+    const count = typeof record.count === 'number' && Number.isFinite(record.count) ? Math.max(0, Math.floor(record.count)) : 0
+    const entries = Array.isArray(record.entries)
+      ? record.entries
+          .filter((entry): entry is { name: string; count: number } => Boolean(entry) && typeof entry === 'object')
+          .map((entry) => ({
+            name: typeof (entry as { name?: unknown }).name === 'string' ? (entry as { name: string }).name.trim() : '',
+            count:
+              typeof (entry as { count?: unknown }).count === 'number'
+                ? Math.max(0, Math.floor((entry as { count: number }).count))
+                : 0,
+          }))
+          .filter((entry) => entry.count > 0)
+      : []
+    setTrayUnread(image, count > 0 ? { count, entries } : null)
+    return true
+  })
 
   /**
    * 渲染层对关窗询问的回答。
    * remember（对话框里勾了「不再询问」）为真时，把这次的选择直接存成策略，下次不再问。
    */
   ipcMain.handle('window:closeDecision', (_e, action: unknown, remember: unknown) => {
+    clearCloseFallback()
     if (remember === true && (action === 'close' || action === 'tray')) setCloseBehavior(action)
     if (action === 'tray') hideToTray()
     else if (action === 'close') quitApp()

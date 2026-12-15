@@ -9,20 +9,19 @@
  * - useSideColumns / SplitRow / useHostWiring —— 两列骨架、宿主注册接线；
  * - useDocSaveFlow / useDeleteFlows / DeleteConfirms —— 保存与删除两类确认流；
  * - useExportFlow / useUnrTransfer —— 导出三条路与 .unr 分享包；
- * - useTabDnd / useLinkHandlers / useWsActions —— 拖拽分屏、链接跳转、工作区文件；
- * - useFavorites / useEssayFlow / useWsActions / useMemoryActions —— 收藏/随笔/文件/记忆；
- * - useScreenshotTool / useTraceWindow / goalFocus —— 截图、轨迹窗、落点缓存槽；
+ * - useLinkHandlers / useWsActions —— 链接跳转、工作区文件；
+ * - useFavorites / useWsActions / useMemoryActions —— 收藏/文件/记忆；
+ * - useScreenshotTool / goalFocus —— 截图与落点缓存槽；
  * - useAgentTabActions / AgentSlot —— agent 栏的页签动作与整块 JSX；
  * - useCanvasChannel / quoteTarget / videoTabBridge —— 画布通道、引用块解析、视频桥；
  * - useConceptActions / useLibraryActions / useScheduleFlow / useWorkflowStarters /
  *   useExplorerUndo / examTools —— 选区动作、库动作、日程、工作流启动器、撤回、试卷工具。
  *
- * renderGroup / renderLayout 刻意留在这里（见它们头上的说明）——
- * 它们与页签编排的派生值咬合最深，是下一轮拆分的对象。
+ * renderGroup 刻意留在这里（见它头上的说明）——
+ * 它与页签编排的派生值咬合最深，是下一轮拆分的对象。
  */
 
 import {
-  Fragment,
   useCallback,
   useEffect,
   useMemo,
@@ -30,7 +29,6 @@ import {
   useState,
   useSyncExternalStore,
   type ComponentProps,
-  type ReactNode,
 } from 'react'
 import { Download } from 'lucide-react'
 import type {
@@ -49,12 +47,9 @@ import {
   activateIn,
   activeIdsOf,
   allTabs,
-  claimTab,
-  closeIds,
+  claimTab, closeIds, ensureGoalAgentTeamTab,
   findTab,
-  focusedGroup,
   focusedTab,
-  goalTabsOf,
   groupIdOfTab,
   groupOf,
   openAnchorOutline,
@@ -66,47 +61,38 @@ import {
   visibleTabs,
   withGroup,
   withOwners,
-  type DocLayout,
 } from '../../learn/groups'
-import { isTabPinned, reorderTabs, tabKey, tabNodeId, tabTitle, tabTrail, fileNameOf as localFileNameOf } from '../../learn/tabs'
-import { setZenActive } from '../../learn/zen'
+import { isAlwaysPinnedRef, isTabPinned, reorderTabs, tabKey, tabTitle, tabTrail, fileNameOf as localFileNameOf } from '../../learn/tabs'
 import type { BrowserDeps } from '../../learn/web/browserOps'
 import { webviewOf } from '../../learn/web/webviewRegistry'
 import {
-  addConversation,
   conversationById,
-  deleteConversation,
   ensureConversation,
   latestConversation,
   resolveDisplayedConversation,
   nodeById,
-} from '../../learn/graph'
+} from '../../learn/v4/view'
 import {
   agentTabKey,
   upsertAgentTab,
   visibleAgentTabs,
   withAgentTabs,
 } from '../../learn/agentTabs'
-import type { AgentTabRef } from '../../learn/types'
 import { attemptBrief, examAttempted, examTotalPoints } from '../../learn/exam'
 import { useExamBridge } from '../../learn/useExamBridge'
 import { makeConversation, nodeDocRel } from '../../learn/store'
 import { loadAgentSettings, subscribeAgentSettings } from '../../agent/settings'
-import { subscribeDrops } from '../../agent/contextDebug'
-import { freeConversationById, getFreeConversations, subscribeFreeChat } from '../../learn/freeChat'
 import ExportDialog from './ExportDialog'
-import FloatWindow from '../FloatWindow'
-import { usePresence } from '../../lib/presence'
 import StructOverlay from './workspace/StructOverlay'
-import { pruneImages } from '../../learn/images'
+import { useVimGlobalTabOps } from './workspace/useVimGlobalTabOps'
 import { queueOf, shouldEnqueue } from '../../learn/agentQueue'
 import { nodePathOf } from '../../learn/paths'
-import { nodeDocPath } from '../../learn/files'
+import { nodeDocPath } from '../../learn/store/assets'
 import { createNodeDocImageResolver, type LocalImageResolver } from '../../lib/docImages'
 import { revealLocalFile, revealPath } from '../../lib/storage'
 import { useAppearance } from '../../lib/appearance'
+import GlobalResourceExplorer, { TOGGLE_EXPLORER_EVENT } from './resource-explorer/GlobalResourceExplorer'
 import { useLearnStore } from '../../learn/useLearnStore'
-import { useShortcut } from '../../lib/useShortcut'
 
 import { syncProxyHosts } from '../../ai/http'
 import {
@@ -120,84 +106,65 @@ import {
 } from '../../ai/settings'
 import { REASONING_LABEL, type ReasoningEffort } from '../../ai/types'
 import { useAgent } from '../../learn/useAgent'
-import ExplorerSidebar, {
-  type ExamActions,
-  type NodeDocActions,
-} from './ExplorerSidebar'
-import { focusAgentInput } from '../../lib/agentFocus'
 import { focusWebAddress } from './web/addressFocus'
-import { readSuperDoc } from '../../learn/superdocs'
-import { superDocsOf } from '../../learn/types'
+import { getNode, getNodeOfKind, getNodesByGoal, getNoteNodesOfDoc, getParent, getSuperdocsOfDoc, hasNewNodes } from '../../learn/v4/selectors'
+import { updateNodeInStore } from '../../learn/v4/storeOps'
 import { findMethod, runMethodEntry } from '../../learn/methods'
 import { learnSandboxOps } from '../../learn/useAgent'
 import { buildStandaloneApi } from '../../agent/tools'
 import { isWeb, native } from '../../lib/native'
-import EssayDock from './essay/EssayDock'
-import { useDoubleCtrl } from '../../lib/useDoubleCtrl'
 import type { DocSource } from './NodeNote'
 import ConfirmDialog from '../ConfirmDialog'
-import ContextDebugger from '../agent/ContextDebugger'
-import { resetPrefixGate } from '../../agent/prefixGate'
 import { docAreaElement, locateNeedle, scrollToDoc, visibleDocBody } from '../../lib/docDom'
 import { nodeRevealKey, requestSourceReveal } from '../../lib/docReveal'
 import { readRecentTabs, residentIds } from '../../learn/resident'
 import type { UiPointRequest } from '../../agent/tools'
 import type { Conversation } from '../../agent/types'
 import type { Props } from './workspace/constants'
-import { SIDE_ANIM_MS } from './workspace/constants'
 import { emptyNote, paneInfo, paneOf } from './workspace/panes'
 import { DocPane } from './workspace/DocPane'
-import { ScheduleDock } from './workspace/docks'
-import ToolsButton from '../tools/ToolsButton'
+import { ToolsDock } from './workspace/docks'
 import ScreenshotModal from '../tools/ScreenshotModal'
 import { Topbar } from './workspace/chrome'
-import { CreateGoalDialog } from './workspace/CreateGoalDialog'
-import { useSideColumns } from './workspace/useSideColumns'
-import SplitRow from './workspace/SplitRow'
+import { useAgentTeamHost } from './workspace/useAgentTeamHost'
 import { useDocSaveFlow } from './workspace/useDocSaveFlow'
 import { useExportFlow } from './workspace/useExportFlow'
-import { useTabDnd } from './workspace/useTabDnd'
 import { useLinkHandlers } from './workspace/useLinkHandlers'
 import { useLibraryActions } from './workspace/useLibraryActions'
 import { useExplorerUndo } from './workspace/useExplorerUndo'
 import { useConceptActions } from './workspace/useConceptActions'
 import { useScheduleFlow, useScheduleReminder } from './workspace/useScheduleFlow'
 import { useWorkflowStarters } from './workspace/useWorkflowStarters'
-import { examNeedingWork, makeExamDeps } from './workspace/examTools'
+import { examNeedingWork, makeExamDeps, pinnedExamOf } from './workspace/examTools'
 import { hasExamFigures, selfCheckExamFigures } from './workspace/examImageCheck'
 import { goalFocusByGoal } from './workspace/goalFocus'
-import { useTraceWindow } from './workspace/useTraceWindow'
 import { useScreenshotTool } from './workspace/useScreenshotTool'
+import { usePluginWorkspaceHost } from './workspace/usePluginWorkspaceHost'
 import { useMemoryActions } from './workspace/useMemoryActions'
 import { useFavorites } from './workspace/useFavorites'
 import { useUnrTransfer } from './workspace/useUnrTransfer'
-import { useEssayFlow } from './workspace/useEssayFlow'
 import { useWsActions } from './workspace/useWsActions'
 import { useCanvasChannel } from './workspace/useCanvasChannel'
+import { useTabNodeActions } from './workspace/useTabNodeActions'
 import { useAgentTabActions } from './workspace/useAgentTabActions'
 import { useDeleteFlows } from './workspace/useDeleteFlows'
 import { DeleteConfirms } from './workspace/DeleteConfirms'
-import { AgentSlot } from './workspace/AgentSlot'
+import type { ExamActions, NodeDocActions } from './explorer/types'
+import type { AgentSlotDeps } from './workspace/AgentSlot'
 import { useHostWiring } from './workspace/useHostWiring'
-import { renderGroupBody } from './workspace/GroupBody'
-import { useTabOpening } from './workspace/useTabOpening'
+import { GroupBodyHost } from './workspace/GroupBodyHost'
+import { useTabOpening, waitForAgentWebTabReady } from './workspace/useTabOpening'
+import { useStructOverlay } from './workspace/useStructOverlay'
 import { useChipOpening } from './workspace/useChipOpening'
+import { useMouseNavTabs } from './workspace/useMouseNavTabs'
+import { useWorkspaceShortcuts } from './workspace/useWorkspaceShortcuts'
+import { nextDefaultGoalTitle } from './workspace/goalNaming'
 import { t } from '../../i18n'
-
-/**
- * 没有随笔时的空数组常量已随随笔域迁入 workspace/useEssayFlow。
- */
-
-
+import { useAgentPageUnread } from './workspace/useAgentUnreadEffects'
 export default function LearnWorkspace({
-  user,
-  onRootChanged,
-  onOpenUser,
-  onSignOut,
-  onToast,
-  onOpenUpdate,
-  onOpenNotice,
-  onOpenLan,
+  user, users, onSelectUser, onCreateUser, onUpdateUser, onDeleteUser,
+  onRootChanged, onOpenUser: onOpenUserProp, onSignOut, onToast,
+  onOpenUpdate, onOpenNotice, onOpenLan,
 }: Props) {
   const { store, set, getLatest, patchQuiet, flush } = useLearnStore()
   /*
@@ -213,8 +180,7 @@ export default function LearnWorkspace({
   /** 全部页签，按**布局顺序**排——它仍是「页签是否已被打开过」的判据（见 openTab / 常驻名额） */
   const tabs = useMemo(() => allTabs(docs), [docs])
   const activeTab = useMemo(() => focusedTab(docs), [docs])
-  const activeTabId = activeTab?.id ?? null
-
+  const agentUnread = useAgentPageUnread(store, user, activeTab)
   /**
    * **当前目标**：页签栏按它过滤（见 groups/goals）。
    *
@@ -236,8 +202,8 @@ export default function LearnWorkspace({
    * 这里再过一次 reconcileOwners，保证「看不到的页签」这件事不会发生。
    */
   const tabOwners = useMemo(
-    () => reconcileOwners(docs.tabOwners, tabs, goalOfNode),
-    [docs.tabOwners, tabs, goalOfNode],
+    () => reconcileOwners(docs.tabOwners, tabs, goalOfNode, tabGoalId),
+    [docs.tabOwners, tabs, goalOfNode, tabGoalId],
   )
 
   // 结构页签保底去重与对齐：目标换根、历史并发开签等情况可能导致重复的结构页签，此处保证全局至多一枚
@@ -259,7 +225,8 @@ export default function LearnWorkspace({
    */
   const paneActiveIds = useMemo(() => new Set(activeIdsOf(docs)), [docs])
   const shownTabs = useMemo(
-    () => visibleTabs(tabs, tabOwners, tabGoalId, paneActiveIds),
+    // 结构页已移除：outline 只作为目标组的内部锚，不再出现在页签栏里
+    () => visibleTabs(tabs, tabOwners, tabGoalId, paneActiveIds).filter((t) => t.ref.kind !== 'outline'),
     [tabs, tabOwners, tabGoalId, paneActiveIds],
   )
   const shownTabIds = useMemo(() => new Set(shownTabs.map((t) => t.id)), [shownTabs])
@@ -271,30 +238,13 @@ export default function LearnWorkspace({
    * 在独立窗口里改了之后宿主这边的快照要能跟着变——订阅是唯一能拿到那次通知的口子。
    */
   const agentSettings = useSyncExternalStore(subscribeAgentSettings, loadAgentSettings)
-  const [createGoalOpen, setCreateGoalOpen] = useState(false)
-  const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [, setSidebarOpen] = useState(false)
 
   /*
    * 学习状态与试卷**都没有应用内的窗口**：两块都是文档区右上角悬浮组里的一块 tip
    * （鼠标经过即展开，见 components/learn/DocFloat），试卷的作答在独立的考试窗口里
    * （见 learn/useExamBridge 与 ExamWindow）。所以这里没有它们的开关。
    */
-  /** 上下文比对调试器：悬浮窗口（可拖动），只在开发者模式里打开（见 AgentSettingsPanel 的开发者分页） */
-  const debugWin = usePresence()
-  const openContextDebugger = debugWin.setOpen
-  // 命中骤降定格成报告时自动弹出（开发者开关开着才弹；见 agent/contextDebug 与 ToolsTab 的开关）
-  useEffect(
-    () =>
-      subscribeDrops(() => {
-        if (loadAgentSettings().dev.contextDebugger) openContextDebugger(true)
-      }),
-    [openContextDebugger],
-  )
-  /*
-   * 上下文轨迹：独立 Electron 窗口（见 workspace/useTraceWindow）。
-   * 主窗口是数据拥有者：打开时把当前激活会话整份递过去，开着期间随数据变化持续 push。
-   */
-  const { openContextTrace } = useTraceWindow({ store })
   /*
    * 文档区查找 / 替换条：null = 关着，'find' = 只有查找行，'replace' = 展开替换行。
    * focusTick 每次按快捷键都 +1：条子开着时再按一次 Ctrl+F，要把焦点抢回查找框。
@@ -333,48 +283,22 @@ export default function LearnWorkspace({
     store.goals.find((g) => g.id === activeNode?.goalId) ??
     null
   const activeGoalId = activeGoal?.id ?? null
+  const [explorerOpen, setExplorerOpen] = useState(false)
 
   /*
-   * 节点宇宙浮层（快捷键 learn.structPopout，默认 F1，浮层本体见 workspace/StructOverlay）：
+   * 节点宇宙浮层的开 / 关状态（进出场、双击 Ctrl、快捷键、顶栏按钮共用一套）。
    * 当前页签不是大纲时，按键把这个目标的宇宙弹成文档区上方的浮层；再按一次或 Esc 收回。
-   * 目标从当前页签绑定的节点现查，查不到落回当前目标；连目标都没有就 toast 指路。
    */
-  const [structOverlayGoal, setStructOverlayGoal] = useState<string | null>(null)
-  const toggleStructOverlay = useCallback(() => {
-    if (structOverlayGoal) {
-      setStructOverlayGoal(null)
-      return
-    }
-    const ref = activeTab?.ref
-    if (ref && ref.kind === 'outline') return
-    const nid = ref ? tabNodeId(ref) : null
-    const tabNode = nid ? nodeById(store, nid) : null
-    const gid = tabNode?.goalId ?? activeGoalId
-    if (!gid) {
-      onToast(t('先建一个学习目标，才有节点宇宙可看'))
-      return
-    }
-    setStructOverlayGoal(gid)
-  }, [structOverlayGoal, activeTab, store, activeGoalId, onToast])
-  // 双击 Ctrl 或快捷键（默认 F2）：唤出 / 收起节点宇宙浮层
-  useDoubleCtrl(toggleStructOverlay)
-  useShortcut('learn.structPopout', { down: toggleStructOverlay })
+  const {
+    goalId: structOverlayGoal,
+    closing: structOverlayClosing,
+    openGoal: openStructOverlayForGoal,
+    close: closeStructOverlay,
+    toggle: toggleStructOverlay,
+  } = useStructOverlay({ activeTab, store, activeGoalId, onToast })
 
   /* ---------- 实用工具箱：屏幕截图（见 workspace/useScreenshotTool） ---------- */
   const { screenshotImage, setScreenshotImage, handleStartScreenshot } = useScreenshotTool({ onToast })
-
-  /**
-   * 顶栏标题只在文档区确实存在目标根大纲时显示。activeNodeId 是导师上下文，关闭文档后
-   * 可能仍然保留；如果不加这道门，文档区已经空了，Topbar 却会继续显示旧目标标题。
-   */
-  const hasTargetTabs = useMemo(() => {
-    if (!activeGoal) return false
-    const owners = store.docArea.tabOwners
-    const goalOfNode = (nodeId: string) =>
-      nodeById(store, nodeId)?.goalId ?? (store.goals.some((g) => g.id === nodeId) ? nodeId : null)
-    return goalTabsOf(owners, tabs, goalOfNode, activeGoal.id).length > 0
-  }, [activeGoal, store, tabs])
-  const topbarGoalQuestion = hasTargetTabs ? (activeGoal?.title || activeGoal?.question || '') : ''
 
   /*
    * 记忆的写入口（见 workspace/useMemoryActions）：目标由调用方给——工作记忆落进哪个
@@ -390,23 +314,6 @@ export default function LearnWorkspace({
    * （见 retargetNode），但反过来点导师页签不动文档区。两条线在 retargetNode 汇合。
    */
   const agentTabs = useMemo(() => store.agentTabs ?? [], [store.agentTabs])
-  /*
-   * 固定聊天页签：栏上最左、常驻、不落 store——每一轮渲染在列表前合成一枚。
-   * 它展示的会话 = freeConvId（点选/新建时记下），丢了就回落到最近一段。
-   */
-  const freeChats = useSyncExternalStore(subscribeFreeChat, getFreeConversations)
-  const [freeConvId, setFreeConvId] = useState<string | null>(null)
-  const currentFreeConvId =
-    freeConvId && freeConversationById(freeConvId) ? freeConvId : (freeChats[0]?.id ?? null)
-  const freeTabRef = useMemo<AgentTabRef>(
-    () => ({ kind: 'free', conversationId: currentFreeConvId }),
-    [currentFreeConvId],
-  )
-  /*
-   * agent 页签**跟着目标走**（见 learn/agentTabs 的 visibleAgentTabs）：
-   * 栏上只画当前目标名下的导师与子代理，切换目标时那一栏跟着换。
-   * 子代理的归属按它那段对话算（谁派出去的就属于谁），因此 `goalOfConversation` 由这里注入。
-   */
   const goalOfConversation = useCallback(
     (id: string) => conversationById(store, id)?.goalId ?? null,
     [store],
@@ -415,56 +322,37 @@ export default function LearnWorkspace({
     () => visibleAgentTabs(agentTabs, store.activeGoalId, goalOfConversation),
     [agentTabs, store.activeGoalId, goalOfConversation],
   )
-  /** 页签条看到的列表 = 固定页签置左 + 本目标的页签原序 */
-  const stripTabs = useMemo(() => [freeTabRef, ...goalAgentTabs], [freeTabRef, goalAgentTabs])
   /**
-   * 面板常挂的列表：**所有**页签（不按目标过滤）。
-   *
-   * 栏上按目标过滤是「别把话说错人」，面板不跟着过滤是另一件事——输入框里打到一半的
-   * 话是组件自己的 state（不落盘），面板一卸载就没了。切走一个目标再切回来，
-   * 半句话还在不在，差别就在这一行。
+   * 面板常挂的列表：**所有**页签（不按目标过滤），切走再切回时保留输入草稿与滚动位置。
    */
-  const agentPanes = useMemo(() => [freeTabRef, ...agentTabs], [freeTabRef, agentTabs])
+  const agentPanes = useMemo(() => agentTabs, [agentTabs])
   const activeAgentTab = useMemo(() => {
-    if (store.agentActiveTab === 'free') return freeTabRef
     const hit = goalAgentTabs.find((t) => agentTabKey(t) === store.agentActiveTab)
     if (hit) return hit
     /*
-     * 记着的激活项不在这个目标名下（切了目标、或它是别家目标的子代理）：
-     * 落到本目标这一枚——导师是跟着目标走的，切了目标却还对着上一个目标的导师说话最危险。
-     * 本目标一枚都没有时也必须回到固定聊天：固定聊天是 Agent 栏的底座，不能因为目标导师
-     * 被关闭或旧的 activeAgentTab 失效而让整块 Agent 区消失。
+     * 记着的激活项不在这个目标名下（切了目标、或它是别家目标下的 work）：
+     * 落到本目标这一枚——role 是跟着目标走的，切了目标却还对着上一个目标的 role 说话最危险。
+     * 本目标一枚都没有时不强行造一个假页签；AgentSlot 会落回群聊 / 目标选择空态。
      */
-    return goalAgentTabs.find((t) => t.kind === 'goal') ?? freeTabRef
-  }, [goalAgentTabs, store.agentActiveTab, freeTabRef])
+    return goalAgentTabs.find((t) => t.kind === 'goal') ?? null
+  }, [goalAgentTabs, store.agentActiveTab])
   const activeAgentTabId = activeAgentTab ? agentTabKey(activeAgentTab) : null
   /**
    * 激活页签解析出的面板视图：目标级页签 → 那个目标当前展示的会话 + 落点节点；
-   * 子代理页签 → 它的父会话（subagent 的数据都住在导师对话上）与它自己的会话 id。
+   * work 页签 → 它所属的 role 会话与 work id（work 的消息与角色对话同一套渲染）。
    */
   const agentView = useMemo(() => {
     if (!activeAgentTab) return null
-    if (activeAgentTab.kind === 'free') {
-      // 固定聊天没有目标/节点/子代理：这里只给出会话 id（agentTabProps 的 free 分支自己解析）
-      return {
-        tab: activeAgentTab,
-        goalId: null as string | null,
-        nodeId: null as string | null,
-        conversationId: activeAgentTab.conversationId,
-        sessionId: null as string | null,
-      }
-    }
-    if (activeAgentTab.kind === 'sub') {
+    if (activeAgentTab.kind === 'work') {
       const conv = conversationById(store, activeAgentTab.conversationId)
       return {
         tab: activeAgentTab,
         goalId: conv?.goalId ?? null,
         nodeId: conv ? (goalFocusByGoal.get(conv.goalId) ?? null) : null,
         conversationId: activeAgentTab.conversationId,
-        sessionId: activeAgentTab.sessionId as string | null,
+        workId: activeAgentTab.workId as string | null,
       }
     }
-    const goal = store.goals.find((g) => g.id === activeAgentTab.goalId) ?? null
     // 页签里记的会话丢了（被删过会话）就回落到该目标当前显示或最近的一段
     const convId =
       activeAgentTab.conversationId &&
@@ -472,16 +360,14 @@ export default function LearnWorkspace({
         ? activeAgentTab.conversationId
         : (resolveDisplayedConversation(store, activeAgentTab.goalId) ?? null)
     const fallbackFocusId =
-      goal?.rootNodeId ||
-      store.nodes.find((n) => n.goalId === activeAgentTab.goalId)?.id ||
-      null
+      getNodesByGoal(store, activeAgentTab.goalId)[0]?.id ?? null
     const focusId = goalFocusByGoal.get(activeAgentTab.goalId) ?? fallbackFocusId
     return {
       tab: activeAgentTab,
       goalId: activeAgentTab.goalId,
       nodeId: focusId || null,
       conversationId: convId,
-      sessionId: null as string | null,
+      workId: null as string | null,
     }
     // goalFocusByGoal 是模块级槽：读它不参与依赖（它的更新总伴随 store 变化，渲染会跟上）
   }, [activeAgentTab, store])
@@ -505,7 +391,6 @@ export default function LearnWorkspace({
    * 侧栏里该高亮哪一个节点。**它跟着页签走**，不是「上次点过的节点」——
    * 关掉某个节点的教学文档页签，那个节点就不再是选中样式（这正是需求要的行为）。
    */
-  const selectedNodeId = activeTab ? tabNodeId(activeTab.ref) : null
   /** 有未保存改动的页签 id（页签栏据此把关闭键画成一颗圆点） */
   const unsavedIds = useMemo(() => new Set(Object.keys(store.drafts)), [store.drafts])
 
@@ -515,7 +400,8 @@ export default function LearnWorkspace({
    */
   const examTabTitle = useCallback(
     (examId: string, attemptId: string): string | undefined => {
-      const exam = store.exams.find((e) => e.id === examId)
+      const rec = getNodeOfKind(store, examId, 'exam')
+      const exam = rec ? ({ id: rec.id, nodeId: '', goalId: rec.goalId, title: rec.title, ...rec.data, createdAt: rec.createdAt } as unknown as import('../../learn/exam').Exam) : null
       const attempt = exam?.attempts.find((a) => a.id === attemptId)
       if (!exam || !attempt) return undefined
       const when = new Date(attempt.startedAt)
@@ -523,7 +409,7 @@ export default function LearnWorkspace({
       const score = brief.score === null ? '' : ' · ' + brief.score + '/' + examTotalPoints(exam)
       return exam.title + ' ' + (when.getMonth() + 1) + '/' + when.getDate() + score
     },
-    [store.exams],
+    [store],
   )
 
   /**
@@ -532,7 +418,6 @@ export default function LearnWorkspace({
    * 每次渲染由 web 块的回填 effect 刷新（与 openTabRef 同一套做法）。
    */
   const webMetaRef = useRef<Record<string, WebTabMeta>>({})
-
 
   /**
    * 同名页签的**路径后缀**（键 = 页签 id）。
@@ -545,7 +430,7 @@ export default function LearnWorkspace({
    */
   const tabTrails = useMemo(() => {
     const names = tabs.map((t) =>
-      tabTitle(t.ref, (id) => nodeById(store, id)?.title, examTabTitle, (vid) => store.videoNodes?.find((vn) => vn.id === vid)?.title ?? store.videos?.find((v) => v.id === vid)?.title),
+      tabTitle(t.ref, (id) => nodeById(store, id)?.title, examTabTitle, (id) => getNode(store, id)?.title ?? store.videos?.find((v) => v.id === id)?.title),
     )
     const count = new Map<string, number>()
     for (const n of names) count.set(n, (count.get(n) ?? 0) + 1)
@@ -563,7 +448,7 @@ export default function LearnWorkspace({
       )
     })
     return out
-  }, [tabs, store.nodes, store.goals, examTabTitle])
+  }, [tabs, store, examTabTitle])
 
   /**
    * 焦点格那一份文档的全部派生值（节点、正文、视图、标题、暂存…）。
@@ -626,93 +511,10 @@ export default function LearnWorkspace({
   void settingsEpoch
 
   /*
-   * 两列的机制（拖宽、收起、对调）整体在 useSideColumns（workspace/）：
-   * 这里解构出编排层用得到的几样；骨架 JSX 从 SplitRow 拿同一份对象。
+   * 顶栏中段的页签槽：聚焦格把自己的 TabBar portal 进顶栏那片空白。
+   * 槽元素由 Topbar 的 ref 回调交上来；null 时聚焦格退回页签栏自己的位置。
    */
-  const side = useSideColumns()
-  /*
-   * pureMoving 是「纯净阅读的补间正在走」（进出都算，见 useSideColumns）。页签栏与顶栏
-   * 那两条收起动画都要看它——它们的时长与两列是同一档，只有把这 300ms 算进来，
-   * 几条边才是**一起**收好、一起放开的，而不是各收各的。
-   */
-  const { agentLeft, sideCollapsed, toggleSide, expandSide, pure, pureMoving, setPure } = side
-
-  /**
-   * 切换纯净阅读：**F11、Esc、文档区悬浮组那颗按钮**走的是同一个动作。
-   *
-   * 「有没有打开的页签」是进入的门槛（需求里那句「如果当前有打开的 tab」）：
-   * 一页都没有时收掉全部外壳，屏幕上只剩一句「没有打开的文档」——那不是阅读模式，是空房间，
-   * 所以那一刻只给一句提示，什么也不收。退出不看这个条件：已经在里面了，随时都得能出来。
-   *
-   * 退出还有一个入口是 Esc（见下面那个 effect）；进的时候顺带把窄屏抽屉合上，
-   * 并把「怎么退出去」当场说一遍——收到只剩正文之后，屏幕上唯一说得清这件事的就是那颗按钮。
-   */
-  const toggleZen = () => {
-    if (pure) {
-      setPure(false)
-      return
-    }
-    if (!tabs.length) {
-      onToast(t('纯净阅读要先打开一份文档'))
-      return
-    }
-    setSidebarOpen(false)
-    setPure(true)
-    onToast(t('纯净阅读：F11 或 Esc 退出'))
-  }
-
-  /**
-   * Esc 退出纯净阅读。
-   *
-   * 只在这一模式里挂监听，而且**让给别人先走**：
-   * - 弹窗开着（.modal-scrim）或右键菜单开着（role=menu）时，Esc 是它们的关闭键，别抢；
-   * - 已经被别处处理过（defaultPrevented，例如查找条的 Esc）的那一下，也不算「要退出」。
-   * 回调走 ref：宿主每次渲染都换一个新闭包，直接写进依赖会每次重挂监听，
-   * 而摘挂之间落下的那一次按键就丢了（同 lib/useEscape 的说明）。
-   */
-  const exitZen = useRef<() => void>(() => {})
-  useEffect(() => {
-    exitZen.current = () => setPure(false)
-  })
-  useEffect(() => {
-    if (!pure) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.defaultPrevented) return
-      if (document.querySelector('.modal-scrim, [role="menu"]')) return
-      exitZen.current()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [pure])
-
-  /**
-   * 页签全关掉之后自动退出纯净阅读。
-   *
-   * Ctrl+W 在纯净阅读里照样能用（那颗 × 是看不见了，快捷键还在），关掉最后一页之后
-   * 屏幕上就只剩一片空白了——那时候还留在纯净阅读里，用户连「怎么回去」都找不到线索。
-   */
-  useEffect(() => {
-    if (pure && !tabs.length) setPure(false)
-  }, [pure, tabs.length, setPure])
-
-  /** 纯净阅读（Zen mode）：同步全局属性与宽度 CSS 变量 */
-  useEffect(() => {
-    setZenActive(pure)
-    if (pure) {
-      let initW = 860
-      try {
-        const saved = localStorage.getItem('moji:zen-width')
-        if (saved) {
-          const n = parseInt(saved, 10)
-          if (Number.isFinite(n) && n >= 480 && n <= 2400) initW = n
-        }
-      } catch {}
-      document.documentElement.style.setProperty('--zen-width', `${initW}px`)
-    }
-    return () => {
-      setZenActive(false)
-    }
-  }, [pure])
+  const [topTabsSlot, setTopTabsSlot] = useState<HTMLDivElement | null>(null)
 
   // 现取一次设置：判断能否用 AI，并把当前提供商名字带进提示文案
   const aiSettings = loadAiSettings()
@@ -783,10 +585,8 @@ export default function LearnWorkspace({
    */
   const openSettingsRef = useRef<() => void>(() => {})
   const onOpenSettings = useCallback(() => openSettingsRef.current(), [])
-  /** 兼容外部调用（makeExamDeps / useConceptActions / useWorkflowStarters）：打开「新建目标」弹窗 */
-  const setCreating = useCallback((v: boolean) => {
-    setCreateGoalOpen(v)
-  }, [])
+  /** 兼容外部调用（makeExamDeps / useConceptActions / useWorkflowStarters）：旧「新建目标」弹窗已移除 */
+  const setCreating = useCallback((_v: boolean) => {}, [])
   /** browser.* 的宿主依赖槽：真正的值在 web 块里（openWebTab / webMeta 声明靠后），effect 里回填 */
   const browserDepsRef = useRef<BrowserDeps | null>(null)
 
@@ -795,10 +595,8 @@ export default function LearnWorkspace({
       // 出卷后的视觉自检：带图题渲染成位图交给模型看，坏图自动重画（见 examImageCheck）
       if (kind !== 'exam') return
       const s0 = getLatest()
-      const exam = s0.exams.find((e) => e.id === uuid)
-      if (exam && hasExamFigures(exam.questions)) {
-        void selfCheckExamFigures({ getLatest, set, onToast }, exam.id, exam.questions)
-      }
+      const exam = getNodeOfKind(s0, uuid, 'exam')
+      if (exam && hasExamFigures(exam.data.questions)) void selfCheckExamFigures({ getLatest, set, onToast }, exam.id, exam.data.questions)
     },
     store,
     set,
@@ -812,8 +610,8 @@ export default function LearnWorkspace({
       onOpenSettings()
     },
     onNotice: onToast,
-    examDeps: (nodeId) =>
-      makeExamDeps({ getLatest, set, onToast, openTabRef, setCreating }, nodeId),
+    examDeps: (nodeId, wfParams) =>
+      makeExamDeps({ getLatest, set, onToast, openTabRef, setCreating }, nodeId, pinnedExamOf(wfParams)),
     // ui.* 的宿主能力：都是「界面在场才有的动作」，见 AgentUiDeps
     ui: {
       point: (req) => pointToDoc(req),
@@ -826,8 +624,8 @@ export default function LearnWorkspace({
       toast: onToast,
       // ui.superdoc：打开/切到某节点的超级文档页签；删掉的那份打不开（不静默开空页签）
       openSuper: ({ nodeId, name }) => {
-        if (!readSuperDoc(getLatest(), nodeId, name)) return { opened: false }
-        openTabRef.current({ kind: 'super', nodeId, name })
+        const target = getSuperdocsOfDoc(getLatest(), nodeId).find((d) => d.title === name); if (!target) return { opened: false }
+        openTabRef.current({ kind: 'super', nodeId: target.id })
         return { opened: true }
       },
     },
@@ -835,18 +633,24 @@ export default function LearnWorkspace({
     browserDeps: () => (isWeb() ? undefined : (browserDepsRef.current ?? undefined)),
   })
 
-  /* ---------- agent 栏页签（见 learn/agentTabs 与 AgentTabStrip）：见 workspace/useAgentTabActions ---------- */
+  /* ---------- 智能体模式切换与会话 CRUD（见 workspace/useAgentTabActions） ---------- */
   const {
     openAgentTab,
     activateAgentTab,
-    docGoalIds,
-    closeAgentTabMode,
-    closeAgentTab,
-    reorderAgentTabList,
-    agentTabTitle,
-    agentTabRunning,
+    selectTutorGoal,
+    handleNewGoalConversation,
+    newConversationIn,
+    selectConversationIn,
+    pruneImagesOf,
+    removeConversation,
     fixAgentTabsAfter,
-  } = useAgentTabActions({ store, getLatest, set, onToast, tabs, agent })
+  } = useAgentTabActions({
+    getLatest,
+    set,
+    onToast,
+    setSidebarOpen,
+    runningByConversation: agent.runningByConversation,
+  })
 
   /**
    * 超级文档的 method 桥：一份**常驻**的沙箱 api + 执行持久化函数的回调。
@@ -907,8 +711,7 @@ export default function LearnWorkspace({
         // 先提一笔再判：属性收窄穿不进内层回调，直接用 t.ref.name 会丢掉 super 这一支
         const ref = t.ref
         if (ref.kind !== 'super') return false
-        const node = nodeById(store, ref.nodeId)
-        return !node || !superDocsOf(node).some((d) => d.name.toLowerCase() === ref.name.toLowerCase())
+        return !getNodeOfKind(store, ref.nodeId, 'superdoc')
       })
       .map((t) => t.id)
     if (!doomed.length) return
@@ -934,21 +737,25 @@ export default function LearnWorkspace({
    */
   /* ---------- 打开与跳转（openTab/retarget/目标页签组/内置浏览器网页签）：见 workspace/useTabOpening ---------- */
   const {
-    retargetNode,
+    retargetNode, retargetGoal,
     openTab,
-    aliveGoalTabGroups,
-    switchGoalGroup,
-    openGoalGroup,
     activateTab,
     webMeta,
     patchWebMeta,
     pendingJumpsRef,
-    openWebTab,
+    openWebTab, openAgentWebTab,
     openBlankTab,
     commitWebUrl,
     closeAgentTabsForGoals,
-    dropGoalCache,
-  } = useTabOpening({ store, getLatest, set, setSidebarOpen, setOutlineFocus, openTabRef, openSettingsRef })
+  } = useTabOpening({
+    getLatest,
+    set,
+    setSidebarOpen,
+    setOutlineFocus,
+    openTabRef,
+    openSettingsRef,
+    onOpenTopology: openStructOverlayForGoal,
+  })
   /**
    * 用量统计页签的入口（顶栏用户菜单）。只在 Topbar 一处用到（声明在 openTab 之后），
    * 不需要晚绑定把手——直接依赖 openTab 即可。
@@ -971,7 +778,8 @@ export default function LearnWorkspace({
       if (req.kind === 'note') {
         // 一份笔记都没有时退回教学文档：point 是「给用户看」的动作，不该顺手建文件
         const name = req.note ?? notesOf(node)[0]?.name
-        ref = name ? { kind: 'note', nodeId: node.id, note: name } : { kind: 'teach', nodeId: node.id }
+        const note = name ? getNoteNodesOfDoc(getLatest(), node.id).find((n) => n.title === name) : undefined
+        ref = note ? { kind: 'note', nodeId: note.id } : { kind: 'teach', nodeId: node.id }
       } else {
         ref = { kind: 'teach', nodeId: node.id }
       }
@@ -993,15 +801,8 @@ export default function LearnWorkspace({
     toggleTabFavorite,
     toggleUrlFavorite,
     openFavorite,
-    dropFavorite,
-    setFavGroup,
-    createFavGroup,
-    renameFavGroup,
-    removeFavGroup,
-    renameFavTitle,
     favoriteTitleOf,
   } = useFavorites({ store, getLatest, set, webMeta, examTabTitle, openTab })
-
 
   /*
    * 保存 / 关页签 / 冲突流整体在 useDocSaveFlow（workspace）：
@@ -1026,7 +827,7 @@ export default function LearnWorkspace({
     getLatest,
     set,
     flush,
-    retargetNode,
+    retargetNode, retargetGoal,
     examTabTitle,
     tabs,
     drafts: store.drafts,
@@ -1037,15 +838,15 @@ export default function LearnWorkspace({
     onGoalsClosed: closeAgentTabsForGoals,
     onToast,
   })
-
+  usePluginWorkspaceHost({ tabs, activeTab, docNode, docSource, docTitle, unsavedIds, drafts: store.drafts, editDocSource })
   // browser.* 的宿主依赖：closeTab（useDocSaveFlow）到这条线才就位，所以回填放在这里——
   // 每次渲染换成最新的一份（webMeta 活信息在里面）
   useEffect(() => {
     webMetaRef.current = webMeta
     browserDepsRef.current = {
-      getLatest,
-      set,
-      openWebTab,
+      getLatest, set,
+      openWebTab, openAgentWebTab,
+      waitAgentWebTabReady: waitForAgentWebTabReady,
       activateTab,
       closeTab,
       webMeta,
@@ -1076,7 +877,7 @@ export default function LearnWorkspace({
   /** 固定/取消固定某一格里的页签，重排确保固定页签在最前面 */
   const toggleTabPin = useCallback(
     (group: string, tab: LearnTab) => {
-      if (tab.ref.kind === 'outline') return
+      if (isAlwaysPinnedRef(tab.ref)) return
       const s = getLatest()
       const docs = s.docArea
       const g = groupOf(docs, group)
@@ -1142,25 +943,6 @@ export default function LearnWorkspace({
     [patchQuiet],
   )
 
-  /* ---------- 随笔（见 learn/essays 与 components/learn/essay）：见 workspace/useEssayFlow ---------- */
-  const [essayOpen, setEssayOpen] = useState(false)
-  const essayBtnRef = useRef<HTMLButtonElement | null>(null)
-  const {
-    essayGoalId,
-    essayList,
-    essayCreate,
-    essayUpdate,
-    essayDelete,
-    essayGeometry,
-    dockNotes,
-    dockWriteNote,
-    dockDeleteNote,
-    essayCommits,
-    essayCommit,
-    essayCommitRetry,
-    essayOpenNote,
-  } = useEssayFlow({ store, getLatest, set, patchQuiet, docNode, agent, hasKey, onToast, openTab, setEssayOpen })
-
   /*
    * 资源管理器的撤回（Ctrl+Z）：删除类动作先捕获再动手，栈与键盘监听都在 useExplorerUndo。
    */
@@ -1176,19 +958,11 @@ export default function LearnWorkspace({
     commitRemoveNote,
     commitRemoveSuperDoc,
     revealNoteFile,
-    openLocalFile,
-    dropLocalFile,
-    pickLocal,
+    openLocalFile, removeRecent,
   } = useLibraryActions({ getLatest, set, flush, onToast, openTab, pushUndo })
 
-  /** 打开「新建目标」弹窗 */
-  const startCreatingGoal = () => {
-    setCreateGoalOpen(true)
-    setSidebarOpen(false)
-  }
-
   /* ---------- .unr 目标分享包（导出 / 导入 / 全屏拖拽遮罩）：见 workspace/useUnrTransfer ---------- */
-  const { handleExportGoal, handleImportGoal, isDraggingFile } = useUnrTransfer({ getLatest, set, flush, openTab, onToast })
+  const { handleExportGoal, isDraggingFile } = useUnrTransfer({ getLatest, set, flush, openTab, onToast })
 
   /*
    * moji:node / doc / super 三种链接的跳转注册在 useLinkHandlers（workspace/）。
@@ -1213,50 +987,6 @@ export default function LearnWorkspace({
   )
 
   /**
-   * 换一段对话：会话属于目标，所以切对话不换节点。keepalive 的页签面板各自绑自己
-   * 的页签——换的是**那一枚页签**里展示的会话；被换的正是激活页签时，
-   * activeConversationId（文档区那条旧读口）也同步过去。
-   */
-  const selectConversationIn = (tab: AgentTabRef, conversationId: string) => {
-    if (tab.kind !== 'goal') return
-    const s = getLatest()
-    const conv = conversationById(s, conversationId)
-    if (!conv || conv.goalId !== tab.goalId) return
-    const t0 = upsertAgentTab(
-      s.agentTabs ?? [],
-      s.agentActiveTab ?? null,
-      { kind: 'goal', goalId: tab.goalId, conversationId },
-      true,
-    )
-    const next: LearnStore = {
-      ...s,
-      activeGoalId: tab.goalId,
-      activeConversationId: conversationId,
-    }
-    set(withAgentTabs(next, t0.tabs, t0.active))
-    setSidebarOpen(false)
-  }
-
-  /** 在某一枚目标级页签的目标里另起一段对话（同一个目标可以有并行几段上下文） */
-  const newConversationIn = (tab: AgentTabRef) => {
-    if (tab.kind !== 'goal') return
-    const s = getLatest()
-    const { store: withConv, conversation } = addConversation(s, tab.goalId)
-    const t0 = upsertAgentTab(
-      withConv.agentTabs ?? [],
-      withConv.agentActiveTab ?? null,
-      { kind: 'goal', goalId: tab.goalId, conversationId: conversation.id },
-      true,
-    )
-    const next: LearnStore = {
-      ...withConv,
-      activeGoalId: tab.goalId,
-      activeConversationId: conversation.id,
-    }
-    set(withAgentTabs(next, t0.tabs, t0.active))
-  }
-
-  /**
    * 全局推理等级：斜杠 /effort 与 ModelPicker 是同一个设置（AiSettings.global.effort）的两个入口。
    * 写完 bump 一次 settingsEpoch——它读的不是 React state，不 bump 界面不会知道该重新读。
    */
@@ -1268,66 +998,12 @@ export default function LearnWorkspace({
     onToast(t('推理等级已设为「{0}」', REASONING_LABEL[next]))
   }
 
-  /**
-   * 删对话 / 删消息之后清一次图片。
-   *
-   * 图片是独立文件（见 learn/images），消息里只有一条引用：引用没了文件不会自己
-   * 消失。放在这里而不是每个删除点各写一遍——漏掉一处就是一份永远留在磁盘上的
-   * 垃圾，而且用户看不到它、也就不会去清。
-   */
-  const pruneImagesOf = (s: LearnStore) => {
-    if (s.activeGoalId) void pruneImages(s, s.activeGoalId)
-  }
-
-  const removeConversation = (conversationId: string) => {
-    // 删除会话（或删掉同目标最后一段时清空它的消息）是设计内的历史改写：这一会话的
-    // 前缀账重新开始记（见 agent/prefixGate）
-    resetPrefixGate(conversationId)
-    const next = fixAgentTabsAfter(deleteConversation(getLatest(), conversationId))
-    if (next.activeConversationId || !next.activeNodeId) {
-      set(next)
-      pruneImagesOf(next)
-      return
-    }
-    // 删掉的正是当前对话：回落到同一目标里最近的另一个
-    const node = nodeById(next, next.activeNodeId)
-    if (!node) {
-      set(next)
-      pruneImagesOf(next)
-      return
-    }
-    const ensured = ensureConversation(next, node.goalId)
-    const patched: LearnStore = { ...ensured.store, activeConversationId: ensured.conversationId }
-    set(patched)
-    pruneImagesOf(patched)
-  }
-
-  /** 在当前激活的目标下新增一段对话并作为新页签打开置前 */
-  const handleNewGoalConversation = useCallback(() => {
-    const s = getLatest()
-    if (!s.activeGoalId) return
-    const { store: withConv, conversation } = addConversation(s, s.activeGoalId)
-    const t0 = upsertAgentTab(
-      withConv.agentTabs ?? [],
-      withConv.agentActiveTab ?? null,
-      { kind: 'goal', goalId: s.activeGoalId, conversationId: conversation.id },
-      true,
-    )
-    const next: LearnStore = {
-      ...withConv,
-      activeGoalId: s.activeGoalId,
-      activeConversationId: conversation.id,
-    }
-    set(withAgentTabs(next, t0.tabs, t0.active))
-  }, [getLatest, set])
-
   /* ---------- 新建学习目标 ---------- */
 
   const createGoal = useCallback(
-    (name: string) => {
-      const trimmed = name.trim()
-      if (!trimmed) return
-
+    (name?: string) => {
+      const curStore = getLatest()
+      const trimmed = name?.trim() || nextDefaultGoalTitle(curStore.goals)
       const goalId = crypto.randomUUID()
       const now = Date.now()
 
@@ -1335,7 +1011,7 @@ export default function LearnWorkspace({
         id: goalId,
         title: trimmed,
         question: trimmed,
-        rootNodeId: '',
+        rootNodeId: null,
         createdAt: now,
         updatedAt: now,
       }
@@ -1346,8 +1022,6 @@ export default function LearnWorkspace({
         messages: [],
         updatedAt: now,
       }
-
-      const curStore = getLatest()
 
       // 打开 Agent 导师页签置前
       const tab0 = upsertAgentTab(
@@ -1369,7 +1043,8 @@ export default function LearnWorkspace({
         now,
       )
 
-      const docArea = activateIn(docAreaWithAnchor, docAreaWithAnchor.focus, rootId)
+      const docAreaActivated = activateIn(docAreaWithAnchor, docAreaWithAnchor.focus, rootId)
+      const docArea = ensureGoalAgentTeamTab(docAreaActivated, goalId, now, { targetGroupId: docAreaActivated.focus, activate: true })
       const claimedOwners = claimTab(docArea.tabOwners, goalId, rootId)
 
       const nextStore: LearnStore = {
@@ -1390,14 +1065,20 @@ export default function LearnWorkspace({
     [getLatest, set, onToast],
   )
 
+  /** 新建目标：不再弹标题输入框，直接创建默认名目标 */
+  const startCreatingGoal = () => {
+    createGoal()
+    setSidebarOpen(false)
+  }
+
   /*
-   * 选区上的动作（学习 / 了解 / 注解 / 询问）整体在 useConceptActions（workspace/），
+   * 选区上的动作（学习 / 了解 / 注解 / 标记）整体在 useConceptActions（workspace/），
    * AI 大纲「点击学习」链接的注册也随它（与 openConcept 同生共死）。
    */
   const {
     openConcept,
     understandConcept,
-    saveAnnotation,
+    understandActions, saveAnnotation,
     deleteAnnotation,
     askAboutSelection,
   } = useConceptActions({
@@ -1434,93 +1115,26 @@ export default function LearnWorkspace({
         return
       }
       const st = getLatest()
-      const ex = st.exams.find((e) => e.id === examId)
+      const ex = getNodeOfKind(st, examId, 'exam'); const host = ex ? getParent(st, ex.id) : undefined
       agent.runWorkflow('exam-grade', {
-        nodeId: ex?.nodeId,
-        params: { target: ex?.nodeId ?? '', examId, attemptId },
+        nodeId: host?.id,
+        params: { target: host?.id ?? '', examId, attemptId },
       })
     },
   })
 
-  /**
-   * 导师开始干活时自动弹开右侧那一栏（仅当它就在右侧）。
-   *
-   * 收着的那一栏等于不存在，而「它正在写」「它正在判卷」恰恰是这一刻用户要看的东西。
-   * 只在 running 的**上升沿**做：跑起来之后用户若手动收起（想安静看文档），
-   * 不该每一帧又把它顶开。它在左边（主位）时不用管——本来就看得见。
+  /*
+   * 智能体团队（Tab 页版 AgentPanel）宿主协调：
+   * 只管理页签的打开 / 聚焦 / Ctrl+Q 往返；agent 被激活或工作流启动时**不自动跳页**，
+   * 用户停在哪里就是哪里。新 ask 表单仍会主动对齐并露出页签（见 useAgentTeamHost）。
    */
-  const wasRunning = useRef(false)
-  useEffect(() => {
-    /*
-     * 纯净阅读里**不弹**：那时用户要的正是「没有导师栏」的那块地方，
-     * 顶开它等于把刚收起来的东西又塞回去（退出之后它自然会按需弹开）。
-     */
-    if (agent.running && !wasRunning.current && !agentLeft && !pure) expandSide()
-    wasRunning.current = agent.running
-  }, [agent.running, agentLeft, expandSide, pure])
-
-  /**
-   * 文档区在右侧栏（agentLeft）且收起时，若文档区发生变动（文件变动/tab变动）则自动弹出。
-   *
-   * 对应场景：
-   * 1. tab 变动：打开新页签、关闭页签、切换激活页签、分屏或焦点变化。
-   * 2. 文件变动：导师改写教学文档（节点 editContent）、笔记修改、超级文档保存、试卷提交或草稿更新。
-   *
-   * 守卫与约束：
-   * - 首次挂载只记录初始快照，不触发弹出（避免应用启动时违背用户上一次保存的收起偏好）。
-   * - 纯净阅读（pure）模式下不弹（同导师栏策略，Zen 模式优先保护全屏沉浸）。
-   */
-  const docAreaSig = useMemo(() => {
-    const groupParts = Object.values(docs.groups)
-      .map((g) => `${g.id}:${g.active}:[${g.tabs.map((t) => `${t.id}:${tabKey(t.ref)}`).join(',')}]`)
-      .join('|')
-    const tabSig = `${docs.focus}::${groupParts}`
-
-    const contentParts: string[] = []
-    for (const t of tabs) {
-      const ref = t.ref
-      if (ref.kind === 'teach') {
-        const node = nodeById(store, ref.nodeId)
-        contentParts.push(`${t.id}:teach:${node?.docs?.teaching?.length ?? 0}:${node?.updatedAt ?? 0}`)
-      } else if (ref.kind === 'note') {
-        const node = nodeById(store, ref.nodeId)
-        const n = node?.notes.find((item) => item.name === ref.note)
-        contentParts.push(`${t.id}:note:${n?.content?.length ?? 0}:${n?.updatedAt ?? 0}`)
-      } else if (ref.kind === 'super') {
-        const s = readSuperDoc(store, ref.nodeId, ref.name)
-        contentParts.push(`${t.id}:super:${s?.html?.length ?? 0}:${s?.updatedAt ?? 0}`)
-      } else if (ref.kind === 'exam') {
-        const exam = store.exams.find((e) => e.id === ref.examId)
-        const attempt = exam?.attempts.find((a) => a.id === ref.attemptId)
-        contentParts.push(`${t.id}:exam:${attempt?.endedAt ?? attempt?.startedAt ?? 0}`)
-      } else if (ref.kind === 'outline') {
-        const node = nodeById(store, ref.nodeId)
-        contentParts.push(`${t.id}:outline:${node?.updatedAt ?? 0}`)
-      }
-      const draft = store.drafts[t.id]
-      if (draft) {
-        contentParts.push(`${t.id}:draft:${draft.length}`)
-      }
-    }
-    const contentSig = contentParts.join(';')
-
-    return { tabSig, contentSig }
-  }, [docs, tabs, store])
-
-  const prevDocAreaSig = useRef<{ tabSig: string; contentSig: string } | null>(null)
-  useEffect(() => {
-    if (prevDocAreaSig.current === null) {
-      prevDocAreaSig.current = docAreaSig
-      return
-    }
-    const tabChanged = prevDocAreaSig.current.tabSig !== docAreaSig.tabSig
-    const contentChanged = prevDocAreaSig.current.contentSig !== docAreaSig.contentSig
-    prevDocAreaSig.current = docAreaSig
-
-    if ((tabChanged || contentChanged) && agentLeft && sideCollapsed && !pure) {
-      expandSide()
-    }
-  }, [docAreaSig, agentLeft, sideCollapsed, pure, expandSide])
+  const { toggleAgentTeam, expandAgentTeam } = useAgentTeamHost({
+    getLatest,
+    set,
+    openTab,
+    activateTab,
+    agent,
+  })
 
 
   /*
@@ -1533,24 +1147,11 @@ export default function LearnWorkspace({
   const { ringing: scheduleRinging, complete: completeScheduleItem, snooze: snoozeScheduleItem } =
     useScheduleReminder({ getLatest, set })
 
-  /*
-   * 纯净阅读里顶栏是收起的（h-0 + invisible）：日程到点时如果还缩着，用户只听得见铃声、
-   * 看不见是哪一件事。响铃优先——先退出纯净阅读，让顶栏的呼吸与弹层真的出现在眼前。
-   */
-  useEffect(() => {
-    if (scheduleRinging && pure) setPure(false)
-  }, [scheduleRinging, pure, setPure])
-
+  /* 日程到点提醒：顶栏呼吸 + 弹层。 */
   const {
-    newExam,
-    requestGrading,
-    startSuperLab,
-    startOutline,
-    startPrereqOutline,
-    startVideoOverview,
-    workflowRows,
-    runWorkflowRow,
-    removeWorkflowRow,
+    newExam, requestGrading, startSuperLab, startOutline,
+    startPrereqOutline, startGenerateClassroom,
+    workflowRows, runWorkflowRow, removeWorkflowRow,
   } = useWorkflowStarters({
     getLatest,
     set,
@@ -1610,8 +1211,8 @@ export default function LearnWorkspace({
   /* ---------- 其余操作 ---------- */
 
   /** 打开某一次考试的只读副本页签（试卷 + 作答 + 判分 + 错题讲解） */
-  const openExamCopy = (nodeId: string, examId: string, attemptId: string) => {
-    openTab({ kind: 'exam', nodeId, examId, attemptId })
+  const openExamCopy = (_nodeId: string, examId: string, attemptId: string) => {
+    openTab({ kind: 'exam', nodeId: examId, attemptId })
   }
   /* ---------- chip 引用与就地打开（拖放落点/引用点击/空白页就地按钮）：见 workspace/useChipOpening ---------- */
   const {
@@ -1622,7 +1223,7 @@ export default function LearnWorkspace({
     openNewGoalInPlace,
     openNewFileInPlace,
     pickLocalInPlace,
-  } = useChipOpening({ getLatest, set, onToast, openTab, activateTab, openWebTab, selectNode: switchNode, exam, retargetNode, setOutlineFocus, setCreateGoalOpen, webMetaRef, examTabTitle })
+  } = useChipOpening({ getLatest, set, onToast, openTab, activateTab, openWebTab, selectNode: switchNode, exam, retargetNode, setOutlineFocus, onNewGoal: startCreatingGoal, webMetaRef, examTabTitle })
   /* ---------- 宿主接线（chip/插件/赞助/视频块/引用块/plot/静态资源/网页链接/effort 提醒）：见 workspace/useHostWiring ---------- */
   useHostWiring({
     onToast,
@@ -1672,7 +1273,7 @@ export default function LearnWorkspace({
   }
 
   /* ---------- 工作区文件（定位 / 打开 / 新建改名 / 项目）：见 workspace/useWsActions ---------- */
-  const { revealWsFile, openWsFile, wsActions, newProject, goalSubtreeSize } = useWsActions({ getLatest, flush, openTab, onToast })
+  const { openWsFile, newProject, goalSubtreeSize } = useWsActions({ getLatest, flush, openTab, onToast })
 
   /* ---------- 删除确认流（删目标/节点、删试卷两档、删笔记、删超级文档）：见 workspace/useDeleteFlows ---------- */
   const {
@@ -1686,12 +1287,12 @@ export default function LearnWorkspace({
     setPendingNoteDelete,
     pendingSuperDelete,
     setPendingSuperDelete,
-    commitRemoveExam,
     requestRemoveNode,
+    commitRemoveExam,
     commitRemoveNode,
   } = useDeleteFlows({ getLatest, set, onToast, pushUndo, goalSubtreeSize, fixAgentTabsAfter })
 
-  /* ---------- 结构画布通道（建 / 删 / 连 / 改名，与 agent 的 api.node 同一条 NodeService 路）：见 workspace/useCanvasChannel ---------- */
+  /* ---------- 结构画布通道：见 workspace/useCanvasChannel ---------- */
   const { requestGenerateDoc, updateStructure, canvasChannel } = useCanvasChannel({
     store,
     getLatest,
@@ -1704,16 +1305,18 @@ export default function LearnWorkspace({
     onOpenSettings,
     agent,
     startPrereqOutline,
-    startVideoOverview,
+    startGenerateClassroom,
     goalSubtreeSize,
     setPendingDelete,
     setPendingExamDelete,
     setExamDeleteStage,
+    pushUndo,
   })
 
-  const handleOutlineFocusHandled = useCallback(() => {
-    setOutlineFocus(null)
-  }, [])
+  const handleOutlineFocusHandled = useCallback(() => setOutlineFocus(null), [])
+  const { makeWebNode, makeFileNode, ensureWebNode, patchFileNode } = useTabNodeActions({
+    getLatest, set, onToast, openOverlay: openStructOverlayForGoal, openTab, closeTab,
+  })
 
   /** 删除目标/节点：含全部下级知识点、对话与试卷，先确认再删；Ctrl+Z 可撤回 */
 
@@ -1728,14 +1331,11 @@ export default function LearnWorkspace({
       let actions = noteActionsCache.current.get(key)
       if (!actions) {
         actions = {
-          onLearnConcept: (term) => void openConcept(node.id, term),
           resolveLocalImage: nodeImageResolver(node.id, source.kind, source.note),
-          onUnderstand: (term, occurrence, snippet) => understandConcept(node.id, term, occurrence, snippet),
-          onSaveAnnotation: (term, body, style, occurrence) =>
-            saveAnnotation(node.id, term, body, style, occurrence),
-          onDeleteAnnotation: (term) => deleteAnnotation(node.id, term),
+          ...understandActions(node.id),
+          onSaveAnnotation: (term, body, style, occurrence, anchor, existingId) => saveAnnotation(node.id, term, body, style, occurrence, anchor, existingId),
+          onDeleteAnnotation: (id) => deleteAnnotation(node.id, id),
           onWarn: onToast,
-          onAsk: (payload) => askAboutSelection(node.id, payload),
           // 正文右键菜单的「粘贴」：改动进暂存区，与在源码视图里改是同一套（见 learn/drafts）
           onEditContent: (next) => editDocSource(tabId, next),
           /*
@@ -1747,406 +1347,87 @@ export default function LearnWorkspace({
             setTabView(tabId, 'source')
           },
           onUpdateNotepads: (notepads) => {
-            const s = getLatest()
-            const nextNodes = s.nodes.map((n) => (n.id === node.id ? { ...n, notepads } : n))
-            set({ ...s, nodes: nextNodes })
+            const s = getLatest(); const rec = getNode(s, node.id); if (!rec) return
+            const r = updateNodeInStore(s, node.id, { data: { ...rec.data, notepads } }); if (r.ok) set(r.store)
           },
         }
         noteActionsCache.current.set(key, actions)
       }
       return actions
     },
-    [openConcept, nodeImageResolver, understandConcept, saveAnnotation, deleteAnnotation, onToast, askAboutSelection, getLatest, patchQuiet, editDocSource, setTabView],
+    [openConcept, nodeImageResolver, understandActions, understandConcept, saveAnnotation, deleteAnnotation, onToast, getLatest, patchQuiet, editDocSource, setTabView],
   )
 
-  // 保存：Ctrl+S 交给快捷键模块（见 lib/shortcuts）——改键与冲突检测都归它管，
-  // 写死在这里的话，用户在设置里改的那一条就成了一句空话。
-  // 保存的是**当前这份文档**：暂存区里的改动写进文档并落盘（见 saveDocNow）
-  useShortcut('learn.save', {
-    down: () => {
-      void saveDocNow()
-    },
+  // 学习工作区全局快捷键（Ctrl+S, Ctrl+F, Ctrl+H, Ctrl+E, Ctrl+W, Ctrl+Q, F11, Ctrl+L 等）
+  useWorkspaceShortcuts({
+    saveDocNow,
+    setFindMode,
+    setFindTick,
+    openExport,
+    getLatest,
+    closeTab,
+    isWeb,
+    focusWebAddress,
+    openWebTab,
   })
 
-  /*
-   * 文档区查找（Ctrl+F）与替换（Ctrl+H）。
-   *
-   * 走快捷键注册表而不是各自 addEventListener：这样它们出现在设置里、可改键、
-   * 也参与冲突检测（见 lib/shortcuts）。焦点在输入框里时也照样触发——
-   * Ctrl 组合键不会和打字冲突（见 shouldFire）。
-   */
-  useShortcut('doc.find', {
-    down: () => {
-      setFindMode('find')
-      setFindTick((n) => n + 1)
-    },
-  })
-  useShortcut('doc.replace', {
-    down: () => {
-      setFindMode('replace')
-      setFindTick((n) => n + 1)
-    },
+  // 全局 Vim 冒号命令调度（支持非编辑页面执行 :tabo, :q, :tabnew, :agent, :edit, :browser, :fullscreen, :open 以及划词专属 :mark, :comment, :know, :study, :ask 等）
+  useVimGlobalTabOps({
+    getLatest, set, closeTab, openBlankTab, toggleSide: toggleAgentTeam, expandSide: expandAgentTeam,
+    openWebTab, setTabView, openTab,
+    openExam: exam.openExam, openExamCopy, newExam, openWsFile, openLocalFile,
+    activateTab, onToast,
+    onUnderstand: (nodeId, term, occurrence, snippet, anchor) =>
+      understandConcept(nodeId, term, occurrence, snippet, undefined, anchor),
+    onLearnConcept: (term, nodeId) => void openConcept(nodeId, term),
+    onSaveAnnotation: saveAnnotation,
+    onDeleteAnnotation: deleteAnnotation,
+    onAsk: (nodeId, payload) => askAboutSelection(nodeId, payload),
   })
 
-  // 导出文档（Ctrl+E）：与查找/替换同一条路——登记在快捷键注册表里，可改键、参与冲突检测。
-  // 快捷键导的是**焦点格**那一篇（悬浮组里那颗按钮导的是它所在的那一格，见 openExport）
-  useShortcut('doc.export', { down: () => openExport(getLatest().docArea.focus) })
-
-  /*
-   * Ctrl+W：关掉**焦点格**里正看着的那个页签。
-   *
-   * 走的是页签上那颗 × 的同一条路（closeTab）：有没保存的改动时照旧先问一声，
-   * 关完之后停在哪一个也算得一样——快捷键只是那颗按钮的另一种按法，不该有第二套规矩。
-   */
-  useShortcut('learn.closeTab', {
-    down: () => {
-      const s = getLatest()
-      const group = focusedGroup(s.docArea)
-      if (!group?.active) return
-      closeTab(group.id, group.active, 'self')
-    },
-  })
-
-  /*
-   * Ctrl+Q：它的名字是「聚焦导师」，动作是**切换**右侧栏。
-   *
-   * 导师栏在**右侧栏**时：收着就展开，并把光标放进输入框——弹出来的东西就是要跟你
-   * 说话的那个，再让你去点一下输入框是白费一步。展开是 300ms 补间，而收着的那一栏
-   * 是 invisible（见 SplitRow）：光标此刻落进去也看不见，所以等补间走完、面板真的
-   * 现形了再把焦点放进去。已经展开的再一次就是收起。
-   * 导师栏占着**主位**时：收起 / 展开右侧那一栏（与骑线按钮同一件事）。
-   * 纯净阅读里**不响应**：那一格此刻已经从布局里让出去了，没有「右侧栏」可收可展——
-   * 照旧执行会有两个坏结果：退出纯净阅读后栏位状态被悄悄改了（用户没看见这一下），
-   * 而导师栏正占着右边那一格时，它会当场顶回屏幕、盖在正文上。
-   */
-  useShortcut('agent.focus', {
-    down: () => {
-      if (pure) return
-      if (!agentLeft) {
-        if (sideCollapsed) {
-          expandSide()
-          window.setTimeout(focusAgentInput, SIDE_ANIM_MS)
-        } else {
-          toggleSide()
-        }
-        return
-      }
-      toggleSide()
-    },
-  })
-
-  /*
-   * F11：纯净阅读（见上面 toggleZen 的说明）。
-   *
-   * 登记在快捷键表里而不是自己 addEventListener：它因此出现在设置里、可改键、
-   * 也参与冲突检测（见 lib/shortcuts）。**单独一个 F 键在输入框里也照样触发**
-   * ——光标在源码编辑器或对话栏里时按 F11 也得有反应，那条放行写在 shouldFire 里。
-   * 顺带一提，主进程那份菜单里的「全屏」已经不挂 F11 了（见 electron/app/icon.ts）：
-   * 菜单加速键会先把按键吃掉，不摘掉它，这里永远收不到。
-   */
-  useShortcut('doc.zen', { down: () => toggleZen() })
-
-  /*
-   * Ctrl+L：新建网页页签（浏览器的肌肉记忆）。
-   * 焦点格已经看着一个网页时不开第二枚，把光标挪进它的地址栏——输入、回车、直达。
-   */
-  useShortcut('web.newTab', {
-    down: () => {
-      if (isWeb()) return
-      const s = getLatest()
-      const group = focusedGroup(s.docArea)
-      const active = group?.tabs.find((x) => x.id === group.active)
-      if (active?.ref.kind === 'web') focusWebAddress()
-      else openWebTab('')
-    },
-  })
+  // 鼠标侧键前进 / 后退（Back / Forward 按钮）切换当前显示的页签
+  useMouseNavTabs({ getLatest, activateTab, activeTabId: activeTab?.id ?? null })
 
   /**
-   * 鼠标侧键前进 / 后退（Back / Forward 按钮）切换当前显示的页签：
-   *
-   * 绝大多数五键鼠标带有侧边双键（常见为大拇指侧的前进与后退键）：
-   * - 侧键后退（MouseEvent e.button === 3 或系统键盘事件 BrowserBack / AppBack）：向左切换上一个页签；
-   * - 侧键前进（MouseEvent e.button === 4 或系统键盘事件 BrowserForward / AppForward）：向右切换下一个页签。
-   *
-   * 全局捕获并 preventDefault() 阻止 Chromium 默认的网页路由历史跳转，
-   * 并在当前分屏组或工作区全部页签内前后循环切换，自然伴随过场滑入动效。
-   */
-  const stepActiveTab = useCallback(
-    (direction: 'back' | 'forward') => {
-      const s = getLatest()
-      const group = focusedGroup(s.docArea)
-      if (!group) return
-
-      // 1. 若当前焦点格有多个页签，在当前格内循环切换
-      if (group.tabs.length > 1) {
-        const curIdx = group.tabs.findIndex((t) => t.id === group.active)
-        const idx = curIdx >= 0 ? curIdx : 0
-        const nextIdx =
-          direction === 'back'
-            ? (idx - 1 + group.tabs.length) % group.tabs.length
-            : (idx + 1) % group.tabs.length
-        activateTab(group.tabs[nextIdx].id)
-        return
-      }
-
-      // 2. 兜底：若当前格仅有 1 个页签，但工作区内有多个页签（跨格分屏时）
-      const all = allTabs(s.docArea)
-      if (all.length > 1) {
-        const curIdx = all.findIndex((t) => t.id === activeTabId)
-        const idx = curIdx >= 0 ? curIdx : 0
-        const nextIdx =
-          direction === 'back'
-            ? (idx - 1 + all.length) % all.length
-            : (idx + 1) % all.length
-        activateTab(all[nextIdx].id)
-      }
-    },
-    [getLatest, activateTab, activeTabId],
-  )
-
-  useEffect(() => {
-    let lastNavTime = 0
-    const trigger = (dir: 'back' | 'forward') => {
-      const now = Date.now()
-      if (now - lastNavTime < 160) return
-      lastNavTime = now
-      stepActiveTab(dir)
-    }
-
-    const onMouseDown = (e: MouseEvent) => {
-      if (e.button === 3 || e.button === 4) {
-        e.preventDefault()
-        e.stopPropagation()
-      }
-    }
-
-    const onMouseUp = (e: MouseEvent) => {
-      if (e.button === 3) {
-        e.preventDefault()
-        e.stopPropagation()
-        trigger('back')
-      } else if (e.button === 4) {
-        e.preventDefault()
-        e.stopPropagation()
-        trigger('forward')
-      }
-    }
-
-    const onAuxClick = (e: MouseEvent) => {
-      if (e.button === 3 || e.button === 4) {
-        e.preventDefault()
-        e.stopPropagation()
-      }
-    }
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'BrowserBack' || e.key === 'AppBack' || e.code === 'BrowserBack') {
-        e.preventDefault()
-        e.stopPropagation()
-        trigger('back')
-      } else if (e.key === 'BrowserForward' || e.key === 'AppForward' || e.code === 'BrowserForward') {
-        e.preventDefault()
-        e.stopPropagation()
-        trigger('forward')
-      }
-    }
-
-    window.addEventListener('mousedown', onMouseDown, true)
-    window.addEventListener('mouseup', onMouseUp, true)
-    window.addEventListener('auxclick', onAuxClick, true)
-    window.addEventListener('keydown', onKeyDown, true)
-
-    return () => {
-      window.removeEventListener('mousedown', onMouseDown, true)
-      window.removeEventListener('mouseup', onMouseUp, true)
-      window.removeEventListener('auxclick', onAuxClick, true)
-      window.removeEventListener('keydown', onKeyDown, true)
-    }
-  }, [stepActiveTab])
-
-  /*
-   * 文档区分屏（页签拖拽与格间分割线）整体在 useTabDnd（workspace/）。
-   * zoneAt 只被它自己的两个回调消费，这里不解构。
-   */
-  const {
-    tabDrag,
-    splitDrag,
-    groupHosts,
-    stripHosts,
-    onTabDragMove,
-    onTabDrop,
-    beginSplitDrag,
-  } = useTabDnd({ getLatest, set })
-
-  /**
-   * 一格的完整内容：页签栏 → 节点提示 → 正文 → 右上角悬浮组。
-   *
-   * 「每个视图都有自己的 tab 栏」那条需求就落在这里：分割出来的每一格都是**自足的一份**——
-   * 自己的页签栏、自己显示的文档、自己的视图开关与导出。
-   *
-   * 写成普通函数而不是组件：它要用到组件里几十个闭包（保存、注解、导出、工作流…），
-   * 拆成组件就得把这几十样逐个透传一遍，而它本来就只在这一次渲染里用（每格一次）。
+   * 文档区只剩一格：分屏已下线，不再按 layout 树画分割线与多格。
+   * 所有页签由读盘合并到同一组，正文渲染这一格即可。
    */
 
-  /*
-   * 一格正文的完整渲染：见 workspace/GroupBody（页签栏、页签类型分派、
-   * 常驻层、查找条、悬浮组、落点高亮）。格内派生在 GroupBody 里现算，
-   * 宿主能力从这里一次性喂入。
-   */
-  const renderGroup = (groupId: string) =>
-    renderGroupBody({
-      groupId,
-      store,
-      docs,
-      getLatest,
-      set,
-      onToast,
-      openTab,
-      onRootChanged,
-      tabOwners,
-      shownTabIds,
-      residentPanes,
-      activeGoalId,
-      activeTab,
-      docView,
-      docSource,
-      docPending,
-      unsavedIds,
-      tabTrails,
-      webMeta,
-      patchWebMeta,
-      outlineFocus,
-      handleOutlineFocusHandled,
-      pure,
-      pureMoving,
-      toggleZen,
-      essayGoalId,
-      setEssayOpen,
-      essayBtnRef,
-      findMode,
-      findTick,
-      setFindMode,
-      docSaving,
-      docSaveError,
-      localSaved,
-      localTicks,
-      editDocSource,
-      stageLocalDraft,
-      stageNewFileDraft,
-      saveDocNow,
-      closeTab,
-      setTabView,
-      rememberScroll,
-      docScale,
-      editorScale,
-      activateTab,
-      reorderTabList,
-      toggleTabPin,
-      onTabDragMove,
-      onTabDrop,
-      tabDrag,
-      tabDocPayload,
-      openChipInGroup,
-      openNewFileInPlace,
-      pickLocalInPlace,
-      openWebInPlace,
-      openNewGoalInPlace,
-      openWebTab,
-      openBlankTab,
-      commitWebUrl,
-      pendingJumpsRef,
-      isTabFavorite,
-      toggleTabFavorite,
-      isUrlFavorite,
-      toggleUrlFavorite,
-      favoriteTitleOf,
-      openFavorite,
-      blankRecents,
-      openRecent,
-      scheduleActions,
-      scheduleRinging,
-      memoryCreate,
-      memoryUpdate,
-      memoryDelete,
-      memoryClearWork,
-      agentSettings,
-      hasKey,
-      debugWin,
-      openContextTrace,
-      workflowRows,
-      runWorkflowRow,
-      removeWorkflowRow,
-      requestGenerateDoc,
-      getNoteActions,
-      agent,
-      updateStructure,
-      explorerDocs,
-      explorerExams,
-      canvasChannel,
-      runSuperMethod,
-      docBox,
-      groupHosts,
-      stripHosts,
-      examTabTitle,
-    })
+  const agentSlotDeps: AgentSlotDeps = {
+    store,
+    getLatest,
+    set,
+    agent,
+    onToast,
+    openTab,
+    effort,
+    setGlobalEffort,
+    hasKey,
+    providerName,
+    vision,
+    agentSettings,
+    setSettingsEpoch,
+    agentPanes,
+    activeAgentTab,
+    activeAgentTabId,
+    activateAgentTab,
+    openAgentTab,
+    selectTutorGoal,
+    handleNewGoalConversation,
+    removeConversation,
+    newConversationIn,
+    selectConversationIn,
+    pruneImagesOf,
+    startSuperLab,
+    newExam,
+    shouldWaitInLine,
+  }
 
   /**
    * 布局树 → DOM。
    *
-   * 叶子是一格正文，内部节点是一条可拖的分割线 + 按占比铺开的孩子。
-   * 占比走 flexGrow（basis 0）：谁占多少完全由 sizes 说了算，与内容宽度无关——
-   * 这正是「拖那条线时两边的比例严格跟着指针走」的前提。
+   * 分屏已下线：只认聚焦格，旧存档里的 split 已在读盘时合并成单组。
    */
-  const renderLayout = (node: DocLayout): ReactNode => {
-    if (node.kind === 'group') return renderGroup(node.group)
-    const sizes = splitDrag?.id === node.id ? splitDrag.sizes : node.sizes
-    return (
-      <div
-        key={node.id}
-        className={
-          'flex min-h-0 min-w-0 flex-1 ' + (node.dir === 'row' ? 'flex-row' : 'flex-col')
-        }
-      >
-        {node.children.map((child, i) => (
-          <Fragment key={child.kind === 'group' ? child.group : child.id}>
-            {i > 0 && (
-              /*
-                分割线：视觉上 1px，命中区 8px（负边距把那 8px 折回去，布局上不占地方）。
-                与两列之间那根把手是同一套做法：线由把手自己画，拖动时只把它自己点亮。
-              */
-              <div
-                role="separator"
-                aria-orientation={node.dir === 'row' ? 'vertical' : 'horizontal'}
-                aria-label={t('拖动调整两格的大小')}
-                title={t('拖动调整两格的大小')}
-                onPointerDown={(e) => beginSplitDrag(e, node, i)}
-                className={
-                  'no-print relative z-10 shrink-0 touch-none transition-colors hover:bg-seal/20 ' +
-                  (node.dir === 'row' ? '-mx-1 w-2 cursor-col-resize' : '-my-1 h-2 cursor-row-resize')
-                }
-              >
-                <span
-                  className={
-                    'absolute bg-line ' +
-                    (node.dir === 'row'
-                      ? 'inset-y-0 left-1/2 w-px -translate-x-1/2'
-                      : 'inset-x-0 top-1/2 h-px -translate-y-1/2')
-                  }
-                />
-              </div>
-            )}
-            <div
-              className="flex min-h-0 min-w-0 flex-col"
-              // 占比：flexGrow 按 sizes，basis 固定 0——内容再宽也不会把比例顶走
-              style={{ flexGrow: sizes[i] ?? 1, flexShrink: 1, flexBasis: 0 }}
-            >
-              {renderLayout(child)}
-            </div>
-          </Fragment>
-        ))}
-      </div>
-    )
-  }
 
   const explorerDocs = useMemo<NodeDocActions>(
     () => ({
@@ -2160,10 +1441,10 @@ export default function LearnWorkspace({
       onNewExam: (nodeId) => newExam(nodeId),
       // 壳名必须带到：画布空壳卡上的「生成」说的是「就写这一份」，丢了它导师会另建一份（两份超级文档的元凶）
       onNewSuperDoc: (nodeId, shellName) => startSuperLab(nodeId, shellName),
-      onOpenNote: (nodeId, name) => openTab({ kind: 'note', nodeId, note: name }),
+      onOpenNote: (nodeId, name) => { const note = getNoteNodesOfDoc(store, nodeId).find((n) => n.title === name); if (note) openTab({ kind: 'note', nodeId: note.id }) },
       onRenameNote: (nodeId, from, to) => renameNodeNote(nodeId, from, to),
       onDeleteNote: (nodeId, name) => setPendingNoteDelete({ nodeId, name }),
-      onOpenSuperDoc: (nodeId, name) => openTab({ kind: 'super', nodeId, name }),
+      onOpenSuperDoc: (nodeId, name) => { const superdoc = getSuperdocsOfDoc(store, nodeId).find((s) => s.title === name); if (superdoc) openTab({ kind: 'super', nodeId: superdoc.id }) },
       onDeleteSuperDoc: (nodeId, name) => setPendingSuperDelete({ nodeId, name }),
       onOpenAttempt: (nodeId, examId, attemptId) => openExamCopy(nodeId, examId, attemptId),
       onReveal: (nodeId, what) => {
@@ -2189,7 +1470,7 @@ export default function LearnWorkspace({
         selectNode(nodeId)
         exam.openExam(examId)
       },
-      onGrade: (nodeId) => requestGrading(nodeId),
+      onGrade: (nodeId, examId) => requestGrading(nodeId, examId),
       onOpenRecord: (nodeId, examId, attemptId) => openExamCopy(nodeId, examId, attemptId),
       onDelete: (target) => {
         setPendingExamDelete(target)
@@ -2201,214 +1482,70 @@ export default function LearnWorkspace({
     [exam.openExam, exam.reveal, exam.live, selectNode, onToast, requestGrading, grading, openExamCopy],
   )
 
+  const groupSharedCtx = {
+      store, docs, getLatest, set, onToast, openTab, onRootChanged,
+      users: users ?? (user ? [user] : []), activeUserId: user?.id ?? null,
+      onSelectUser, onCreateUser, onUpdateUser, onDeleteUser, onSignOut,
+      tabOwners, shownTabIds, residentPanes, activeGoalId, activeTab,
+      docView, docSource, docPending, unsavedIds, tabTrails, webMeta, patchWebMeta,
+      outlineFocus, handleOutlineFocusHandled, findMode, findTick, setFindMode, docSaving, docSaveError, localSaved, localTicks,
+      editDocSource, stageLocalDraft, stageNewFileDraft, saveDocNow, closeTab,
+      setTabView, rememberScroll, docScale, editorScale, activateTab, reorderTabList,
+      toggleTabPin, tabDocPayload, openChipInGroup, makeWebNode, makeFileNode, ensureWebNode, patchFileNode,
+      openNewFileInPlace, pickLocalInPlace, openWebInPlace, openNewGoalInPlace,
+      openWebTab, openBlankTab, commitWebUrl, pendingJumpsRef, isTabFavorite,
+      toggleTabFavorite, isUrlFavorite, toggleUrlFavorite, favoriteTitleOf, openFavorite,
+      blankRecents, openRecent, removeRecent, scheduleActions, scheduleRinging, memoryCreate,
+      memoryUpdate, memoryDelete, memoryClearWork, agentSettings, hasKey, agentUnread,
+      workflowRows, runWorkflowRow, removeWorkflowRow, requestGenerateDoc,
+      getNoteActions, agent, agentSlotDeps, updateStructure, explorerDocs, explorerExams,
+      canvasChannel, runSuperMethod, docBox, examTabTitle,
+      topTabsSlot,
+  }
+
   return (
     <div className="print-flat flex h-full overflow-hidden">
-      <ExplorerSidebar
-        store={store}
-        // 高亮跟着**激活的页签**走：关掉某个节点的教学文档页签，它就不再是选中样式
-        activeNodeId={selectedNodeId}
-        // 文档行也一样：焦点格开着哪份笔记 / 试卷副本 / 超级文档 / 学习文档，那一行就亮
-        activeTab={activeTab?.ref ?? null}
-        // 忙的是「正在跑的那位导师冲着的节点」——页签化之后它与眼前选中的节点是两回事
-        busyNodeId={
-          agentView && agentView.conversationId && agent.runningByConversation[agentView.conversationId]
-            ? agentView.nodeId
-            : null
-        }
-        open={sidebarOpen}
-        // 纯净阅读：资源管理器整栏向左让位（靠负外边距真让位，见 ExplorerSidebar）
-        pure={pure}
-        onClose={() => setSidebarOpen(false)}
-        onSelectNode={selectNode}
-        // 点目标节点的文字 = 切到它的目标页签组（不再直接开教学文档）
-        onSelectGoal={openGoalGroup}
-        // 目标行的高亮：当前正在看的那个目标
-        activeGoalId={tabGoalId}
-        onNewGoal={startCreatingGoal}
-        onImportGoal={() => void handleImportGoal()}
-        onDeleteNode={requestRemoveNode}
-        onRevealNode={(nodeId) => void revealNodeFile(nodeId)}
-        onRevealWs={(rel) => void revealWsFile(rel)}
-        onOpenWs={openWsFile}
-        ws={wsActions}
-        onOpenLocal={openLocalFile}
-        onRemoveLocal={dropLocalFile}
-        onRevealLocal={(path) => void revealLocalFile(path)}
-        onPickLocal={() => void pickLocal()}
-        // 收藏区（学习目标与本地文件之间）：打开 / 移除 / 现查标题
-        onOpenFavorite={openFavorite}
-        onRemoveFavorite={dropFavorite}
-        onSetFavoriteGroup={setFavGroup}
-        onRenameFavoriteGroup={renameFavGroup}
-        onRemoveFavoriteGroup={removeFavGroup}
-        onRenameFavoriteTitle={renameFavTitle}
-        onCreateFavoriteGroup={createFavGroup}
-        favoriteTitleOf={favoriteTitleOf}
-        docs={explorerDocs}
-        exams={explorerExams}
-        onOpenEssay={() => setEssayOpen(true)}
-        onOpenSchedule={() => openTab({ kind: 'schedule' })}
-        onOpenSettings={() => openTab({ kind: 'settings' })}
-        onOpenFind={() => setFindMode('find')}
-      />
-
       <div className="print-flat flex min-w-0 flex-1 flex-col">
         {/*
-          顶栏：纯净阅读时收起来（高度补间到 0，顶栏自己从下往上被裁掉）。
-
-          高度写在**外面这一层**、而不是给 Topbar 加一个开关：顶栏自己是 h-14 的
-          flex 行，它不必知道自己此刻露着多少。裁溢出只在收起与补间期间加——
-          平时必须放开，顶栏里的账号菜单、模型菜单都是向下探出去的（见 Topbar 顶上那段
-          z-index 的说明），裁了它们就只剩半个。
-
-          z-30 跟着顶栏一起搬上来：顶栏是层叠上下文，里面的下拉菜单与弹窗靠它压在正文与侧栏分割按钮之上。
+          顶栏固定 56px，不再有收起态。z-30 让顶栏成为层叠上下文：里面的下拉菜单与弹窗
+          才能压在正文与侧栏分割按钮之上（见 Topbar 顶上那段 z-index 的说明）。
         */}
-        <div
-          className={
-            'no-print relative z-30 shrink-0 transition-[height,opacity,visibility] duration-300 ease-out ' +
-            // 裁溢出只在收起与补间那一段：平时必须放开——顶栏里的账号菜单、模型菜单
-            // 都是向下探出去的（见 Topbar 顶上那段 z-index 的说明），裁了它们就只剩半个。
-            // 用 overflow-clip 而不是 hidden：hidden 会生成一个滚动容器，焦点落到里面
-            // 那些按钮上时它会被滚走（同 NoteDialog 里的取舍）。
-            (pure || pureMoving ? 'overflow-clip ' : '') +
-            // invisible 与高度一起走：高度 0 只是看不见，里面那几十颗按钮还在 Tab 序列里；
-            // visibility 参与补间时是「到末尾才真的切过去」，所以它是等收完了才失效的
-            (pure ? 'h-0 opacity-0 invisible' : 'h-14 opacity-100')
-          }
-        >
+        <div className="no-print relative z-30 h-10 shrink-0">
           <Topbar
-            /*
-             * 顶栏里那个「我在哪」说的是**眼前这一屏**，所以它跟的是页签，不是 activeNodeId：
-             * activeNodeId 是「导师此刻认哪个节点」（关掉页签之后它仍然是上一处落点，
-             * 否则关掉全部页签就会把对话也一起废掉）。两者分开正是为了这件事——
-             * 把页签全关掉之后，顶栏该显示「没有打开的文档」，而不是一个已经关掉的节点。
-             */
-            activeNode={docNode}
-            onSelectNode={selectNode}
-            goalQuestion={topbarGoalQuestion}
-            // 目标名点开的下拉菜单：存活的 tab 组（点一行切过去，见 switchGoalGroup）
-            tabGroups={aliveGoalTabGroups}
-            onSwitchGoalGroup={switchGoalGroup}
-            onDropGoalCache={dropGoalCache}
-            store={store}
             user={user}
-            onOpenSidebar={() => setSidebarOpen(true)}
-            onOpenUser={onOpenUser}
+            onOpenUser={() => (onOpenUserProp ? onOpenUserProp() : openTab({ kind: 'user' }))}
             onSignOut={onSignOut}
             onOpenSettings={onOpenSettings}
             onOpenUsage={onOpenUsage}
             onOpenUpdate={onOpenUpdate}
             onOpenNotice={onOpenNotice}
             onOpenLan={onOpenLan}
+            onOpenPluginPage={(pluginId, pageId) => openTab({ kind: 'pluginPage', pluginId, pageId })}
             onToast={onToast}
-            /* 工具箱：截图与录屏入口 */
-            tools={<ToolsButton onScreenshot={handleStartScreenshot} onToast={onToast} />}
-            /* 日程是「今天还剩什么」；到点时的呼吸层挂在顶栏本体上 */
-            schedule={
-              <ScheduleDock
+            /* 工具箱：整合截图、日程与计算器入口 */
+            tools={
+              <ToolsDock
                 store={store}
                 ringing={scheduleRinging}
-                onOpen={onOpenSchedule}
-                onComplete={completeScheduleItem}
-                onSnooze={snoozeScheduleItem}
+                onOpenSchedule={onOpenSchedule}
+                onCompleteSchedule={completeScheduleItem}
+                onSnoozeSchedule={snoozeScheduleItem}
+                onScreenshot={handleStartScreenshot}
+                onToast={onToast}
               />
             }
             scheduleRinging={!!scheduleRinging}
+            onToggleExplorer={() => window.dispatchEvent(new Event(TOGGLE_EXPLORER_EVENT))}
+            explorerOpen={explorerOpen}
+            hasActiveGoal={Boolean(activeGoalId)} hasNewNodes={hasNewNodes(store, activeGoalId)}
+            onToggleTopology={toggleStructOverlay}
+            topologyOpen={Boolean(structOverlayGoal && !structOverlayClosing)}
+            onTabsSlot={setTopTabsSlot}
           />
         </div>
 
-        {/*
-          两列：文档区与超级导师对话栏。骨架（两格、分割线、收起按钮、拖动读数）在
-          SplitRow，宽度与拖动机制在 useSideColumns；左格自适应、右格固定宽（--side-w，可拖），
-          宽度属于「格子」而不属于内容，对调时只换内容、不换宽度（见 lib/appearance 的 agentLeft）。
-          目标创建页现已移入文档区作为普通页签（kind: 'newGoal'）渲染。
-        */}
-        <SplitRow
-          side={side}
-            /*
-              随笔的入口与窗口挂在这一层：它是**文档区**的浮层（右下角那颗按钮），
-              不属于某一份文档——切页签、切节点都不该把它连根拔掉（目标变了才换一本账）。
-              外面这层 relative 是它的定位基准，且**没有** overflow-hidden：
-              按钮贴着文档区的角，窗口则 portal 到 body（见 EssayDock）。
-            */
-            docsSlot={
-              <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-                {renderLayout(docs.layout)}
-                {essayGoalId && (
-                  <EssayDock
-                    /*
-                     * key 绑目标：换目标是**换一本账**。重挂会让上一份的收尾（把没落库的
-                     * 那一下写掉）用**旧目标**的闭包跑完，而新的一份从空白开始——
-                     * 不这么做的话，切目标时那一笔会写进新目标的账里。
-                     */
-                    key={essayGoalId}
-                    goalId={essayGoalId}
-                    // 入口只在教学文档上露脸（需求：教学文档右下角）；窗口开着时另说
-                    showEntry={activeTab?.ref.kind === 'teach'}
-                    triggerRef={essayBtnRef}
-                    open={essayOpen}
-                    onOpenChange={setEssayOpen}
-                    essays={essayList}
-                    // 提交记录与提交动作（见 learn/essayCommits）：历史、快照与整理结果都在窗口里看
-                    commits={essayCommits}
-                    onCommit={essayCommit}
-                    onRetryCommit={essayCommitRetry}
-                    onOpenNote={essayOpenNote}
-                    geometry={store.essayDock ?? null}
-                    onGeometry={essayGeometry}
-                    onCreate={essayCreate}
-                    onUpdate={essayUpdate}
-                    onDelete={essayDelete}
-                    allNotes={dockNotes}
-                    onWriteNote={dockWriteNote}
-                    onDeleteNote={dockDeleteNote}
-                  />
-                )}
-              </div>
-            }
-            agentSlot={
-              <AgentSlot
-                deps={{
-                  store,
-                  getLatest,
-                  set,
-                  agent,
-                  freeChats,
-                  currentFreeConvId,
-                  setFreeConvId,
-                  onToast,
-                  openTab,
-                  effort,
-                  setGlobalEffort,
-                  hasKey,
-                  providerName,
-                  vision,
-                  agentSettings,
-                  setSettingsEpoch,
-                  stripTabs,
-                  agentPanes,
-                  activeAgentTab,
-                  activeAgentTabId,
-                  docGoalIds,
-                  agentTabTitle,
-                  agentTabRunning,
-                  activateAgentTab,
-                  closeAgentTab,
-                  closeAgentTabMode,
-                  reorderAgentTabList,
-                  openAgentTab,
-                  handleNewGoalConversation,
-                  removeConversation,
-                  newConversationIn,
-                  selectConversationIn,
-                  pruneImagesOf,
-                  startSuperLab,
-                  newExam,
-                  shouldWaitInLine,
-                }}
-              />
-            }
-          />
+        {/* 主工作区：分屏已下线，单格页签区 */}
+        <GroupBodyHost ctx={{ groupId: docs.focus, ...groupSharedCtx }} />
       </div>
 
       {/*
@@ -2455,16 +1592,6 @@ export default function LearnWorkspace({
         />
       )}
 
-      {/*
-        上下文对比调试器：可拖动的悬浮窗（见 components/FloatWindow）。
-        平时不录制；命中骤降时 contextDebug 定格报告，开发者开关开着就自动弹出来。
-      */}
-      {debugWin.mounted && (
-        <FloatWindow width={760} height={680} closing={debugWin.closing}>
-          <ContextDebugger onClose={() => debugWin.setOpen(false)} />
-        </FloatWindow>
-      )}
-
       {/* 删除类确认框（删目标/节点、删试卷两档、删笔记、删超级文档）：见 workspace/DeleteConfirms */}
       <DeleteConfirms
         pendingDelete={pendingDelete}
@@ -2480,7 +1607,6 @@ export default function LearnWorkspace({
         pendingSuperDelete={pendingSuperDelete}
         commitRemoveSuperDoc={commitRemoveSuperDoc}
         onCancelSuper={() => setPendingSuperDelete(null)}
-        getLatest={getLatest}
       />
 
       {/*
@@ -2522,13 +1648,6 @@ export default function LearnWorkspace({
         />
       )}
 
-      {/* 新建目标弹窗 */}
-      <CreateGoalDialog
-        open={createGoalOpen}
-        onClose={() => setCreateGoalOpen(false)}
-        onCreate={createGoal}
-      />
-
       {/* 节点宇宙浮层：Tab 弹出/收回（见上面的 toggleStructOverlay）；画布与大纲页签同一套通道 */}
       {structOverlayGoal && (
         <StructOverlay
@@ -2539,7 +1658,8 @@ export default function LearnWorkspace({
           exams={explorerExams}
           channel={canvasChannel}
           onToast={onToast}
-          onClose={() => setStructOverlayGoal(null)}
+          onClose={closeStructOverlay}
+          closing={structOverlayClosing}
         />
       )}
 
@@ -2564,6 +1684,10 @@ export default function LearnWorkspace({
           onToast={onToast}
         />
       )}
+      {/* 全局浮动资源管理器：不占布局，顶栏三条杠按钮与 Alt+R 开关 */}
+      <GlobalResourceExplorer store={store} onOpenTab={openTab} onPreviewTab={(ref) => openTab(ref, undefined, { activity: true })}
+        onNewGoal={startCreatingGoal} onDeleteGoal={requestRemoveNode} onStoreChange={set} onToast={onToast}
+        onOpenChange={setExplorerOpen} />
       {isDraggingFile && (
         <div className="pointer-events-none fixed inset-0 z-[100] flex flex-col items-center justify-center bg-paper/85 backdrop-blur-sm border-2 border-dashed border-seal/60 m-4 rounded-2xl shadow-2xl transition-all">
           <div className="flex flex-col items-center gap-3 p-8 rounded-xl bg-card border border-line-strong shadow-xl">
@@ -2576,4 +1700,3 @@ export default function LearnWorkspace({
     </div>
   )
 }
-

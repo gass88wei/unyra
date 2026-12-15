@@ -21,8 +21,9 @@ import {
   type Dispatch,
   type SetStateAction,
 } from 'react'
-import { notesOf, type LearnStore, type LearnTab, type TabRef } from '../../../learn/types'
+import { type LearnStore, type LearnTab, type TabRef } from '../../../learn/types'
 import { draftOf, dropDraft, dropDrafts, putDraft, stageDraft } from '../../../learn/drafts'
+import { formatSourceOnSave } from '../../../lib/formatSource'
 import {
   closeTabs,
   draftFileName,
@@ -34,7 +35,6 @@ import {
   type TabCloseMode,
 } from '../../../learn/tabs'
 import {
-  PUBLIC_OWNER,
   activateIn,
   allTabs,
   closeIn,
@@ -43,21 +43,23 @@ import {
   focusedGroup,
   focusedTab,
   groupOf,
+  goalToFollow,
   isAnchorOutline,
-  ownerOfTab,
-  renameTabRef,
+  isTabVisibleForGoal,
+  reconcileOwners,
+  retargetTabRef,
   servesGoal,
   unloadAnchoredGroups,
   withDocs,
   withOwners,
 } from '../../../learn/groups'
-import { findNoteEntity } from '../../../learn/detached'
-import { nodeById, updateDoc, writeNote } from '../../../learn/graph'
-import { findNote } from '../../../learn/notes'
-import { readSuperDoc, writeSuperDoc } from '../../../learn/superdocs'
+import { nodeById } from '../../../learn/v4/view'
+import { getNode } from '../../../learn/v4/selectors'
+import { updateNodeInStore } from '../../../learn/v4/storeOps'
 import { addLocalFile } from '../../../learn/localfiles'
 import { writeLocalFile } from '../../../lib/localFiles'
 import { diskPathKey, userAbsPath, writeUserText } from '../../../lib/storage'
+import { markSelfWritingPath, consumeSelfWritingPath } from './selfSaveGuard'
 import { wsRelOfTab } from '../../../learn/workspace'
 import { native } from '../../../lib/native'
 import { savedTextOf } from './labels'
@@ -85,6 +87,11 @@ export interface DocSaveFlowDeps {
   flush: () => void | Promise<void>
   /** 落点变了之后把「当前节点 / 会话」跟过去（见 LearnWorkspace 的 retargetNode） */
   retargetNode: (s: LearnStore, nodeId: string) => LearnStore
+  /**
+   * 落点停在**别目标的智能体页签**上时，把「当前目标 / 会话」跟过去
+   * （见 LearnWorkspace 的 retargetGoal；只换目标、不动页签，见 applyClose 的说明）
+   */
+  retargetGoal: (s: LearnStore, goalId: string) => LearnStore
   /** 试卷副本页签的标题（页签名的重名消歧要读它，见 LearnWorkspace 的 examTabTitle） */
   examTabTitle: (examId: string, attemptId: string) => string | undefined
   /** 全部页签（按布局顺序）：开着的本地文件清单与冲突的有效性都按它算 */
@@ -127,6 +134,7 @@ export function useDocSaveFlow(deps: DocSaveFlowDeps) {
     set,
     flush,
     retargetNode,
+    retargetGoal,
     examTabTitle,
     tabs,
     drafts,
@@ -209,17 +217,26 @@ export function useDocSaveFlow(deps: DocSaveFlowDeps) {
       const beforeTabs = allTabs(s.docArea)
       const goalOfNode = (nodeId: string) => nodeById(s, nodeId)?.goalId ?? (s.goals.some((g) => g.id === nodeId) ? nodeId : null)
       /** 「目标 → 根节点」：组锚判据的第二跳（见 groups/tabs 的 isAnchorOutline） */
-      const rootOf = (goalId: string) => s.goals.find((g) => g.id === goalId)?.rootNodeId ?? null
-      const goalOfTab = (tab: LearnTab): string | null => {
-        if (tab.ref.kind === 'mind') return tab.ref.goalId
-        if (tab.ref.kind === 'outline' && (tab.ref as { goalId?: string }).goalId) return (tab.ref as { goalId?: string }).goalId!
-        if (tab.ref.kind === 'video' && tab.ref.goalId) return tab.ref.goalId
-        const nodeId = tabNodeId(tab.ref)
+      const rootOf = (goalId: string) => {
+        const g = s.goals.find((x) => x.id === goalId)
+        return g ? g.rootNodeId || g.id : null
+      }
+      const goalOfRef = (ref: TabRef): string | null => {
+        if (ref.kind === 'mind' || ref.kind === 'agentTeam') return ref.goalId ?? null
+        if (ref.kind === 'outline') {
+          const oRef = ref as { kind: 'outline'; nodeId: string; goalId?: string }
+          if (oRef.goalId) return oRef.goalId
+          const g = s.goals.find((item) => item.id === oRef.nodeId || item.rootNodeId === oRef.nodeId)
+          if (g) return g.id
+        }
+        if (ref.kind === 'video' && ref.goalId) return ref.goalId
+        const nodeId = tabNodeId(ref)
         return nodeId ? goalOfNode(nodeId) : null
       }
+      const goalOfTab = (tab: LearnTab): string | null => goalOfRef(tab.ref)
       /*
        * 反向同步有两种触发：
-       * - 关闭目标根大纲（组锚）：即使 mode 是 self，整组也会进入 parkedTabs，导师页签应关闭；
+       * - 关闭目标根大纲（组锚）：即使 mode 是 self，整组也会关闭，导师页签应关闭；
        * - 文档区「全部关闭」：只关闭那些在其它活动组也没有文档的目标。
        * 阶段大纲不算组锚，关闭它不能误删整个目标导师。
        */
@@ -249,32 +266,41 @@ export function useDocSaveFlow(deps: DocSaveFlowDeps) {
        * 落点只在「栏上看得见」的页签里挑，判据与页签栏同一套（见 groups/goals 的 visibleTabs）：
        * 页签实体全住在格子里、栏上只画「公共 + 当前目标」，物理顺序里因此躺着别的目标
        * 藏起来的页签——照物理顺序落，会落到一枚栏上没有的页签上。
+       *
+       * 归属表必须先按同一套 `reconcileOwners` 补全：渲染层拿到的是补全后的表，
+       * 落点若读存档里的原表，没登记的页签在这里会被当成「看得见」，在栏上却按
+       * `refOwner` 归到别的目标藏起来——「关掉当前页签，正文却换成另一组里早已
+       * 关掉的那一份」正是这条口径差出来的。
        */
-      const owners = s.docArea.tabOwners
-      const gid = s.activeGoalId ?? PUBLIC_OWNER
-      const preferVisible = (tab: LearnTab): boolean => {
-        const known = ownerOfTab(owners, tab.id)
-        return known === null || known === gid || known === PUBLIC_OWNER
-      }
+      const owners = reconcileOwners(s.docArea.tabOwners, beforeTabs, goalOfNode, s.activeGoalId)
+      /*
+       * 落点还要排除**结构页（outline）**：它已经不再画在页签栏上（见 settle 的说明），
+       * 落到它上面等于落到一枚「看不见的页签」，而 settle 兜底修 active 时会挑「组里第一枚
+       * agentTeam」——那一枚可能是**别目标**的，眼前当场换成别人的会话（用户 2026-12-02
+       * 二次报障的一部分）。看不见的东西不该成为落点。
+       */
+      const preferVisible = (tab: LearnTab): boolean =>
+        tab.ref.kind !== 'outline' && isTabVisibleForGoal(owners, tab.id, s.activeGoalId)
       const docArea0 = closeIn(s.docArea, group, id, mode, closingIds, preferVisible)
       /*
-       * 组锚卸载（见 groups/tabs 的 unloadAnchoredGroups）：这一批里被关掉的若是
-       * **目标根节点的大纲**（组锚），该目标名下还开着的页签一并收进停靠场，等锚再开时
-       * 归队。被关掉的若是**阶段大纲**（某个子节点的大纲入口），这里什么都不做——
+       * 组锚关闭（见 groups/tabs 的 unloadAnchoredGroups）：这一批里被关掉的若是
+       * **目标根节点的大纲**（组锚），该目标名下还开着的页签一并关闭，不保留缓存。
+       * 被关掉的若是**阶段大纲**（某个子节点的大纲入口），这里什么都不做——
        * 它只是一枚普通页签。「从别处打开文档 → 关掉另一枚大纲 → 那份文档被弹走」
        * 正是旧判据（凡是 outline 都算锚）的事故现场。目标已经不在了（连树一起删的）
-       * 也不停靠：那组页签本来就该陪葬。
+       * 也不处理：那组页签本来就该陪葬。
        */
       let docArea1 = unloadAnchoredGroups(docArea0, beforeTabs, goalOfNode, rootOf)
       /*
        * 归属表跟着页签一起收：页签关掉了，它在这一格（以及任何一格）的条目都不该留着。
        * 不主动收也不会出错（reconcileOwners 会在下次读盘时扫掉），但那样 state.json 里
        * 会攒下一串指向空处的 id，切到那个目标时才发现——不如关的这一下就顺手清掉。
-       * （停靠进停靠场的那几枚由 unloadAnchoredGroups 里面收，不在这里。）
+       * （随组锚一并关掉的页签由 unloadAnchoredGroups 处理，不在这里。）
        */
       const live = new Set(allTabs(docArea0).map((t) => t.id))
       const goneIds = beforeTabs.filter((t) => !live.has(t.id)).map((t) => t.id)
-      const docArea = goneIds.length > 0 ? withOwners(docArea1, dropTabs(docArea1.tabOwners, goneIds)) : docArea1
+      const docAreaCleaned = goneIds.length > 0 ? withOwners(docArea1, dropTabs(docArea1.tabOwners, goneIds)) : docArea1
+      const docArea = docAreaCleaned
       const landing = focusedGroup(docArea)
       const nextRef = landing.tabs.find((t) => t.id === landing.active)?.ref ?? null
       const remainingGoals = new Set(
@@ -322,15 +348,32 @@ export function useDocSaveFlow(deps: DocSaveFlowDeps) {
         base = { ...s, activeGoalId: null, activeNodeId: null }
       } else {
         const nextNodeId = nextRef && servesGoal(nextRef, goalOfNode, s.activeGoalId) ? tabNodeId(nextRef) : null
-        base = nextNodeId ? retargetNode(s, nextNodeId) : s
+        /*
+         * 落点若是**别目标的智能体页签**（agentTeam / mind），目标必须跟着切过去。
+         *
+         * 智能体页里的会话是**按页签绑定的目标**分桶的（AgentTeamPage → AgentSlot 的
+         * tabGoalId），而资源管理器、顶栏、页签栏读的是 `store.activeGoalId`。
+         * 落点停在别目标的智能体页上却不换目标，这两端当场分叉——用户看到的就是
+         * 「关掉文档回到智能体页，聊的是 a 的会话，资源管理器上亮的却是 b」：
+         * 同一次落点写下了两套「当前目标」。
+         *
+         * 落点既然是眼前这一屏，它就是当前目标，这里把 activeGoalId 同步过去。
+         * 只认智能体类页签：别的目标的**节点类**页签不跟（既有口径，见 groups/goals
+         * 的 servesGoal）——跟着走会把整栏页签换成另一套，像是「全组被关掉」。
+         */
+        const landedGoal = goalToFollow(nextRef, s.activeGoalId)
+        if (nextNodeId) base = retargetNode(s, nextNodeId)
+        else if (landedGoal && landedGoal !== s.activeGoalId) base = retargetGoal(s, landedGoal)
+        else base = s
       }
 
+      const baseWithDocArea: LearnStore = { ...base, docArea: nextDocArea }
       const next = onGoalsClosed && goalsClosed.length > 0
-        ? onGoalsClosed({ ...base, docArea: nextDocArea }, goalsClosed)
-        : { ...base, docArea: nextDocArea }
+        ? onGoalsClosed(baseWithDocArea, goalsClosed)
+        : baseWithDocArea
       set(next)
     },
-    [getLatest, onGoalsClosed, retargetNode, set],
+    [getLatest, onGoalsClosed, retargetNode, retargetGoal, set],
   )
 
   /**
@@ -352,7 +395,7 @@ export function useDocSaveFlow(deps: DocSaveFlowDeps) {
       group: string,
       id: string,
       mode: TabCloseMode,
-      opts?: { confirm?: boolean; closingIds?: string[] },
+      opts?: { confirm?: boolean; closingIds?: string[]; skipDirty?: boolean },
     ) => {
       const s = getLatest()
       const g = groupOf(s.docArea, group)
@@ -360,6 +403,16 @@ export function useDocSaveFlow(deps: DocSaveFlowDeps) {
       const r = closeTabs(g.tabs, id, mode, g.active, opts?.closingIds)
       const closingIds = g.tabs.filter((t) => !r.tabs.some((k) => k.id === t.id)).map((t) => t.id)
       const dirtyIds = closingIds.filter((tid) => s.drafts[tid] !== undefined)
+      /*
+       * skipDirty（:tabo 的平滑版）：有未保存改动的页签**跳过不关**，剩下的照常收掉。
+       * 打断式确认在批量关闭时很磨人——关 5 个页签弹一次窗，只为其中 1 个没保存的；
+       * 跳过它留下来的那一枚自己还看得见，要保存要放弃用户自己说了算。
+       */
+      if (dirtyIds.length && opts?.skipDirty) {
+        const keepIds = closingIds.filter((tid) => s.drafts[tid] === undefined)
+        if (keepIds.length) applyClose(group, id, mode, keepIds)
+        return
+      }
       if (dirtyIds.length && opts?.confirm !== false) {
         const names = dirtyIds.map((tid) => {
           const tab = g.tabs.find((t) => t.id === tid)
@@ -447,10 +500,14 @@ export function useDocSaveFlow(deps: DocSaveFlowDeps) {
       // 系统页（设置/用量/记忆/导师设置/新建目标）同样没有编辑器，没有暂存这回事
       if (
         tab.ref.kind === 'settings' ||
+        tab.ref.kind === 'pluginPage' ||
+        tab.ref.kind === 'user' ||
+        tab.ref.kind === 'terminal' ||
         tab.ref.kind === 'usage' ||
         tab.ref.kind === 'schedule' ||
         tab.ref.kind === 'mind' ||
-        tab.ref.kind === 'agentSettings' ||
+        tab.ref.kind === 'agentProfile' ||
+        tab.ref.kind === 'agentTeam' ||
         tab.ref.kind === 'blank'
       )
         return { ok: true }
@@ -494,6 +551,14 @@ export function useDocSaveFlow(deps: DocSaveFlowDeps) {
           return { ok: false, error: t('没有拿到保存路径') }
         }
         /*
+         * 新建文件在这一步才第一次知道后缀。先按上面已经落盘的原稿探一次格式，
+         * 变了就再写一遍——不然用户看到的是「保存时自动格式化」，新文件却是原文。
+         * 格式化失败不改写：原稿已经安全在盘上，不能为了排版把保存搞成失败。
+         */
+        let finalText = text
+        const formatted = await formatSourceOnSave(text, path)
+        if (formatted !== text && !(await writeLocalFile(path, formatted))) finalText = formatted
+        /*
          * 文件已经落盘（主进程写的）。回读一次确认这个后缀归一打得开：
          * local 通道只放行文本类后缀（见 electron/storage/local 的白名单），
          * 用户手打一个别的后缀时，留一枚读不出内容的页签比说清楚更糟。
@@ -511,15 +576,16 @@ export function useDocSaveFlow(deps: DocSaveFlowDeps) {
         } catch {
           /* 桥不可用：上面 saveText 已经成功了，说明桥在，这里不拦 */
         }
+        markSelfWritingPath(path)
         const ref: TabRef = { kind: 'local', path }
         set({
           ...s,
-          docArea: renameTabRef(s.docArea, tab.ref, ref),
+          docArea: retargetTabRef(s.docArea, tab.ref, ref),
           drafts: dropDraft(s.drafts, tab.id),
           // 新建的文件就是一份外部文件：进「本地文件」清单，之后还能从那儿再打开它
           localFiles: addLocalFile(s.localFiles, path, Date.now()),
         })
-        setLocalSaved({ path, text })
+        setLocalSaved({ path, text: finalText })
         setDocSaveError(undefined)
         // 手动保存的意思就是「现在就写下去」：立刻落盘，不等 500ms 防抖
         await flush()
@@ -541,10 +607,12 @@ export function useDocSaveFlow(deps: DocSaveFlowDeps) {
           setDocSaving(false)
           return { ok: false, error: t('「{0}」已经不在了，没能保存', title) }
         }
+        if (diskPath) markSelfWritingPath(diskPath)
+        const savedText = await formatSourceOnSave(text, diskPath)
         const err =
           ref.kind === 'local'
-            ? await writeLocalFile(diskPath, text)
-            : (await writeUserText(rel as string, text))
+            ? await writeLocalFile(diskPath, savedText)
+            : (await writeUserText(rel as string, savedText))
               ? null
               : t('写入失败')
         if (err) {
@@ -553,7 +621,7 @@ export function useDocSaveFlow(deps: DocSaveFlowDeps) {
           return { ok: false, error: t('保存「{0}」失败：{1}', title, err) }
         }
         setDocSaveError(undefined)
-        setLocalSaved({ path: diskPath, text })
+        setLocalSaved({ path: diskPath, text: savedText })
         // 存成了，外部改动已被这一版盖过：冲突标记撤掉
         setRawConflicts((m) => {
           if (!m[diskPath]) return m
@@ -568,50 +636,39 @@ export function useDocSaveFlow(deps: DocSaveFlowDeps) {
          * 但保存是异步入口（快捷键随时可能按下），落后一拍时不能装作存进去了：
          * 那会让用户以为写住了，然后把暂存区里唯一的一份正文也清掉。
          */
-        if (tab.ref.kind === 'video' || tab.ref.kind === 'pluginDoc' || tab.ref.kind === 'sponsors') {
+        if (
+          tab.ref.kind === 'video' ||
+          tab.ref.kind === 'sponsors' ||
+          tab.ref.kind === 'vim' ||
+          tab.ref.kind === 'guide' ||
+          tab.ref.kind === 'classroom' ||
+          tab.ref.kind === 'prompt'
+        ) {
           // 这些页签不指向节点，也不参与文档保存：落到这里说明入口走错了，直接不存
           setDocSaving(false)
           return { ok: false, error: t('这个页签没有可保存的内容') }
         }
-        // 笔记页签的实体两处住（绑定 = 宿主记录；游离 = 池子，nodeId 就是笔记自己的 id）——
-        // 游离那份直接改池子，其余照旧走宿主
-        const freeNoteEntity =
-          tab.ref.kind === 'note' && !nodeById(s, tab.ref.nodeId)
-            ? findNoteEntity(s, tab.ref.nodeId)
-            : null
-        const node = nodeById(s, tab.ref.nodeId)
+        const rec = getNode(s, tab.ref.nodeId)
         const gone =
-          !node && !freeNoteEntity ||
-          (tab.ref.kind === 'note' && !freeNoteEntity && (!node || !findNote(notesOf(node), tab.ref.note))) ||
-          // 超级文档被 Agent 删掉后不靠保存「复活」它：那份 HTML 已经没有了
-          (tab.ref.kind === 'super' && !readSuperDoc(s, tab.ref.nodeId, tab.ref.name))
+          !rec ||
+          (tab.ref.kind === 'note' && rec.kind !== 'note') ||
+          (tab.ref.kind === 'super' && rec.kind !== 'superdoc') ||
+          (tab.ref.kind === 'teach' && rec.kind !== 'doc')
         if (gone) {
           setDocSaving(false)
           return { ok: false, error: t('「{0}」已经不在了，没能保存', title) }
         }
-        const next =
-          tab.ref.kind === 'note'
-            ? freeNoteEntity
-              ? (() => {
-                  const pool = s.detached?.[freeNoteEntity.goalId]
-                  if (!pool) return null
-                  return {
-                    ...s,
-                    detached: {
-                      ...s.detached,
-                      [freeNoteEntity.goalId]: {
-                        ...pool,
-                        notes: pool.notes.map((n) =>
-                          n.id === freeNoteEntity.note.id ? { ...n, content: text, updatedAt: Date.now() } : n,
-                        ),
-                      },
-                    },
-                  }
-                })()
-              : writeNote(s, tab.ref.nodeId, tab.ref.note, text)
-            : tab.ref.kind === 'super'
-              ? writeSuperDoc(s, tab.ref.nodeId, tab.ref.name, text)
-              : updateDoc(s, tab.ref.nodeId, text)
+        let next: LearnStore | null = null
+        if (rec.kind === 'note') {
+          const r = updateNodeInStore(s, rec.id, { data: { ...rec.data, content: text } })
+          next = r.ok ? r.store : null
+        } else if (rec.kind === 'superdoc') {
+          const r = updateNodeInStore(s, rec.id, { data: { ...rec.data, html: text } })
+          next = r.ok ? r.store : null
+        } else if (rec.kind === 'doc') {
+          const r = updateNodeInStore(s, rec.id, { data: { ...rec.data, teaching: text } })
+          next = r.ok ? r.store : null
+        }
         // 超级文档那条路在节点消失时会返回 null（上面 gone 查过一拍，异步入口仍要兜底）
         if (!next) {
           setDocSaving(false)
@@ -778,6 +835,7 @@ export function useDocSaveFlow(deps: DocSaveFlowDeps) {
         })
         // 用户取消了另存对话框：什么都不发生，页签与冲突标记都保持原样
         if (!r.ok) return
+        if (r.path) markSelfWritingPath(r.path)
         if (p.phase === 'close') {
           set({ ...getLatest(), drafts: dropDraft(getLatest().drafts, tab.id) })
           if (p.rest && p.closingIds && p.group && p.id && p.mode) {
@@ -809,6 +867,7 @@ export function useDocSaveFlow(deps: DocSaveFlowDeps) {
    */
   const handleLocalChange = useCallback(
     (p: string) => {
+      if (consumeSelfWritingPath(p)) return
       const s = getLatest()
       const wanted = diskPathKey(p)
       const tab = allTabs(s.docArea).find((t) => {

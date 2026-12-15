@@ -6,9 +6,9 @@
  */
 import { describe, expect, it } from 'vitest'
 
-import { emptyDocs } from '../src/learn/groups'
-import { promptModuleByKey } from '../src/learn/ai/promptModules'
-import { buildState } from '../src/learn/files'
+import { WORKFLOWS_GUIDE } from '../src/learn/ai/workflowsGuide'
+import { buildState } from '../src/learn/store/stateFile'
+import { emptyLearnStore } from '../src/learn/store/empty'
 import type { LearnStore } from '../src/learn/types'
 import {
   builtinWorkflowRows,
@@ -26,42 +26,25 @@ import {
 const AT = 1700000000000
 
 const store = (workflows?: LearnStore['workflows']): LearnStore => ({
-  version: 2,
-  nodes: [],
-  edges: [],
-  goals: [],
-  conversations: [],
-  exams: [],
-  tmp: {},
-  resources: {},
-  activeGoalId: null,
-  activeNodeId: null,
-  activeConversationId: null,
-  // 文档区：一组、没有页签（分割与分组见 learn/groups）
-  docArea: emptyDocs(),
-  drafts: {},
-  docScroll: {},
-  localFiles: [],
+  ...emptyLearnStore(),
   ...(workflows ? { workflows } : {}),
 })
 
 describe('内置工作流', () => {
-  it('内置工作流都在：开讲、生成大纲、视频总览、出卷、阅卷、了解、超级实验室、伪编译、修复函数图像、压缩上下文、浏览器操作、随笔整理、项目与文章解读', () => {
+  it('内置工作流都在：开讲、生成大纲、出卷、阅卷、了解、超级实验室、修复函数图像、压缩上下文、浏览器操作、生成互动课堂（伪编译已退役）', () => {
     const rows = builtinWorkflowRows()
     expect(rows.map((r) => r.id)).toEqual([
       'teach-node',
       'outline',
-      'video-overview',
+      'outline-guide',
+      'classroom',
       'exam',
       'exam-grade',
       'explain',
       'superlab',
-      'code-compile',
       'plot-fix',
       'compact',
       'browser-use',
-      'essay-commit',
-      'project-interpret',
     ])
     for (const r of rows) {
       expect(r.tier).toBe('builtin')
@@ -69,7 +52,7 @@ describe('内置工作流', () => {
     }
   })
 
-  it('生成大纲：指令是标准函数调用，规程在「生成大纲」模块里', () => {
+  it('生成大纲：指令是标准函数调用，规程在系统提示词的 WORKFLOWS_GUIDE 里', () => {
     const row = builtinWorkflowRows().find((r) => r.id === 'outline')
     expect(row).toBeTruthy()
     expect(row?.params).toEqual(['target'])
@@ -77,25 +60,10 @@ describe('内置工作流', () => {
     const text = renderWorkflowInstruction(row!.instruction, { target: '极限的定义' })
     expect(text).toBe('## 使用「生成大纲」工作流。\n- 目标节点: 极限的定义')
 
-    const mod = promptModuleByKey('outline-method')
-    expect(mod).toBeTruthy()
-    const spec = mod!.text
-    expect(spec).toContain('大纲编写')
-  })
-
-  it('项目与文章解读：指令带目标节点，规程在「项目与文章解读」模块里', () => {
-    const row = builtinWorkflowRows().find((r) => r.id === 'project-interpret')
-    expect(row).toBeTruthy()
-    expect(row?.params).toEqual(['target'])
-    expect(row?.promptModule).toContain('project-interpret')
-
-    const text = renderWorkflowInstruction(row!.instruction, { target: '目标文档UUID' })
-    expect(text).toBe('## 使用「项目与文章解读」工作流。\n- 目标节点: 目标文档UUID')
-
-    const mod = promptModuleByKey('project-interpret')
-    expect(mod).toBeTruthy()
-    expect(mod?.text).toContain('quote')
-    expect(mod?.text).toContain('project')
+    // 内置规程随全量静态提示词在场（不再走模块注入）：大纲的落盘形状与层级规矩必须可见
+    expect(WORKFLOWS_GUIDE).toContain('大纲编写与规划')
+    expect(WORKFLOWS_GUIDE).toContain('api.node.update(outlineId, { data: { intro, children, guide } })')
+    expect(WORKFLOWS_GUIDE).toContain('直接子层级')
   })
 
   it('问询类（开讲/出卷/超级实验室）触发前响铃；阅卷不能从列表直接跑', () => {
@@ -111,11 +79,6 @@ describe('内置工作流', () => {
     expect(byId.get('exam')?.params).toEqual(['target'])
     // 阅卷必须先有人交卷：从列表里空跑只会得到「没有需要讲解的考试」
     expect(byId.get('exam-grade')?.runnable).toBe(false)
-    // 伪编译由代码块菜单触发（代码、语言、key 都是它给的），列表里没有可跑的入口；
-    // 它的交付物在对话里，所以是 'show'——**响铃但不切主位**
-    expect(byId.get('code-compile')?.runnable).toBe(false)
-    expect(byId.get('code-compile')?.prep).toBe('show')
-    expect(byId.get('code-compile')?.params).toEqual(['target', 'language', 'key', 'code'])
     // 修复函数图像由错误卡片触发（报错、区间、原文都由触发方算好），同样不可空跑；
     // 修复结果直接落在文档里，'show' 响一声即可
     expect(byId.get('plot-fix')?.runnable).toBe(false)
@@ -137,48 +100,18 @@ describe('内置工作流', () => {
     expect(beeping).toEqual([
       'teach-node',
       'outline',
-      'video-overview',
+      'outline-guide',
+      'classroom',
       'exam',
       'explain',
       'superlab',
-      'code-compile',
       'plot-fix',
-      'project-interpret',
     ])
     // 切主位那一条规矩随 api.ui.switchMain 一起撤了：谁都不许动用户的主栏
     expect(builtinWorkflowRows().some((r) => 'takeMain' in workflowPrep(r.prep))).toBe(false)
   })
 
-  it('伪编译指令：标准函数调用 + 代码围栏；规程在「代码块伪编译」模块里', () => {
-    const row = builtinWorkflowRows().find((r) => r.id === 'code-compile')
-    expect(row).toBeTruthy()
-    const text = renderWorkflowInstruction(row?.instruction ?? '', {
-      target: 'n1',
-      language: 'python',
-      key: 'abc123def456',
-      code: 'print(sum(xs))',
-    })
-    // 指令 = 标准函数调用（参数行）+ 待编译代码的数据段
-    expect(text).toContain('## 使用「伪编译」工作流。')
-    expect(text).toContain('- 代码块: abc123def456')
-    expect(text).toContain('- 语言: python')
-    expect(text).toContain('- 目标节点: n1')
-    expect(text).toContain('print(sum(xs))')
-    // 占位符一个都不许剩下：剩下的会被模型当成正文抄进产物里
-    expect(text).not.toContain('{{')
-    // 代码块围栏要真的在（它是模型分辨「哪一段是待编译的代码」的凭据）
-    expect(text).toContain('```')
-    // 交货与「先判无输出」的规程在模块里，而且停下的那条 api 在交货那条之前
-    const mod = promptModuleByKey('code')
-    expect(mod).toBeTruthy()
-    expect(mod!.text).toContain('api.code.save')
-    expect(mod!.text).toContain('api.code.silent')
-    // 主栏归用户：指令与模块里都不该再出现任何「切主位」的说法（那条 api 已经撤了）
-    expect(text).not.toContain('switchMain')
-    expect(mod!.text).not.toContain('switchMain')
-  })
-
-  it('了解指令：标准函数调用（四个参数整行列出），规程在「了解」模块里', () => {
+  it('了解指令：标准函数调用（四个参数整行列出），规程在 WORKFLOWS_GUIDE 里', () => {
     const row = builtinWorkflowRows().find((r) => r.id === 'explain')
     expect(row).toBeTruthy()
     // 目标节点、词条、序号与选段都由触发方补齐：缺一样它就会去猜，而猜错的后果是注解标错地方
@@ -198,13 +131,10 @@ describe('内置工作流', () => {
     expect(text).toContain('- 选中原文: 用夹逼定理可以求这个极限')
     // 占位符一个都不许剩下：剩下的会被模型当成正文抄进注解里
     expect(text).not.toContain('{{')
-    // 交货动作在模块里：注解走文档节点 content 的 annotations 字段（editContent 写回）
-    const mod = promptModuleByKey('explain')
-    expect(mod).toBeTruthy()
-    expect(mod!.text).toContain('c.annotations')
+    // 交货动作在规程里：注解走文档节点的 data.annotations（api.node.update 写回）
+    expect(WORKFLOWS_GUIDE).toContain('data.annotations')
     // 解释要挂在用户盯着的那段文字旁边，别把视线拽到对话栏（同伪编译）
     expect(text).not.toContain('switchMain')
-    expect(mod!.text).not.toContain('switchMain')
   })
 })
 
@@ -331,21 +261,35 @@ describe('读回校验 normalizeWorkflowEntries', () => {
   })
 })
 
+describe('导师冷启动：模糊请求 + 空拓扑', () => {
+  it('大纲规程先 ask、再 search、再主文档 + 大纲，且禁止废话', () => {
+    const guide = WORKFLOWS_GUIDE
+    expect(guide).toContain('冷启动分支（优先判断，命中就整条走完）')
+    expect(guide).toContain('没有任何 `kind:\'doc\'` 教学文档节点')
+    expect(guide).toContain('先 `api.ask`')
+    expect(guide).toContain('再 `api.web.search`')
+    expect(guide).toContain('建**一篇主教学文档**')
+    expect(guide).toContain('在这篇主文档下建**一个大纲节点**')
+    expect(guide).toContain('禁止废话、禁止钻牛角尖、速度优先')
+  })
+})
+
 describe('思考档位唯一性（三态配置已删）', () => {
   it('工作流行不再带档位字段；state.json 也不再写 efforts（旧键读回即弃、下次落盘消失）', () => {
     for (const r of builtinWorkflowRows()) expect('effort' in r).toBe(false)
     expect(buildState(store()).workflows).toBeUndefined()
   })
-  it('写教学文档的内置工作流，配方在动笔之前就注入（doc-html）', () => {
+  it('写教学文档的配方随系统提示词静态在场；内置工作流不再注入规程模块', () => {
     const rows = builtinWorkflowRows()
+    // 内置条目一律不带 promptModule（规程全在 WORKFLOWS_GUIDE，2026-11 全量静态重构）
+    for (const r of rows) expect('promptModule' in r).toBe(false)
+    // 排版配方（doc-html）随系统提示词在场——首份文档就不是纯文本草稿（v0.5.8 踩过）
+    expect(WORKFLOWS_GUIDE).toContain('排版层级与基础规范')
+    // workflowModules 只服务登记工作流的 prompt 字段；内置条目现在是空
     const teach = rows.find((r) => r.id === 'teach-node')!
-    expect(teach.promptModule).toBe('teach-method doc-html')
-    expect(workflowModules(teach).map((m) => m.key)).toEqual(['teach-method', 'doc-html'])
-    // 每条工作流的规程都在自己那份模块里（「了解」的注解写法、修复图像的验收标准）
-    const explain = rows.find((r) => r.id === 'explain')!
-    expect(workflowModules(explain).map((m) => m.key)).toEqual(['explain'])
-    // 「生成大纲」带大纲编写规程（outline-method）
-    const outline = rows.find((r) => r.id === 'outline')!
-    expect(workflowModules(outline).map((m) => m.key)).toEqual(['outline-method'])
+    expect(workflowModules(teach)).toEqual([])
+    const withPrompt = workflowModules({ id: 'wf1', name: '课前摸底', prompt: '第一步：摸底' })
+    expect(withPrompt.map((m) => m.key)).toEqual(['wf:wf1'])
   })
 })
+

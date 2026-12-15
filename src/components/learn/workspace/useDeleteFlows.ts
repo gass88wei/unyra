@@ -1,7 +1,9 @@
 import { useState, type Dispatch, type SetStateAction } from 'react'
 import type { LearnStore } from '../../../learn/types'
 import { captureExamDelete, captureNodeDelete } from '../../../learn/undo'
-import { deleteGoal, deleteNode, nodeById, removeExam } from '../../../learn/graph'
+import { nodeById } from '../../../learn/v4/view'
+import { deleteNodeInStore } from '../../../learn/v4/storeOps'
+import { deleteGoalInStore } from '../../../learn/v4/goalOps'
 import type { Exam } from '../../../learn/exam'
 import type { PendingNodeDelete } from './useCanvasChannel'
 import { t } from '../../../i18n'
@@ -61,29 +63,27 @@ export function useDeleteFlows({
     // 先备货再动手：撤回项捕获的是删除前那一刻的旧引用（见 learn/undo）
     const entry = captureExamDelete(getLatest(), exam.id)
     if (entry) pushUndo(entry)
-    set(removeExam(getLatest(), exam.id))
+    const del = deleteNodeInStore(getLatest(), exam.id)
+    set(del.ok ? del.store : getLatest())
     onToast(t('已删除《{0}》，可按 Ctrl+Z 撤回', exam.title))
   }
 
   /** 删除前先弹确认框，避免误删：看一眼「删的是哪个、连带删掉多少」再点头 */
   const requestRemoveNode = (nodeId: string) => {
     const s = getLatest()
-    const goal = s.goals.find((g) => g.id === nodeId || g.rootNodeId === nodeId)
+    // 节点优先：同 id 同时是节点与目标时，删的是这个节点，不是整门课
+    const goal = s.nodes[nodeId] ? undefined : s.goals.find((g) => g.id === nodeId)
     if (goal) {
-      const goalTitle =
-        goal.title ||
-        goal.question ||
-        (goal.rootNodeId ? nodeById(s, goal.rootNodeId)?.title : '') ||
-        t('未命名目标')
-      setPendingDelete({ nodeId: goal.id, title: goalTitle, isRoot: true, count: goalSubtreeSize(goal.id) })
+      const goalTitle = goal.title || goal.question || t('未命名目标')
+      setPendingDelete({ nodeId: goal.id, title: goalTitle, kind: 'goal', count: goalSubtreeSize(goal.id) })
       return
     }
     const node = nodeById(s, nodeId)
     if (!node) return
-    setPendingDelete({ nodeId, title: node.title, isRoot: false, count: 1 })
+    setPendingDelete({ nodeId, title: node.title, kind: 'node', count: 1 })
   }
 
-  /** 删除目标/节点：含全部下级知识点、对话与试卷，先确认再删；Ctrl+Z 可撤回 */
+  /** 删除学习目标/节点：目标含全部下级知识点、对话与试卷；节点只删自己。先确认再删；Ctrl+Z 可撤回 */
   const commitRemoveNode = () => {
     const pending = pendingDelete
     if (!pending) return
@@ -92,11 +92,14 @@ export function useDeleteFlows({
     const entry = captureNodeDelete(getLatest(), pending.nodeId)
     if (entry) pushUndo(entry)
     // 目标级删除走 deleteGoal，普通节点走 deleteNode
-    const nextStore = pending.isRoot
-      ? deleteGoal(getLatest(), pending.nodeId)
-      : deleteNode(getLatest(), pending.nodeId)
+    const nextStore = pending.kind === 'goal'
+      ? deleteGoalInStore(getLatest(), pending.nodeId)
+      : (() => {
+          const del = deleteNodeInStore(getLatest(), pending.nodeId)
+          return del.ok ? del.store : getLatest()
+        })()
     set(fixAgentTabsAfter(nextStore))
-    onToast(pending.isRoot ? t('已删除该学习目标，可按 Ctrl+Z 撤回') : t('已删除该节点，可按 Ctrl+Z 撤回'))
+    onToast(pending.kind === 'goal' ? t('已删除该学习目标，可按 Ctrl+Z 撤回') : t('已删除该节点，可按 Ctrl+Z 撤回'))
   }
 
   return {

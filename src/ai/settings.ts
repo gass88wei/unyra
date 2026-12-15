@@ -38,11 +38,34 @@ import {
   type ProviderProtocol,
   type ReasoningEffort,
 } from './types'
+import {
+  cleanFilesApi,
+  cleanServerTools,
+  defaultCapabilities,
+  isWinPlatform,
+  normalizeCapabilities,
+  type AiCapabilities,
+  type FilesApiConfig,
+  type ServerToolConfig,
+} from './capabilitySettings'
 import { AiRequestError, type ResolvedProvider } from './client'
 import { readUserSettings, settingsRevision, settingsUid, writeUserSettings } from '../lib/userSettings'
 
 export { ALL_MODALITIES, MODALITY_LABEL }
 export type { InputModality }
+export type {
+  AiCapabilities,
+  TtsCapabilityConfig,
+  SttCapabilityConfig,
+  OcrCapabilityConfig,
+  LocalServiceConfig,
+  TtsMode,
+  OcrMode,
+  CapabilityMode,
+  CapsOcrPurposeSetting,
+  ServerToolConfig,
+  FilesApiConfig,
+} from './capabilitySettings'
 
 /** 一个模型条目：不只是模型名，还带请求与展示需要的元信息 */
 export interface ModelEntry {
@@ -86,8 +109,9 @@ export interface ProviderConfig {
    */
   kind: 'provider' | 'custom'
   /**
-   * 兼容格式。自定义提供商必选其一；内置提供商留空，
-   * 实际协议由预设决定（见 ai/providers 的 presetOf）。
+   * 兼容格式 / 协议覆盖。自定义提供商必选其一；内置提供商默认留空，
+   * 只有预设显式声明了 `protocols`（OpenAI 官方的 Chat Completions /
+   * Responses）时才允许用户选一条并记在这里。
    */
   compat?: ProviderProtocol
   /** 自定义提供商的显示名；内置提供商留空则显示预设名 */
@@ -116,6 +140,17 @@ export interface ProviderConfig {
    * 又被模型级（ModelEntry.effortMap）覆盖——级联合成在 resolveProvider / resolveGlobal。
    */
   effortMap?: EffortMap
+  /**
+   * 服务端工具基础开关（联网搜索 / 阅读链接，DeepSeek 的 server-side tools）。
+   * 只有声明了它的预设（当前仅 DeepSeek）才在设置页展示开关；未设置时回落预设默认值
+   * （DeepSeek 预设兜底全开），别的提供商没有这个字段、开关组件也不渲染。
+   */
+  serverTools?: ServerToolConfig
+  /**
+   * Files API 开关（可选能力：有的提供商提供云端文件上传与引用，有的没有）。
+   * 高级配置里始终可以开关；DeepSeek 预设兜底为开（开箱即用），其余默认关。
+   */
+  files?: FilesApiConfig
 }
 
 /** 全局默认：所有 AI 功能的共同起点 */
@@ -147,6 +182,8 @@ export interface AiSettings {
   providers: ProviderConfig[]
   global: GlobalSelection
   search?: WebSearchSettings
+  /** 能力接入（TTS / STT / OCR，见 ai/capabilitySettings）；缺省回落默认值 */
+  capabilities?: AiCapabilities
 }
 
 /** 当前存储格式版本 */
@@ -443,14 +480,18 @@ export const isConfigured = (c: ProviderConfig | null | undefined): boolean =>
 
 /**
  * 该配置的线上协议。
- * 自定义提供商看自己选的兼容格式；内置提供商看预设（预设没写就是 openai）。
+ * 自定义提供商看自己选的兼容格式；内置提供商默认看预设，
+ * 但预设显式允许多协议时（目前是 OpenAI 官方的 openai / responses），
+ * 用户选过的 compat 优先——这才能在不改预设的情况下切到 Responses。
  */
 export function protocolOf(c: ProviderConfig): ProviderProtocol {
   if (isCustomConfig(c)) {
     // 老的自定义配置可能没有 compat，按最常见的 openai 兜底
     return c.compat && COMPAT_PROTOCOLS.includes(c.compat) ? c.compat : 'openai'
   }
-  return presetOf(c.id)?.protocol ?? 'openai'
+  const preset = presetOf(c.id)
+  if (c.compat && preset?.protocols?.includes(c.compat)) return c.compat
+  return preset?.protocol ?? 'openai'
 }
 
 /** 该配置实际使用的 baseUrl：自定义用自己的，内置留空时用预设默认值 */
@@ -525,7 +566,10 @@ function normalizeConfig(raw: unknown, fallbackId: string, dropLegacyDefaults = 
   const extraHeaders = cleanHeaders(parsed.extraHeaders)
   const quirks = cleanQuirks(parsed.quirks)
   const effortMap = cleanEffortMap(parsed.effortMap)
-  // 兼容格式只对自定义提供商有意义；值不合法就退回 openai（最常见）
+  // 服务端工具与 Files API 的开关：形状不对（半份、类型错）就整个丢掉，回落预设默认
+  const serverTools = cleanServerTools(parsed.serverTools)
+  const files = cleanFilesApi(parsed.files)
+  // 兼容格式：自定义提供商必填；内置提供商只有预设允许多协议时才保留
   const rawCompat = str(parsed.compat).trim() as ProviderProtocol
   const compat = COMPAT_PROTOCOLS.includes(rawCompat) ? rawCompat : undefined
   /**
@@ -546,7 +590,11 @@ function normalizeConfig(raw: unknown, fallbackId: string, dropLegacyDefaults = 
     baseUrl: str(parsed.baseUrl),
     apiKey: str(parsed.apiKey),
     models: [...byId.values()],
-    ...(kind === 'custom' ? { compat: compat ?? 'openai' } : {}),
+    ...(kind === 'custom'
+      ? { compat: compat ?? 'openai' }
+      : compat && presetOf(id)?.protocols?.includes(compat)
+        ? { compat }
+        : {}),
     ...(str(parsed.apiVersion).trim() ? { apiVersion: str(parsed.apiVersion).trim() } : {}),
     ...(typeof parsed.maxTokens === 'number' && parsed.maxTokens > 0
       ? { maxTokens: Math.floor(parsed.maxTokens) }
@@ -554,6 +602,8 @@ function normalizeConfig(raw: unknown, fallbackId: string, dropLegacyDefaults = 
     ...(extraHeaders ? { extraHeaders } : {}),
     ...(quirks ? { quirks } : {}),
     ...(effortMap ? { effortMap } : {}),
+    ...(serverTools ? { serverTools } : {}),
+    ...(files ? { files } : {}),
   }
 }
 
@@ -613,11 +663,31 @@ export function normalizeAiSettings(parsed: unknown): AiSettings {
     ...(searchApiKey ? { apiKey: searchApiKey } : {}),
   }
 
+  // 能力接入（TTS/STT/OCR）：老数据没有这一段时按**当前环境**生成默认——
+  // OCR 在 Windows 桌面端默认「系统自带」（其余平台关闭）；TTS/STT 在已配置 DeepSeek
+  // 提供商时默认 DeepSeek 官方（没配就 TTS 回系统原生、STT 关）。normalize 跑在每次
+  // 读写上，所以默认值一经落盘就固化，之后改环境不再漂移，用户显式配置永远优先。
+  const capabilities = normalizeCapabilities(
+    raw.capabilities ??
+      defaultCapabilities({
+        isWin: isWinPlatform(),
+        hasDeepseek: providers.some((p) => {
+          const isDs =
+            p.id === 'deepseek' ||
+            p.id === DEFAULT_PROVIDER_ID ||
+            baseUrlOf(p).toLowerCase().includes('api.deepseek.com') ||
+            labelOf(p).toLowerCase().includes('deepseek')
+          return isDs && !!p.apiKey?.trim()
+        }),
+      }),
+  )
+
   return {
     version: VERSION,
     providers,
     global: { providerId, model, effort: asReasoningEffort(g.effort) },
     search,
+    capabilities,
   }
 }
 
@@ -790,12 +860,26 @@ export function globalSummary(settings: AiSettings = loadAiSettings()): string {
  * 一条提供商都没配时抛 AiRequestError——那是可提示给用户的错误，
  * 而不是让调用方拿到半个对象去发请求。
  */
-export function resolveProvider(settings: AiSettings = loadAiSettings()): ResolvedProvider {
-  const cfg = globalProvider(settings)
+export function resolveProvider(
+  settings: AiSettings = loadAiSettings(),
+  /** 指定提供商覆盖（智能体独立设置用）：找不到这条或没指定时回落全局默认 */
+  wanted?: { providerId?: string },
+): ResolvedProvider {
+  const cfg = (wanted?.providerId && settings.providers.find((p) => p.id === wanted.providerId)) || globalProvider(settings)
+  return resolveProviderConfig(cfg)
+}
+
+/** 把一条提供商配置解析成可直接发请求的形态（resolveProvider 与全局覆盖路径共用） */
+function resolveProviderConfig(cfg: ProviderConfig | undefined): ResolvedProvider {
   if (!cfg) throw new AiRequestError('尚未配置任何 AI 提供商，请先在设置里创建')
   const preset = isCustomConfig(cfg) ? undefined : presetOf(cfg.id)
   const quirks = preset?.quirks || cfg.quirks ? { ...preset?.quirks, ...cfg.quirks } : undefined
   const effortMap = preset?.effortMap || cfg.effortMap ? { ...preset?.effortMap, ...cfg.effortMap } : undefined
+  // 服务端工具与 Files API：用户显式设置优先；没设过则回落预设的内置默认
+  // （DeepSeek 预设声明了这两组默认值——服务端工具全开、Files 开箱即用；
+  // 其余预设不声明，字段就不存在，设置页也不渲染对应的开关组件）
+  const serverTools = cfg.serverTools ?? (preset?.serverTools ? { ...preset.serverTools } : undefined)
+  const files = cfg.files ?? (preset?.files ? { ...preset.files } : undefined)
   return {
     id: cfg.id,
     label: labelOf(cfg),
@@ -817,19 +901,37 @@ export function resolveProvider(settings: AiSettings = loadAiSettings()): Resolv
     maxTokens: cfg.maxTokens ?? preset?.maxTokens,
     goPlanOnly: protocolOf(cfg) === 'commandcode',
     apiVersion: cfg.apiVersion ?? preset?.apiVersion,
+    serverTools,
+    files,
   }
 }
 
 /** 全局选择的完整解析结果：一次拿齐提供商、模型、思考等级 */
-export function resolveGlobal(settings: AiSettings = loadAiSettings()): {
+export function resolveGlobal(
+  settings: AiSettings = loadAiSettings(),
+  /**
+   * 提供商-模型覆盖（智能体独立设置用）：providerId 找不到时回落全局默认；
+   * model 不属于生效提供商时回落该提供商的默认模型；两者都没给时与原行为逐字节一致。
+   */
+  wanted?: { providerId?: string; model?: string },
+): {
   provider: ResolvedProvider
   model: string
   effort: ReasoningEffort
 } {
-  const provider = resolveProvider(settings)
-  const model = globalModel(settings)
+  const provider = resolveProvider(settings, wanted)
+  const cfg = settings.providers.find((p) => p.id === provider.id)
+  const wantedModel = wanted?.model?.trim() ?? ''
+  const model =
+    wantedModel && cfg && modelsOf(cfg).includes(wantedModel)
+      ? wantedModel
+      : wanted?.providerId
+        ? cfg
+          ? defaultModelOf(cfg)
+          : ''
+        : globalModel(settings)
   // 模型级的映射最后覆盖：聚合平台一个提供商下多家模型，映射按模型配才够细
-  const entry = globalProvider(settings)?.models.find((m) => m.id === model)
+  const entry = cfg?.models.find((m) => m.id === model)
   if (entry?.effortMap) provider.effortMap = { ...provider.effortMap, ...entry.effortMap }
   return { provider, model, effort: globalEffort(settings) }
 }

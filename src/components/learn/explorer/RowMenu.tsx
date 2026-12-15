@@ -3,6 +3,7 @@
  * 其中节点的菜单给的是那一类实体能做的事。
  */
 import { useRef } from 'react'
+import { createPortal } from 'react-dom'
 import { Download, FilePlus, FolderPlus, FolderOpen, GraduationCap, ListTree, NotebookPen, Package, Pencil, Play, RotateCcw, Trash2, Upload } from 'lucide-react'
 import { DocTypeIcon } from '../docTypes'
 import { examNeedsWork, type RowMenuProps } from './types'
@@ -51,6 +52,7 @@ export function RowMenu({
   onRevealWs,
   ws,
   onDeleteNode,
+  onDeleteGoal,
   onRemoveLocal,
   onRevealLocal,
   onStartRename,
@@ -91,7 +93,7 @@ export function RowMenu({
                 ? target.exam.title
                 : t('考试记录')
 
-  return (
+  return createPortal(
     <div
       ref={ref}
       role="menu"
@@ -102,7 +104,7 @@ export function RowMenu({
         e.preventDefault()
         e.stopPropagation()
       }}
-      className="moji-in-soft fixed z-[70] min-w-[190px] max-w-[240px] rounded-lg border border-line-strong bg-card p-1 shadow-[0_12px_36px_rgba(31,27,23,0.24)]"
+      className="moji-in-soft fixed z-[9999] min-w-[190px] max-w-[240px] rounded-lg border border-line-strong bg-card p-1 shadow-[0_12px_36px_rgba(31,27,23,0.24)]"
     >
       <div
         className="truncate px-2.5 py-1 text-[10.5px] text-ink-faint"
@@ -208,11 +210,11 @@ export function RowMenu({
           <button
             type="button"
             role="menuitem"
-            onClick={run(() => onDeleteNode(target.node.id))}
+            onClick={run(() => onDeleteGoal(target.node.goalId))}
             className={MENU_ITEM + ' text-seal-deep hover:bg-seal/10'}
           >
             <Trash2 size={13} className="shrink-0" />
-            {t('删除')}
+            {t('删除学习目标')}
           </button>
         </>
       )}
@@ -374,7 +376,7 @@ export function RowMenu({
           <button
             type="button"
             role="menuitem"
-            onClick={run(() => docs.onExport({ kind: 'note', nodeId: target.node.id, note: target.name }))}
+            onClick={run(() => docs.onExport({ kind: 'note', nodeId: target.noteId }))}
             className={MENU_ITEM + ' text-ink hover:bg-line/60'}
           >
             <Download size={13} className="shrink-0 text-ink-soft" />
@@ -399,7 +401,7 @@ export function RowMenu({
           <button
             type="button"
             role="menuitem"
-            onClick={run(() => docs.onExport({ kind: 'super', nodeId: target.node.id, name: target.name }))}
+            onClick={run(() => docs.onExport({ kind: 'super', nodeId: target.superId }))}
             className={MENU_ITEM + ' text-ink hover:bg-line/60'}
           >
             <Download size={13} className="shrink-0 text-ink-soft" />
@@ -444,7 +446,7 @@ export function RowMenu({
               type="button"
               role="menuitem"
               disabled={exams.grading}
-              onClick={run(() => exams.onGrade(target.node.id))}
+              onClick={run(() => exams.onGrade(target.node.id, target.exam.id))}
               className={MENU_ITEM + ' text-seal-deep hover:bg-seal/10 disabled:pointer-events-none disabled:opacity-50'}
             >
               <GraduationCap size={13} className="shrink-0" />
@@ -545,6 +547,7 @@ export function RowMenu({
           <RevealItem onSelect={run(() => onRevealWs(target.rel))} />
         </>
       )}
-    </div>
+    </div>,
+    document.body
   )
 }

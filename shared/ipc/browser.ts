@@ -55,3 +55,30 @@ export type WebFastTranslateResult =
   | { ok: true; text: string; source?: string }
   | { ok: false; error: string }
 
+
+/* ---------- 后台抓图（主进程 CDP 截图） ---------- */
+
+/**
+ * 抓图矩形：相对**页面视口**的 CSS 像素（与 getBoundingClientRect 同标度）。
+ * 谁在用：src/learn/web/browserOps.ts 的截图兜底与 electron/app/webSession/sessionCapture。
+ */
+export interface WebCaptureRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+/**
+ * 按 webContents id 抓一张网页图（web:capture）。
+ *
+ * 为什么需要它：`<webview>` 被 CSS 隐藏或移出可视区时，Chromium 不给它产帧，
+ * `webview.capturePage()` 会回一张空图——agent 页签收在副栏背后时也截不了。
+ * 主进程改用 CDP 的 Page.captureScreenshot（强制出一帧），再把矩形自己裁出来。
+ *
+ * 谁在用：主进程 electron/app/webSession/sessionCapture.ts ↔ 渲染层
+ * src/learn/web/browserOps.ts 的 captureTarget 兜底。
+ */
+export type WebCaptureResult =
+  | { ok: true; dataUrl: string; width: number; height: number }
+  | { ok: false; error: string }

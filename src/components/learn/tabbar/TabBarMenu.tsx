@@ -9,9 +9,10 @@
  */
 
 import { useMemo, useRef } from 'react'
-import { CornerDownRight, CornerLeftUp, FileX, FoldHorizontal, Globe, OctagonX, Pin, PinOff, Star, Unlink, X } from 'lucide-react'
+import { createPortal } from 'react-dom'
+import { CornerDownRight, CornerLeftUp, FileX, FoldHorizontal, Globe, Network, OctagonX, Pin, PinOff, Star, Unlink, X } from 'lucide-react'
 import type { LearnStore, LearnTab } from '../../../learn/types'
-import { TAB_CLOSE_LABEL, isDocumentTab, isTabPinned, tabNodeId, type TabCloseMode } from '../../../learn/tabs'
+import { TAB_CLOSE_LABEL, isAlwaysPinnedRef, isDocumentTab, isTabPinned, tabNodeId, type TabCloseMode } from '../../../learn/tabs'
 import { useClampToViewport, useDismissOn } from '../../../lib/useDismiss'
 import { t } from '../../../i18n'
 import { buildDirectedDistanceMaps, computeTabRelationWithMaps } from './tabRelation'
@@ -34,7 +35,7 @@ export function BarMenu({
   const ref = useRef<HTMLDivElement | null>(null)
   useDismissOn({ onClose })
   useClampToViewport(ref, menu)
-  return (
+  return createPortal(
     <div
       ref={ref}
       role="menu"
@@ -43,7 +44,7 @@ export function BarMenu({
         e.preventDefault()
         e.stopPropagation()
       }}
-      className="moji-in-soft fixed z-[90] min-w-[196px] max-w-[240px] rounded-lg border border-line-strong bg-card p-1 shadow-[0_12px_36px_rgba(31,27,23,0.24)]"
+      className="moji-in-soft fixed z-[9999] min-w-[196px] max-w-[240px] border border-line-strong bg-card p-1 shadow-[0_12px_36px_rgba(31,27,23,0.24)]"
     >
       <button type="button" role="menuitem" onClick={onOpenWebTab} className={ROW}>
         <span className={ICON}>
@@ -65,7 +66,8 @@ export function BarMenu({
         {t(TAB_CLOSE_LABEL.all)}
         <span className={COUNT}>{count}</span>
       </button>
-    </div>
+    </div>,
+    document.body
   )
 }
 
@@ -78,11 +80,15 @@ const ICON = 'flex w-[14px] shrink-0 items-center justify-center'
 const COUNT = 'ml-auto pl-3 text-[11px] tabular-nums text-ink-faint'
 
 /**
- * 页签右键菜单：收藏（或取消收藏）/ 关闭 / 关闭其他 / 关闭无关联 / 关闭子级 / 关闭父级 / 关闭非文档 / 全部关闭。
+ * 页签右键菜单：收藏（或取消收藏）/ 生成节点（网页与外部文件项）/ 关闭 / 关闭其他 / 关闭无关联 /
+ * 关闭子级 / 关闭父级 / 关闭非文档 / 全部关闭。
  *
  * 排版规矩：一枚图标 + 一个左对齐的标签，图标对齐在同一列上。
  * 右侧那枚淡淡的数字是会关掉几项。
  * 没有可关的那些项置灰。
+ *
+ * 几何：菜单**定宽 300px、直角**（用户 2026-12-05 的口径）——固定宽度让这一列标签
+ * 不会再随最长的项目名忽宽忽窄；直角与画布、面板的直角一致，不再是一枚圆角气泡。
  */
 export function TabMenu({
   menu,
@@ -92,6 +98,7 @@ export function TabMenu({
   favorited,
   onToggleFavorite,
   onTogglePin,
+  onMakeNode,
   onClose,
   onPick,
   store,
@@ -106,6 +113,11 @@ export function TabMenu({
   favorited: boolean
   onToggleFavorite: () => void
   onTogglePin?: (tab: LearnTab) => void
+  /**
+   * 「生成节点」：把这一页 / 这份外部文件放进节点宇宙（网页与 local 页签出现）。
+   * 不给这条就没有这一项——比如 WebUI 形态下没有真的浏览器。
+   */
+  onMakeNode?: (tab: LearnTab) => void
   onClose: () => void
   onPick: (mode: TabCloseMode, closingIds?: string[]) => void
   store?: LearnStore
@@ -176,7 +188,7 @@ export function TabMenu({
   useDismissOn({ onClose })
   useClampToViewport(ref, menu)
 
-  return (
+  return createPortal(
     <div
       ref={ref}
       role="menu"
@@ -185,7 +197,7 @@ export function TabMenu({
         e.preventDefault()
         e.stopPropagation()
       }}
-      className="moji-in-soft fixed z-[90] min-w-[196px] max-w-[240px] rounded-lg border border-line-strong bg-card p-1 shadow-[0_12px_36px_rgba(31,27,23,0.24)]"
+      className="moji-in-soft fixed z-[9999] w-[300px] border border-line-strong bg-card p-1 shadow-[0_12px_36px_rgba(31,27,23,0.24)]"
     >
       {/*
         抬头：这一下是对着哪一份文档。与节点、笔记那两张菜单同一条规矩——
@@ -210,7 +222,7 @@ export function TabMenu({
         {favorited ? t('取消收藏') : t('收藏')}
       </button>
 
-      {onTogglePin && targetTab && targetTab.ref.kind !== 'outline' && (
+      {onTogglePin && targetTab && !isAlwaysPinnedRef(targetTab.ref) && (
         <button
           type="button"
           role="menuitem"
@@ -228,6 +240,29 @@ export function TabMenu({
             )}
           </span>
           {targetIsPinned ? t('取消固定标签页') : t('固定标签页')}
+        </button>
+      )}
+
+      {/* 生成节点：网页页签建网页卡，外部文件页签建本地文件卡 */}
+      {onMakeNode && (targetTab?.ref.kind === 'web' || targetTab?.ref.kind === 'local') && (
+        <button
+          type="button"
+          role="menuitem"
+          title={
+            targetTab.ref.kind === 'web'
+              ? t('把这一页放进节点宇宙，并把内容存进这张卡（断网时仍可查看）')
+              : t('把这份文件放进节点宇宙，之后可从画布直接打开')
+          }
+          onClick={() => {
+            onMakeNode(targetTab)
+            onClose()
+          }}
+          className={ROW}
+        >
+          <span className={ICON}>
+            <Network size={13} className="text-seal" />
+          </span>
+          {t('生成节点')}
         </button>
       )}
 
@@ -339,6 +374,7 @@ export function TabMenu({
           </button>
         </>
       )}
-    </div>
+    </div>,
+    document.body
   )
 }

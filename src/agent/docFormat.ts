@@ -13,7 +13,7 @@ import { t } from '../i18n'
  * 2. **不重发历史**：格式变了只需在切换到的那一刻补一句「从现在起按这种格式来」，
  *    之前的对话一条都不用重讲。
  *
- * 系统提示词里那份「以 Markdown 为主、HTML 只作补充」的排版规范（RICH_CONTENT_GUIDE）
+ * 系统提示词里那份固定的排版规范（SHARED_TYPOGRAPHY_GUIDE，运行时包成 `<content_layout>`）
  * 是固定的、不能动的——所以「纯 Markdown / 纯 HTML」这两种覆盖态尤其依赖这里
  * 的指令在上下文里把口径掰过来：指令里明确写了「覆盖系统提示词的排版规范」。
  *
@@ -158,18 +158,6 @@ export function docFormatMessage(
     docFormat: format.id,
     inject: 'prompt',
   }
-}
-
-/**
- * 内容触发的提示词模块在当前格式下要不要注入（见 learn/ai/promptModules 的
- * promptModuleForContent 与 agent/sandbox/execute 的注入点）。
- *
- * 目前只有一条规矩：**纯 Markdown 策略下不注入 doc-html**——那份模块整篇是
- * HTML + Tailwind 的排版配方，与策略直接冲突；把它注进去，模型会在两条相反
- * 的要求之间折中。别的模块（plot-forms、rich-animation 等）与格式无关，照旧。
- */
-export function docFormatAllowsModule(key: string, format: DocFormatId): boolean {
-  return !(format === 'markdown' && key === 'doc-html')
 }
 
 /**

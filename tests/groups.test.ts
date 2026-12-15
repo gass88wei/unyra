@@ -23,11 +23,12 @@ import {
   groupIdOfTab,
   groupIdsOf,
   groupOf,
+  isTabVisibleForGoal,
   landingAfter,
   moveTab,
   normalizeDocs,
   openInGroup,
-  renameTabRef,
+  retargetTabRef,
   reorderIn,
   resizePair,
   setFocus,
@@ -45,11 +46,11 @@ const tab = (ref: TabRef): LearnTab => ({
     ref.kind === 'teach'
       ? 't:' + ref.nodeId
       : ref.kind === 'note'
-        ? 'n:' + ref.nodeId + ':' + ref.note
+        ? 'n:' + ref.nodeId
         : ref.kind === 'super'
-          ? 's:' + ref.nodeId + ':' + ref.name
+          ? 's:' + ref.nodeId
           : ref.kind === 'exam'
-            ? 'e:' + ref.examId + ':' + ref.attemptId
+            ? 'e:' + ref.nodeId + ':' + (ref.attemptId ?? '')
             : ref.kind === 'outline'
             ? 'o:' + ref.nodeId
             : ref.kind === 'web'
@@ -60,9 +61,7 @@ const tab = (ref: TabRef): LearnTab => ({
                       ? 'u:usage'
                       : ref.kind === 'mind'
                         ? 'm:' + ref.goalId
-                        : ref.kind === 'agentSettings'
-                          ? 'set:agent'
-                          : ref.kind === 'local'
+                        : ref.kind === 'local'
                             ? 'l:' + ref.path
                             : '',
   ref,
@@ -222,6 +221,20 @@ describe('关页签（closeIn / closeIds）', () => {
     expect(groupIdsOf(docs.layout)).toEqual([FIRST_GROUP])
     expect(groupOf(docs, FIRST_GROUP)?.tabs.map((t) => t.id)).toEqual(['t:a'])
   })
+
+  it('关页签落点与页签栏同口径：补全后的归属表里查不到的页签不算可见', () => {
+    /*
+     * applyClose 先把存档里的归属表过一遍 reconcileOwners 再调这里，所以「查不到」
+     * 只会出现在补全也救不了的破数据上；此时宁可当它不可见，也不能把落点送过去。
+     */
+    const owners = { g1: ['t:a'] }
+    expect(isTabVisibleForGoal(owners, 't:a', 'g1')).toBe(true)
+    expect(isTabVisibleForGoal(owners, 't:b', 'g1')).toBe(false)
+    expect(isTabVisibleForGoal(owners, 't:b', null)).toBe(false)
+    // 公共页签始终可见；没有归属表的旧存档保持「全部可见」
+    expect(isTabVisibleForGoal({ '': ['s:settings'] }, 's:settings', 'g1')).toBe(true)
+    expect(isTabVisibleForGoal(undefined, 't:b', 'g1')).toBe(true)
+  })
 })
 
 describe('落点接管（landingAfter）', () => {
@@ -281,12 +294,12 @@ describe('移动与重排', () => {
   })
 })
 
-describe('改名（renameTabRef）', () => {
-  it('把页签本身与它所在那一格的激活项一起改名', () => {
-    const docs = withTabs({ kind: 'note', nodeId: 'n1', note: '旧' })
-    const next = renameTabRef(docs, { kind: 'note', nodeId: 'n1', note: '旧' }, { kind: 'note', nodeId: 'n1', note: '新' })
-    expect(groupOf(next, FIRST_GROUP)?.tabs.map((t) => t.id)).toEqual(['n:n1:新'])
-    expect(groupOf(next, FIRST_GROUP)?.active).toBe('n:n1:新')
+describe('换形（retargetTabRef）', () => {
+  it('把页签本身与它所在那一格的激活项一起换形（新建文件 → 本地文件）', () => {
+    const docs = withTabs({ kind: 'draft', key: 'k1' })
+    const next = retargetTabRef(docs, { kind: 'draft', key: 'k1' }, { kind: 'local', path: 'C:\\a.md' })
+    expect(groupOf(next, FIRST_GROUP)?.tabs.map((t) => t.id)).toEqual(['l:C:\\a.md'])
+    expect(groupOf(next, FIRST_GROUP)?.active).toBe('l:C:\\a.md')
   })
 })
 
@@ -348,13 +361,13 @@ describe('读盘（normalizeDocs）', () => {
       {},
       tabOf,
     )
-    expect(docs.groups.map((g) => g.id)).toEqual(['g1', 'g2'])
-    // 树里认不出任何东西 → 退回第一组；g2 没被树提到 → 补到最右边
-    expect(groupIdsOf(docs.layout)).toEqual(['g1', 'g2'])
-    expect(groupOf(docs, 'g2')?.tabs.map((t) => t.id)).toEqual(['l:C:/x.md'])
-    // 激活项指向一个不存在的页签 → 回落成这一格最后一个
-    expect(groupOf(docs, 'g2')?.active).toBe('l:C:/x.md')
-    expect(focusedGroup(docs).id).toBe('g2')
+    // 分屏下线：所有组并回第一组，重复页签只留一份
+    expect(docs.groups.map((g) => g.id)).toEqual(['g1'])
+    expect(groupIdsOf(docs.layout)).toEqual(['g1'])
+    expect(groupOf(docs, 'g1')?.tabs.map((t) => t.id)).toEqual(['t:a', 'l:C:/x.md'])
+    // 激活项优先沿用旧焦点组（g2）的落点
+    expect(groupOf(docs, 'g1')?.active).toBe('l:C:/x.md')
+    expect(focusedGroup(docs).id).toBe('g1')
   })
 
   it('页签全部认不出时退回一个干净的空库（带保底空白页签）', () => {
@@ -364,16 +377,17 @@ describe('读盘（normalizeDocs）', () => {
     expect(allTabs(docs)[0].ref.kind).toBe('blank')
   })
 
-  it('往返：拆分出来的布局再读回来还是那个样子', () => {
+  it('往返：拆分出来的布局读回来会并回单组，页签不丢', () => {
     let docs = withTabs(teach('a'), teach('b'), local('C:/x.md'))
     docs = splitWith(docs, FIRST_GROUP, 'col', 'after', idOf(teach('b')))
     const raw = JSON.parse(JSON.stringify(docs)) as unknown
     const back = normalizeDocs(raw, {}, tabOf)
-    expect(back.groups.map((g) => g.tabs.map((t) => t.id))).toEqual(
-      docs.groups.map((g) => g.tabs.map((t) => t.id)),
+    expect(back.groups).toHaveLength(1)
+    expect(back.groups[0].tabs.map((t) => t.id).sort()).toEqual(
+      docs.groups.flatMap((g) => g.tabs.map((t) => t.id)).sort(),
     )
-    expect(back.focus).toBe(docs.focus)
-    expect((back.layout as { dir: string }).dir).toBe('col')
+    expect(back.focus).toBe(FIRST_GROUP)
+    expect(groupIdsOf(back.layout)).toEqual([FIRST_GROUP])
   })
 })
 

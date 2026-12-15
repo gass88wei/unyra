@@ -26,6 +26,9 @@ const dict: Record<string, string> = {
   '缩小': 'Zoom out',
   '全屏': 'Full screen',
 
+  /* ---------- app/webSession/guestMenu.ts：网页右键菜单（注入页面自绘） ---------- */
+  '生成节点': 'Create node',
+
   /* ---------- app/tray.ts：托盘菜单与气泡 ---------- */
   '显示主窗口': 'Show main window',
   '收进托盘': 'Hide to tray',
@@ -37,9 +40,10 @@ const dict: Record<string, string> = {
   '归一 Unyra · 考试': 'Unyra · Exam',
   '考试窗口打不开': "Couldn't open the exam window",
 
-  /* ---------- app/traceWindow.ts ---------- */
-  '归一 Unyra · 上下文轨迹': 'Unyra · Context trace',
-  '轨迹窗口打不开': "Couldn't open the context trace window",
+  /* ---------- app/devConsoleWindow.ts ---------- */
+  '归一 Unyra · 开发者控制台': 'Unyra · Developer console',
+  '开发者控制台窗口打不开': "Couldn't open the developer console window",
+  '只能在主窗口打开开发者控制台': 'The developer console can only be opened from the main window',
 
   /* ---------- app/ipc.ts：截图与导出 ---------- */
   '没有可用的窗口': 'No available window',
@@ -53,7 +57,28 @@ const dict: Record<string, string> = {
   'PDF 文档': 'PDF document',
   '导出 PDF 失败': 'PDF export failed',
 
-  /* ---------- app/exportPdf.ts：保存对话框与 PDF 页脚 ---------- */
+  /* ---------- pluginExtras.ts：KV 与通用 HTTP ---------- */
+  'KV 键不能为空': 'KV key cannot be empty',
+  'KV 键太长（最多 {0} 个字符）': 'KV key is too long (max {0} characters)',
+  'KV 键名不合法：{0}': 'Invalid KV key: {0}',
+  'KV 文件损坏：{0}': 'The KV file is corrupted: {0}',
+  'KV 超过 {0} MB 上限，请改用 data.jsonl': 'KV exceeds the {0} MB limit; use data.jsonl instead',
+  'http.request 需要一个请求对象': 'http.request expects a request object',
+  '只支持 http(s) 地址': 'Only http(s) URLs are supported',
+  '不支持的请求方法：{0}': 'Unsupported request method: {0}',
+  '请求体超过 {0} MB 上限': 'Request body exceeds the {0} MB limit',
+  '文件路径必须是相对路径': 'File paths must be relative',
+  '文件路径不能越出插件目录': 'File paths cannot leave the plugin folder',
+  '文件超过 {0} MB 上限': 'The file exceeds the {0} MB limit',
+  '插件文件目录超过 {0} MB 上限': 'The plugin files folder exceeds the {0} MB limit',
+  '不能写插件根目录': 'Cannot write to the plugin root',
+  '不能删除插件根目录': 'Cannot delete the plugin root',
+  '未释放的文件句柄太多，请先 release()': 'Too many unreleased file handles; call release() first',
+  '文件句柄无效或已过期': 'The file handle is invalid or expired',
+  '文件内容必须是字符串': 'File content must be a string',
+  '剪贴板内容必须是字符串': 'Clipboard content must be a string',
+
+  /* ---------- 其余 ---------- */
   '文件': 'File',
   '第 <span class="pageNumber"></span> / 共 <span class="totalPages"></span> 页': 'Page <span class="pageNumber"></span> of <span class="totalPages"></span>',
 
@@ -66,6 +91,35 @@ const dict: Record<string, string> = {
   '插件目录读不出来：{0}': "Couldn't read the plugins directory: {0}",
   '插件文件太大了（{0} KB，上限 {1} KB）': 'The plugin file is too large ({0} KB; the limit is {1} KB)',
   '插件读不出来：{0}': "Couldn't read the plugin: {0}",
+  '插件目录缺少 main.js / jsx / ts / tsx': 'The plugin folder has no main.js / jsx / ts / tsx entry',
+  'manifest.main 必须指向目录里存在的 main.js / jsx / ts / tsx':
+    'manifest.main must point to an existing main.js / jsx / ts / tsx in the folder',
+  '插件 id 不合法（必须是 uuid 目录名）': 'Invalid plugin id (it must be a uuid folder name)',
+  '插件 id 不合法': 'Invalid plugin id',
+  '网页进程 id 不合法': 'Invalid page process id',
+  '网页已经关闭': 'The page is already closed',
+  '只能读取插件网页的 Cookie': 'Cookies can only be read from the plugin page',
+  '这个网页不属于当前插件': 'This page does not belong to the current plugin',
+  'Cookie 地址必须是 http(s) 链接': 'The cookie URL must be an http(s) link',
+  '读取 Cookie 失败': 'Could not read cookies',
+  '插件目录不在了': 'The plugin folder is gone',
+  '插件入口不合法': 'Invalid plugin entry',
+  '插件入口不是一个文件': 'The plugin entry is not a file',
+  '插件入口太大了（{0} KB，上限 {1} KB）': 'The plugin entry is too large ({0} KB; the limit is {1} KB)',
+  '插件入口不在了': 'The plugin entry is gone',
+  '插件入口读不出来：{0}': "Couldn't read the plugin entry: {0}",
+  '插件源码文件太多（上限 {0} 个）': 'Too many plugin source files (limit {0})',
+  '插件模块「{0}」太大了（上限 {1} KB）': 'Plugin module "{0}" is too large (limit {1} KB)',
+  '插件源码总量太大了（上限 {0} MB）': 'Plugin sources are too large in total (limit {0} MB)',
+  '插件模板创建失败：{0}': 'Could not create the plugin template: {0}',
+  '插件类型声明写入失败：{0}': 'Could not write the plugin type declarations: {0}',
+  '插件没有 package.json': 'The plugin has no package.json',
+  'package.json 解析失败：{0}': 'Could not parse package.json: {0}',
+  '脚本名不合法': 'Invalid script name',
+  'package.json 里没有这个 script': 'package.json has no such script',
+  '脚本启动失败：{0}': 'Could not start the script: {0}',
+  '脚本执行超时（10 分钟）': 'The script timed out (10 minutes)',
+  '脚本退出码：{0}': 'Script exit code: {0}',
 
   /* ---------- proxy.ts：llm-proxy 协议的错误（弹回渲染层显示） ---------- */
   '请求地址不合法': 'Invalid request URL',

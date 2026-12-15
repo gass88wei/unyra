@@ -1,53 +1,70 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react'
-import type { DocView, LearnStore, TabRef, WebTabMeta } from '../../../learn/types'
+import { useCallback, useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react'
+import type { DocView, LearnStore, LearnTab, TabRef, WebTabMeta } from '../../../learn/types'
 import {
   PUBLIC_OWNER,
   activateIn,
-  allStoredTabs,
   allTabs,
   claimTab,
-  closeIds,
+  ensureGoalAgentTeamTab,
   findTab,
   focusedGroup,
   focusedTab,
-  goalTabsOf,
   groupIdOfTab,
+  goalToFollow,
+  groupOf,
   isAnchorOutline,
+  markActivityTab,
   openAnchorOutline,
   openGroupedDoc,
   openInGroup,
   openOutlineTab,
+  outlineGroupForGoal,
   patchTab,
   refOwner,
   setFocus,
   syncGoalOutlineTabs,
-  withGroup,
   withOwners,
-  withParked,
   type TabOwners,
 } from '../../../learn/groups'
-import { tabKey, tabNodeId, newWebKey, newBlankKey, makeTab, makeBlankTab } from '../../../learn/tabs'
-import { nodeById, touchNode, ensureConversation, resolveDisplayedConversation } from '../../../learn/graph'
+import { tabKey, tabNodeId, newWebKey, newBlankKey, makeTab } from '../../../learn/tabs'
+import { nodeById, touchNode, ensureConversation, resolveDisplayedConversation } from '../../../learn/v4/view'
 import { upsertAgentTab, withAgentTabs, removeAgentTabsOfGoals } from '../../../learn/agentTabs'
 import { normalizeWebInput } from '../../../learn/webUrl'
+import { isSafeAgentBrowserScope } from '../../../../shared/agentWebScope'
 import { webviewOf } from '../../../learn/web/webviewRegistry'
+import {
+  agentWebGuestOf,
+  isAgentWebTabOf,
+  locateAgentWebGuest,
+  noteAgentWebTab,
+} from '../../../learn/web/agentWebTabs'
+export { waitForAgentWebTabReady } from '../../../learn/web/agentWebTabs'
+import { subscribeOpenGroupChat } from '../../../learn/groupChatAttention'
 import { buildJumpToElementScript } from '../../../learn/web/guestJump'
 import { isElectron, isWeb, native } from '../../../lib/native'
 import { openExternalLink } from '../../../lib/externalLink'
 import { requestReveal } from '../explorer/reveal'
 import { emptyNote, noteEntityOf } from './panes'
-import { goalFocusByGoal } from './goalFocus'
+import { getNodesByKind } from '../../../learn/v4/selectors'
+import { goalConvByGoal, goalFocusByGoal } from './goalFocus'
+import { fileNodeForLocalPath, localPathOfFileNode } from '../../../learn/fileNodeCopy'
+import { setVimPageOpener } from '../../../lib/vimPage'
+import { getAgentPane, openAgentPane, setAgentPaneTab } from './agentPane'
+import { attachGuestKeyBridge } from './guestKeyBridge'
+import { paneOpenTarget } from './paneOpenGuard'
+import { openSettingsTab } from './agentSlotTabs'
 
 /** 打开与跳转需要的宿主能力（晚绑定把手由宿主先声明、这里回填，见各自说明） */
 export interface TabOpeningDeps {
-  store: LearnStore
   getLatest: () => LearnStore
   set: (s: LearnStore) => void
   setSidebarOpen: Dispatch<SetStateAction<boolean>>
   setOutlineFocus: Dispatch<SetStateAction<{ nodeId: string; nonce: number } | null>>
   /** useAgent / examTools 在本 hook 之前就要拿到的打开器把手（见宿主的声明位） */
-  openTabRef: RefObject<(ref: TabRef, preferredView?: DocView) => void>
+  openTabRef: RefObject<(ref: TabRef, preferredView?: DocView, opts?: { activity?: boolean }) => void>
   openSettingsRef: RefObject<() => void>
+  /** 结构页已移除：用户再点「大纲 / 结构」时改为弹节点宇宙浮层 */
+  onOpenTopology?: (goalId: string) => void
 }
 
 /**
@@ -64,6 +81,18 @@ function ownerOfTabId(s: LearnStore, tabId: string, owners: TabOwners): string {
 }
 
 /**
+ * 焦点格此刻是不是停在智能体页，返回那一枚聊天页签。
+ *
+ * browser.* 打开页签时只看这条：在聊天页 → 把 tab 栏切到副栏形态并把这枚页签放进去；
+ * 不在聊天页 → 静默落到页签栏，不改激活、不打断阅读。
+ */
+function agentPageTabOf(s: LearnStore): LearnTab | null {
+  const g = focusedGroup(s.docArea)
+  const tab = g?.tabs.find((t) => t.id === g.active) ?? null
+  return tab?.ref.kind === 'agentTeam' ? tab : null
+}
+
+/**
  * 打开与跳转：文档区「现在看什么」的全部写入口。
  *
  * - openTab 是唯一入口（三种页签同一条路），retargetNode/retargetGoal/goalTabGroup
@@ -72,13 +101,13 @@ function ownerOfTabId(s: LearnStore, tabId: string, owners: TabOwners): string {
  * - 目标页签组的整组切换（顶栏菜单 / 侧栏）与它的缓存清理。
  */
 export function useTabOpening({
-  store,
   getLatest,
   set,
   setSidebarOpen,
   setOutlineFocus,
   openTabRef,
   openSettingsRef,
+  onOpenTopology,
 }: TabOpeningDeps) {
   /**
    * 目标页签组：**切到某个目标**时把文档区挪到那个目标的那一套页签上。
@@ -88,23 +117,25 @@ export function useTabOpening({
    *
    * - 目标自己的页签**一直在文档区里开着**（不是切走就关掉），切目标只是换一套**看得到的**；
    * - 因此切回来时「前一回在这个目标里看的那些文档」原样还在；
-   * - 首次切到某个目标时，把它的**大纲页**开成页签并置前：那是一个目标的入口，
-   *   教学文档一律从大纲里点进去（需求原文：「以后教学文档打开统一经过大纲 tab 去打开」）。
+   * - 首次切到某个目标时，把它的**大纲页**开成页签，同时补齐智能体团队固定页签；
+   *   打开组（`preferAgent`）时默认激活智能体页签，结构页签永远排在它后面。
    *
    * 落点是**焦点格**（与 openTab 同一条口径）：切目标不动分屏布局，
    * 只在当前那一格里换文档——用户分好的左右两半不该被一次切目标打散。
    *
-   * `toOutline`（点侧栏里那个目标的标题）时**焦点一定落在大纲上**：此刻看着的即使是
-   * 同一个目标的教学文档，点目标名要的也是「回到这一层的入口」，停在原处等于点了没反应。
-   * 大纲页开在另一格里时就切到那一格（不重开第二枚，与 openTab 同一条规矩）。
+   * `toOutline`（点侧栏里那个目标的标题）时**焦点落在大纲上**；`preferAgent` 优先，
+   * 两者同时给时以智能体为先，找不到团队页签才退回大纲。大纲页开在另一格里时
+   * 就切到那一格（不重开第二枚，与 openTab 同一条规矩）。
    */
   const goalTabGroup = useCallback(
-    (s: LearnStore, goalId: string, toOutline = false): LearnStore => {
+    (s: LearnStore, goalId: string, opts: { toOutline?: boolean; preferAgent?: boolean } = {}): LearnStore => {
       const goal = s.goals.find((x) => x.id === goalId)
       if (!goal) return s
       const anchorNodeId = goal.rootNodeId || goal.id
       const rootRef: TabRef & { kind: 'outline' } = { kind: 'outline', nodeId: anchorNodeId, goalId: goal.id }
       const rootId = tabKey(rootRef)
+      const teamRef = { kind: 'agentTeam', goalId: goal.id } as TabRef & { kind: 'agentTeam'; goalId: string }
+      const teamId = tabKey(teamRef)
       const owners = s.docArea.tabOwners ?? {}
       let docArea = syncGoalOutlineTabs(s.docArea, s.goals)
       const home = groupIdOfTab(docArea, rootId)
@@ -112,14 +143,56 @@ export function useTabOpening({
       docArea = home
         ? docArea
         : openAnchorOutline(docArea, docArea.focus, rootRef, goalOf, Date.now())
-      if (toOutline) {
+      const anchorGroup = groupIdOfTab(docArea, rootId) ?? docArea.focus
+      /*
+       * 打开组时无论团队页签是否已经存在，都过一遍 ensure：它会把系统固定页签重排成
+       * 「智能体在结构之前」。旧存档里顺序相反时，靠这一下纠正，而不是只在新建时排。
+       */
+      if (!home || opts.preferAgent) {
+        docArea = ensureGoalAgentTeamTab(docArea, goalId, Date.now(), {
+          targetGroupId: anchorGroup,
+          ...(opts.preferAgent ? { activate: true } : {}),
+        })
+      }
+      /*
+       * 切目标时的落点**必须落在本目标自己的智能体页上**。
+       *
+       * 原先这里是「本目标名下第一枚页签」，而一枚目标的大纲可能排在它自己的智能体页
+       * 之前（`orderSystemPinnedTabs` 只把**第一枚** agentTeam 提前，别的目标的团队页夹在
+       * 中间时，本目标的顺序就乱了）——于是「切到 b」落在一枚 outline 上，`settle` 修 active
+       * 时又挑「组里第一枚 agentTeam」，那一枚往往是 a 的：眼前当场变成 a 的会话，
+       * activeGoalId 还是 b（用户 2026-12-02 二次报障的现场）。
+       *
+       * 所以这里先把团队页签补齐（没有就开一张，不抢激活），再只认 `teamId`。
+       */
+      if (!docArea.groups.some((g) => g.tabs.some((t) => t.id === teamId))) {
+        docArea = ensureGoalAgentTeamTab(docArea, goalId, Date.now(), { targetGroupId: anchorGroup })
+      }
+      if (opts.preferAgent) {
+        /*
+         * 打开一个目标页签组时，默认落在「智能体」页签上：这里是入口，也是用户要看的协作面。
+         * 团队页签可能已在别的分屏格里（固定区不保证只在焦点格），优先在它所在格激活，
+         * 找不到时才退回大纲——不为了激活而把第二枚团队页签开出来。
+         */
+        const teamGroup = groupIdOfTab(docArea, teamId)
+        if (teamGroup) docArea = activateIn(docArea, teamGroup, teamId)
+        else if (opts.toOutline) {
+          const at = groupIdOfTab(docArea, rootId)
+          if (at) docArea = activateIn(docArea, at, rootId)
+        }
+      } else if (opts.toOutline) {
         const at = groupIdOfTab(docArea, rootId)
         if (at) docArea = activateIn(docArea, at, rootId)
       } else {
-        const focusGroup = focusedGroup(docArea)
-        const activeOwner = focusGroup?.active ? ownerOfTabId(s, focusGroup.active, owners) : goalId
-        if (focusGroup && focusGroup.active !== rootId && activeOwner !== goalId) {
-          docArea = activateIn(docArea, focusGroup.id, rootId)
+        for (const g of docArea.groups) {
+          const activeTab = g.active ? g.tabs.find((t) => t.id === g.active) : undefined
+          const activeOwner = activeTab ? ownerOfTabId(s, activeTab.id, owners) : goalId
+          if (g.active !== rootId && activeOwner !== goalId) {
+            // 本目标在这一格里有自己的智能体页就用它（团队页签全局只有一枚，见 tabs 的 tabKey）；
+            // 没有这一枚时留在原地，不拿别目标的团队页顶到眼前
+            const team = g.tabs.find((t) => t.id === teamId)
+            if (team) docArea = activateIn(docArea, g.id, team.id)
+          }
         }
       }
       return { ...s, docArea: withOwners(docArea, claimTab(docArea.tabOwners, goalId, rootId)) }
@@ -131,11 +204,17 @@ export function useTabOpening({
     (s: LearnStore, goalId: string): LearnStore => {
       const goal = s.goals.find((g) => g.id === goalId)
       if (!goal) return s
+      const rememberedConv = goalConvByGoal.get(goalId)
+      const validRemembered =
+        rememberedConv && s.conversations.some((c) => c.id === rememberedConv && c.goalId === goalId)
+          ? rememberedConv
+          : null
       const convId =
         s.activeConversationId &&
         s.conversations.some((c) => c.id === s.activeConversationId && c.goalId === goalId)
           ? s.activeConversationId
-          : (resolveDisplayedConversation(s, goalId) ?? null)
+          : (validRemembered ?? resolveDisplayedConversation(s, goalId) ?? null)
+      if (convId) goalConvByGoal.set(goalId, convId)
       const tabbed0 = upsertAgentTab(
         s.agentTabs ?? [],
         s.agentActiveTab ?? null,
@@ -154,6 +233,7 @@ export function useTabOpening({
         return withGoalTabs({ ...tabbed, activeGoalId: goalId, activeNodeId: null })
       }
       const ensured = ensureConversation(tabbed, goalId)
+      goalConvByGoal.set(goalId, ensured.conversationId)
       const retabbed0 = upsertAgentTab(
         ensured.store.agentTabs ?? [],
         ensured.store.agentActiveTab ?? null,
@@ -179,10 +259,16 @@ export function useTabOpening({
       // 写在 retargetNode 里而不是每个调用方——closeTab 的落点也走这里，漏了它就会偏一格。
       goalFocusByGoal.set(node.goalId, node.id)
       // 目标级导师页签：开好、置前，并把页签的会话对齐到这一刻的落点
+      const rememberedConv = goalConvByGoal.get(node.goalId)
+      const validRemembered =
+        rememberedConv && s.conversations.some((c) => c.id === rememberedConv && c.goalId === node.goalId)
+          ? rememberedConv
+          : null
       const convId = s.activeConversationId &&
         s.conversations.some((c) => c.id === s.activeConversationId && c.goalId === node.goalId)
         ? s.activeConversationId
-        : (resolveDisplayedConversation(s, node.goalId) ?? null)
+        : (validRemembered ?? resolveDisplayedConversation(s, node.goalId) ?? null)
+      if (convId) goalConvByGoal.set(node.goalId, convId)
       const tabbed0 = upsertAgentTab(s.agentTabs ?? [], s.agentActiveTab ?? null, { kind: 'goal', goalId: node.goalId, conversationId: convId }, true)
       const tabbed = withAgentTabs(s, tabbed0.tabs, tabbed0.active)
       const conv = tabbed.activeConversationId
@@ -241,7 +327,7 @@ export function useTabOpening({
    * 「新开一份文档」理应开在他正在看的那一格；已经在别格开着的则切过去，不再开第二份。
    */
   const openTab = useCallback(
-    (targetRef: TabRef, preferredView?: DocView) => {
+    (targetRef: TabRef, preferredView?: DocView, opts?: { activity?: boolean }) => {
       if (isWeb() && targetRef.kind === 'web') {
         if (targetRef.url) {
           void openExternalLink(targetRef.url)
@@ -250,6 +336,46 @@ export function useTabOpening({
       }
       const s = getLatest()
       let ref = targetRef
+      /*
+       * 本地文件页签先认「这是不是某张文件卡」：资源管理器、关联跳转、chip 常常只带路径。
+       * 认出来就补上 fileNodeId / goalId，页签才会读节点上的标注与 OCR 缓存，
+       * 而不是以一枚普通外部文件页签重新识别一遍（用户看到的就是「缓存没了」）。
+       */
+      if (ref.kind === 'local' && !ref.fileNodeId) {
+        const fileNode = fileNodeForLocalPath(s, ref.path)
+        if (fileNode) {
+          const abs = localPathOfFileNode(s, fileNode)
+          ref = {
+            ...ref,
+            ...(abs ? { path: abs } : {}),
+            title: ref.title || fileNode.title,
+            fileNodeId: fileNode.id,
+            goalId: fileNode.goalId,
+          }
+        }
+      }
+      /*
+       * 结构页已经删掉：所有「打开大纲 / 结构」的旧入口都改成弹节点宇宙浮层。
+       * 组锚的那枚 outline 仍由分组的纯函数在后台维护，但用户不再看得到它。
+       */
+      if (ref.kind === 'outline' && onOpenTopology) {
+        const outlineRef = ref
+        const owningGoal = s.goals.find(
+          (g) =>
+            g.id === outlineRef.goalId ||
+            g.id === outlineRef.nodeId ||
+            g.rootNodeId === outlineRef.nodeId,
+        )
+        const gid =
+          owningGoal?.id ?? outlineRef.goalId ?? nodeById(s, outlineRef.nodeId)?.goalId ?? s.activeGoalId
+        if (gid) {
+          onOpenTopology(gid)
+          return
+        }
+      }
+      if (ref.kind === 'agentTeam' && !ref.goalId && s.activeGoalId) {
+        ref = { kind: 'agentTeam', goalId: s.activeGoalId }
+      }
       // 游离笔记的页签：nodeId 放的是笔记自己的 id，对不上节点、却对得上游离池 = 合法页签
       //（与绑定笔记同一套用法，差别只是没有那条关系线——见 workspace/panes 的 noteEntityOf）
       const freeNote = ref.kind === 'note' ? noteEntityOf(s, ref) : null
@@ -283,6 +409,13 @@ export function useTabOpening({
           ref = { kind: 'outline', nodeId: anchorNodeId, goalId: goal.id }
         }
       }
+      /*
+       * 副栏形态的**守栏**（用户 2026-12-02：副栏形态下加页签会把形态打回顶栏）：
+       * 判据与理由全在 paneOpenGuard；这里只负责开完之后的两步副作用——
+       * 把全局激活（连同打开时被 retarget 走的目标 / 节点 / 会话）还原回本格聊天页，
+       * 再把新页签交给副栏自己的激活。设置页照旧直通。
+       */
+      const intoPane = paneOpenTarget(s.docArea, ref, getAgentPane().open)
       const nodeId = tabNodeId(ref)
       const node = nodeId ? nodeById(s, nodeId) : undefined
       if (nodeId && !node && !freeNote && !isGoalOutline) return
@@ -291,18 +424,23 @@ export function useTabOpening({
         ? touchNode(retargetNode(s, node.id), node.id)
         : isGoalOutline && targetGoalId
           ? retargetGoal(s, targetGoalId)
-          : s
+          : ref.kind === 'agentTeam' && ref.goalId && s.goals.some((g) => g.id === ref.goalId)
+            ? retargetGoal(s, ref.goalId)
+            : s
       /*
-       * 绑定的视频页签：打开它 = 把它所属目标的页签组一并打开（goalTabGroup 会开组锚、
-       * 让停靠的整组归队），视频页签落进焦点格并登记在该目标名下，目标随之切过去——
-       * 「打开学习视频会一并打开学习目标对应的 tab 组」。组锚关闭（整组进停靠场）时
-       * 它随组一起收起。没绑定的、或绑定目标已不在的，走下面的普通开法（公共页签）。
+       * 绑定的视频页签：打开它 = 把它所属目标的页签组一并打开（goalTabGroup 会开组锚），
+       * 视频页签落进焦点格并登记在该目标名下，目标随之切过去——
+       * 「打开学习视频会一并打开学习目标对应的 tab 组」。组锚关闭（整组关闭）时
+       * 它随组一起消失，下次打开按需重开。没绑定的、或绑定目标已不在的，走下面的普通开法（公共页签）。
        */
       if (ref.kind === 'web' && ref.fileNodeId && ref.goalId) {
         const boundGoal = base.goals.find((g) => g.id === ref.goalId)
         if (boundGoal) {
           const remembered = goalFocusByGoal.get(boundGoal.id)
-          const focusId = remembered && nodeById(base, remembered) ? remembered : boundGoal.rootNodeId
+          const focusId =
+            (remembered && nodeById(base, remembered) ? remembered : null) ??
+            Object.values(base.nodes).find((n) => n.goalId === boundGoal.id)?.id ??
+            null
           const retargeted = focusId ? retargetNode(base, focusId) : retargetGoal(base, boundGoal.id)
           const grouped = goalTabGroup(retargeted, boundGoal.id)
           const openedW = openInGroup(
@@ -323,30 +461,34 @@ export function useTabOpening({
         }
       }
       if (ref.kind === 'video') {
-        const matchingVNode = ref.videoNodeId
-          ? (base.videoNodes ?? []).find((v) => v.id === ref.videoNodeId)
-          : (base.videoNodes ?? []).find((v) => ref.videoId && v.videoId === ref.videoId)
-        const vNodeId = ref.videoNodeId || matchingVNode?.id
-        const vId = ref.videoId || matchingVNode?.videoId || undefined
+        const videos = getNodesByKind(base, 'video')
+        const matchingVNode = ref.nodeId
+          ? videos.find((v) => v.id === ref.nodeId)
+          : videos.find((v) => ref.videoId && v.data.videoId === ref.videoId)
+        const vNodeId = ref.nodeId || matchingVNode?.id
+        const vId = ref.videoId || matchingVNode?.data.videoId || undefined
         const gid = ref.goalId ?? matchingVNode?.goalId ?? null
         const boundGoal = gid ? base.goals.find((g) => g.id === gid) : undefined
         if (boundGoal) {
           const vRef: TabRef = {
             kind: 'video',
-            ...(vNodeId ? { videoNodeId: vNodeId } : {}),
+            ...(vNodeId ? { nodeId: vNodeId } : {}),
             ...(vId ? { videoId: vId } : {}),
             goalId: boundGoal.id,
           }
           /*
            * 「真正打开 tab 组」= 与打开这个目标的一份文档**同一套语义**（retargetNode）：
            * 当前节点/目标落到这个目标（顶栏的目标名读的是 activeNode 的目标——只写
-           * activeGoalId 不写 activeNodeId，顶栏会一直停在「请选择页签组」）、目标级
+           * activeGoalId 不写 activeNodeId，目标名会一直空着）、目标级
            * 导师页签开好置前。落点节点用「这个目标最近被看到的节点」，没有才是根。
            * 之后再补一次组锚开关：目标本来就活动着时 retargetNode 不切组，
-           * 锚关着（整组在停靠场）的话这里把整组拽回来。视频不是知识节点，不碰 touchNode。
+           * 锚关着（组已关闭）的话这里只重新把大纲开出来。视频不是知识节点，不碰 touchNode。
            */
           const remembered = goalFocusByGoal.get(boundGoal.id)
-          const focusId = remembered && nodeById(base, remembered) ? remembered : boundGoal.rootNodeId
+          const focusId =
+            (remembered && nodeById(base, remembered) ? remembered : null) ??
+            Object.values(base.nodes).find((n) => n.goalId === boundGoal.id)?.id ??
+            null
           const retargeted = focusId ? retargetNode(base, focusId) : retargetGoal(base, boundGoal.id)
           const grouped = goalTabGroup(retargeted, boundGoal.id)
           const openedV = openInGroup(
@@ -374,7 +516,10 @@ export function useTabOpening({
         preferredView ?? (ref.kind === 'note' && emptyNote(s, makeTab(ref, 0)) ? 'source' : undefined)
       const goalOf = (id: string) => nodeById(base, id)?.goalId ?? (base.goals.some((g) => g.id === id) ? id : null)
       /** 「目标 → 根节点」：组锚判据的第二跳（见 groups/tabs 的 isAnchorOutline） */
-      const rootOf = (goalId: string) => base.goals.find((g) => g.id === goalId)?.rootNodeId ?? null
+      const rootOf = (goalId: string) => {
+        const g = base.goals.find((x) => x.id === goalId)
+        return g ? g.rootNodeId || g.id : null
+      }
       /*
        * 三种页签三条路（判据与规矩全在 groups/tabs，这里只做分派）：
        * - 组锚（目标根节点的大纲）：带着停靠的整组一起归队（openAnchorOutline）；
@@ -392,12 +537,54 @@ export function useTabOpening({
             ? openGroupedDoc(base.docArea, ref as TabRef & { nodeId: string }, rootOf(node.goalId), goalOf, Date.now(), startView)
             : openInGroup(base.docArea, base.docArea.focus, ref, Date.now(), startView, goalOf)
       /*
-       * 登记归属（见 groups/goals）：这枚页签从此记在它所属的目标名下，
-       * 于是切到那个目标时它就出现在栏上、切走时跟着收起来——「所有这个目标下任何层级
-       * 的文档打开都会被 tab 组记录」正是这一行。
+       * 登记归属（见 groups/goals）：只要在当前tab组激活时打开任意tab都视为当前tab组的一部分；
+       * 若该页签自身硬绑定到其他目标（如点击侧栏其他目标的节点），则归属于目标自身。
        */
-      const owner = (ref as { goalId?: string }).goalId ?? refOwner(ref, goalOf) ?? freeNote?.goalId ?? null
-      set({ ...base, docArea: withOwners(opened, claimTab(opened.tabOwners, owner, tabKey(ref))) })
+      const specificGoal = (ref as { goalId?: string }).goalId || (node ? node.goalId : null) || freeNote?.goalId || null
+      const derivedOwner = refOwner(ref, goalOf)
+      /*
+       * 设置页、插件页与**单智能体设置页**归公共：它们是跟着人走的配置页，不属于任何目标
+       * ——挂到当前目标下的话，切一次目标就从栏上消失，用户会以为自己的设置没了。
+       */
+      const owner =
+        ref.kind === 'settings' || ref.kind === 'pluginPage' || ref.kind === 'agentProfile'
+          ? PUBLIC_OWNER
+          : specificGoal ||
+            (derivedOwner && derivedOwner !== PUBLIC_OWNER ? derivedOwner : null) ||
+            base.activeGoalId ||
+            PUBLIC_OWNER
+      let finalDocs = withOwners(opened, claimTab(opened.tabOwners, owner, tabKey(ref)))
+      if (owner !== PUBLIC_OWNER && base.goals.some((g) => g.id === owner)) {
+        const hadTeamAlready =
+          allTabs(base.docArea).some((t) => t.id === `team:${owner}`)
+        if (!hadTeamAlready && allTabs(finalDocs).every((t) => t.id !== `team:${owner}`)) {
+          const teamGroup = groupIdOfTab(finalDocs, tabKey(ref)) ?? finalDocs.focus
+          finalDocs = ensureGoalAgentTeamTab(finalDocs, owner, Date.now(), { targetGroupId: teamGroup })
+        }
+      }
+      if (opts?.activity) finalDocs = markActivityTab(finalDocs, tabKey(ref))
+      set({ ...base, docArea: finalDocs })
+      /*
+       * 守栏：把全局激活还原回聊天页、新页签交给副栏（判据与理由见 paneOpenGuard）。
+       * 只在新页签真的落在那一格时做——开在别格（焦点都走了）是「在那边开成页签」，副栏不抢。
+       */
+      if (intoPane) {
+        const after = getLatest()
+        const openedId = tabKey(ref)
+        const home = after.docArea.focus === intoPane.groupId ? groupOf(after.docArea, intoPane.groupId) : null
+        if (home && home.tabs.some((t) => t.id === openedId)) {
+          set({
+            ...after,
+            /* 打开若把上下文一起挪走（别目标的文档会 retargetNode），连目标一起还原 */
+            activeGoalId: base.activeGoalId,
+            activeNodeId: base.activeNodeId,
+            activeConversationId: base.activeConversationId,
+            agentActiveTab: base.agentActiveTab,
+            docArea: activateIn(after.docArea, intoPane.groupId, intoPane.chatTabId),
+          })
+          openAgentPane(openedId)
+        }
+      }
       if (wasActive) requestReveal()
       setSidebarOpen(false)
     },
@@ -406,68 +593,77 @@ export function useTabOpening({
   // 回填放在 effect 里（渲染期不许写 ref）：openTab 的身份随依赖变，每次渲染后换成最新的一份
   useEffect(() => {
     openTabRef.current = openTab
-    openSettingsRef.current = () => openTab({ kind: 'settings' })
-  })
+    // 普通「设置」入口永远先落常规；全局智能体入口会在 openTab 前显式切成 agent。
+    openSettingsRef.current = () => openSettingsTab(openTab)
+    setVimPageOpener(() => openTab({ kind: 'vim' }))
+    return () => setVimPageOpener(null)
+  }, [openTab])
+
+  // 启动或首次挂载时：若已打开学习目标的「结构」页签尚未配齐同组「智能体团队」固定页签，自动为其补齐；
+  // 当前目标组默认激活自己的智能体页签（用户口径：打开 tab 组默认看智能体）。
+  const didEnsureGoalTeamsRef = useRef(false)
+  useEffect(() => {
+    if (didEnsureGoalTeamsRef.current) return
+    didEnsureGoalTeamsRef.current = true
+    const cur = getLatest()
+    let nextDocs = cur.docArea
+    let updated = false
+    for (const goal of cur.goals) {
+      const outlineGrp = outlineGroupForGoal(nextDocs, goal)
+      if (!outlineGrp) continue
+      const teamId = `team:${goal.id}`
+      const hasTeam = allTabs(nextDocs).some((t) => t.id === teamId)
+      if (!hasTeam) {
+        nextDocs = ensureGoalAgentTeamTab(nextDocs, goal.id, Date.now(), {
+          targetGroupId: outlineGrp,
+          ...(cur.activeGoalId === goal.id ? { activate: true } : {}),
+        })
+        updated = true
+      } else if (cur.activeGoalId === goal.id) {
+        // 旧存档可能仍是「结构 → 智能体」；ensure 的 reorderTabs 会把它纠正成智能体在前
+        nextDocs = ensureGoalAgentTeamTab(nextDocs, goal.id, Date.now(), {
+          targetGroupId: outlineGrp,
+          activate: true,
+        })
+        updated = true
+      }
+    }
+    if (updated) {
+      set({ ...cur, docArea: nextDocs })
+    }
+  }, [getLatest, set])
 
   // 监听全局打开页签请求（例如 OCR 插件引导等）
   useEffect(() => {
     const onOpenGlobalTab = (e: CustomEvent<TabRef>) => {
-      if (e.detail) openTab(e.detail)
+      if (!e.detail) return
+      // 程序化打开设置（PDF 的 OCR 引导等）一律先落常规分页；全局智能体有专门入口。
+      if (e.detail.kind === 'settings') openSettingsTab(openTab)
+      else openTab(e.detail)
     }
     window.addEventListener('moji:open-tab', onOpenGlobalTab as EventListener)
     return () => window.removeEventListener('moji:open-tab', onOpenGlobalTab as EventListener)
   }, [openTab])
 
-  /**
-   * 存活的 tab 组（顶栏目标名的下拉菜单，见 Topbar 的 tabGroups）：某个目标名下还有
-   * 实体页签留在文档区里（看得见 + 切走收起来的都算），它就活着一行；空组不出现——
-   * 那种目标从侧栏切就行。数字给那一组的页签数，当前组带勾。
-   */
-  const aliveGoalTabGroups = useMemo(() => {
-    const owners = store.docArea.tabOwners
-    const all = allStoredTabs(store.docArea)
-    const goalOfNode = (nodeId: string) => nodeById(store, nodeId)?.goalId ?? (store.goals.some((g) => g.id === nodeId) ? nodeId : null)
-    return store.goals
-      .map((g) => ({
-        goalId: g.id,
-        title: g.title || g.question,
-        count: goalTabsOf(owners, all, goalOfNode, g.id).length,
-        current: g.id === store.activeGoalId,
-      }))
-      .filter((x) => x.count > 0)
-  }, [store])
-
-  /**
-   * 顶栏目标名菜单：切到某个目标的页签组。
-   *
-   * 与 openGoalGroup（侧栏点目标名）的差别只有一个：**不强制落回大纲**——那个组正开着
-   * 哪份文档，切回去就接着看哪份（「快速切换 tab 组」的本意）；组是空的兜底仍由
-   * goalTabGroup 管（没开过就在焦点格里开大纲）。
-   */
-  const switchGoalGroup = useCallback(
-    (goalId: string) => {
-      const s = getLatest()
-      const goal = s.goals.find((g) => g.id === goalId)
-      if (!goal) return
-      const node = goal.rootNodeId ? nodeById(s, goal.rootNodeId) : null
-      const base = node ? touchNode(retargetNode(s, node.id), node.id) : retargetGoal(s, goalId)
-      const next = goalTabGroup(base, goalId)
-      set(next)
-      if (focusedTab(s.docArea)?.id === focusedTab(next.docArea)?.id) requestReveal()
-    },
-    [getLatest, retargetNode, retargetGoal, goalTabGroup, set],
+  // 群消息推送点击：先打开对应目标的智能体团队页签；目标页签挂载后由 AgentSlot 选中群聊
+  useEffect(
+    () =>
+      subscribeOpenGroupChat((req) => {
+        openTab({ kind: 'agentTeam', goalId: req.goalId })
+      }),
+    [openTab],
   )
 
   /**
-   * 点资源管理器里的**目标节点**：切到它的目标页签组，并把焦点落到它的大纲上。
+   * 点资源管理器里的**目标节点**：切到它的目标页签组，并默认落在「智能体」页签。
    *
    * 需求原文：「资源管理器的目标节点的文字原本是点击打开教学文档，重构为点击创建一个 tab 组」；
-   * 后来又补了一条：「如果当前显示的标签不是大纲就跳到大纲，即使当前打开的是教学文档也要跳到大纲」。
-   * 于是这里的落点**一律是大纲页**——它是这一层的入口，教学文档从大纲里点进去。
+   * 现在再补一条：「每次打开 tab 组默认激活智能体 tab 页」。于是这里不再强制落大纲，
+   * 目标组打开后显示的是智能体入口；结构页签仍在左侧固定区，随时可以点回。
    *
    * 具体做两件事：
    * 1. 把「当前目标」挪到它（retargetNode 一条路，对话栏/agent 页签都跟着对齐）；
-   * 2. 把文档区切到它那一套页签上，并把该目标的大纲页置前（见 goalTabGroup 的 toOutline）——
+   * 2. 把文档区切到它那一套页签上，并激活该组的智能体页签（见 goalTabGroup 的 preferAgent）——
    *    目标自己的页签在这个目标下都还在，切回来时原样可见。
    */
   const openGoalGroup = useCallback(
@@ -480,7 +676,7 @@ export function useTabOpening({
       const goalId = goal.id
       const node = nodeById(s, targetId) ?? (goal.rootNodeId ? nodeById(s, goal.rootNodeId) : null)
       const base = node ? touchNode(retargetNode(s, node.id), node.id) : retargetGoal(s, goalId)
-      const next = goalTabGroup(base, goalId, true)
+      const next = goalTabGroup(base, goalId, { preferAgent: true })
       set(next)
       if (focusedTab(s.docArea)?.id === focusedTab(next.docArea)?.id) requestReveal()
       setSidebarOpen(false)
@@ -503,14 +699,26 @@ export function useTabOpening({
       if (!tab || !group) return
       const fromTab = focusedTab(s.docArea)
       const nodeId = tabNodeId(tab.ref)
-      const base = nodeId ? retargetNode(s, nodeId) : s
+      /*
+       * 点的是**别目标的智能体页签**（agentTeam / mind）：目标要跟着切过去。
+       *
+       * 智能体页里的会话按页签绑定的目标分桶（AgentTeamPage → AgentSlot 的 tabGoalId），
+       * 而资源管理器、顶栏、页签栏读的是 store.activeGoalId——只激活页签不换目标，
+       * 这两端当场分叉：页面在聊 a、资源管理器上却还亮着 b。
+       */
+      const pageGoal = goalToFollow(tab.ref, s.activeGoalId)
+      const base = nodeId
+        ? retargetNode(s, nodeId)
+        : pageGoal && pageGoal !== s.activeGoalId
+          ? retargetGoal(s, pageGoal)
+          : s
       const wasActive = fromTab?.id === id && s.docArea.focus === group
       // activateIn 顺手把焦点挪到那一格：点别处的页签，接下来的动作（开文档、Ctrl+W）都该落在那一格
       set({ ...base, docArea: activateIn(base.docArea, group, id) })
       // 同一枚页签没有 activeTab 变化，单独唤醒侧栏完成重复定位。
       if (wasActive) requestReveal()
     },
-    [getLatest, retargetNode, set],
+    [getLatest, retargetNode, retargetGoal, set],
   )
 
   /**
@@ -586,9 +794,74 @@ export function useTabOpening({
         pendingJumpsRef.current.set(tabId, selector)
       }
       const opened = openInGroup(s.docArea, s.docArea.focus, ref, Date.now(), undefined, (id) => nodeById(s, id)?.goalId ?? null)
-      // 网页页签不属于任何目标（公共）：登记成公共，切目标时它留栏上（见 groups/goals）
-      set({ ...s, docArea: withOwners(opened, claimTab(opened.tabOwners, PUBLIC_OWNER, tabId)) })
+      // 只要在当前tab组激活时打开任意的tab都视为当前tab组的一部分
+      const owner = s.activeGoalId || PUBLIC_OWNER
+      set({ ...s, docArea: withOwners(opened, claimTab(opened.tabOwners, owner, tabId)) })
       return tabId
+    },
+    [getLatest, set],
+  )
+
+  /**
+   * 打开一枚**归某只 agent 所有**的浏览器页签。
+   *
+   * 与 openWebTab 是同一套页签实体（同一个 TabRef / WebTabLayer / TabBar），区别只有：
+   * - ref 带 `owner:'agent' + agentId`，webview 落 `persist:agent-{agentId}`（见 WebPage）；
+   * - 同一 agent、同一 URL 复用同一枚，不重复开；
+   * - 落点：当前焦点格停在智能体页 → 先把 tab 栏切到副栏形态（openAgentPane），
+   *   右列正文就是这枚网页；不在智能体页 → **静默**落进页签栏，不动激活、不抢焦点，
+   *   用户还在读文档就继续读。
+   *
+   * 归属用 PUBLIC_OWNER：浏览器作用域按 agent 分，不该再被“目标”过滤掉——否则换个
+   * 目标这枚页签就从栏上消失，browser.* 也拿不到常驻的 guest。
+   */
+  const openAgentWebTab = useCallback(
+    (agentId: string, url: string): { tabId: string; revealed: boolean } => {
+      if (!isSafeAgentBrowserScope(agentId)) {
+        throw new Error('智能体作用域 id 不合法，不能开浏览器页签：' + agentId)
+      }
+      const targetUrl = normalizeWebInput(url)
+      if (!targetUrl) throw new Error('要给出网址：api.browser.open("https://…")')
+      const s = getLatest()
+      const onAgentPage = Boolean(agentPageTabOf(s))
+
+      // 同一作用域 + 同一网址只开一枚；已开着就复用（智能体页里顺手放回副栏）
+      for (const g of s.docArea.groups) {
+        const existing = g.tabs.find(
+          (t) => isAgentWebTabOf(t.ref, agentId) && normalizeWebInput(t.ref.url) === targetUrl,
+        )
+        if (existing) {
+          noteAgentWebTab(agentId, existing.id)
+          if (onAgentPage && g.id === s.docArea.focus) {
+            setAgentPaneTab(existing.id)
+            openAgentPane(existing.id)
+          }
+          return { tabId: existing.id, revealed: onAgentPage && g.id === s.docArea.focus }
+        }
+      }
+
+      const ref: TabRef = { kind: 'web', url: targetUrl, key: newWebKey(), owner: 'agent', agentId }
+      const tabId = tabKey(ref)
+      const silent = openInGroup(
+        s.docArea,
+        s.docArea.focus,
+        ref,
+        Date.now(),
+        undefined,
+        (id) => nodeById(s, id)?.goalId ?? null,
+        false,
+        false,
+      )
+      const withOwned = withOwners(silent, claimTab(silent.tabOwners, PUBLIC_OWNER, tabId))
+      set({ ...s, docArea: withOwned })
+      noteAgentWebTab(agentId, tabId)
+
+      // 副栏依附在聊天页：先把右列打开放这枚页签；非聊天页绝不碰布局
+      if (onAgentPage) {
+        setAgentPaneTab(tabId)
+        openAgentPane(tabId)
+      }
+      return { tabId, revealed: onAgentPage }
     },
     [getLatest, set],
   )
@@ -598,8 +871,9 @@ export function useTabOpening({
     const s = getLatest()
     const ref: TabRef = { kind: 'blank', key: newBlankKey() }
     const opened = openInGroup(s.docArea, s.docArea.focus, ref, Date.now())
-    // 空白页签同样是公共的（它不属于任何目标）
-    set({ ...s, docArea: withOwners(opened, claimTab(opened.tabOwners, PUBLIC_OWNER, tabKey(ref))) })
+    // 只要在当前tab组激活时打开任意的tab都视为当前tab组的一部分
+    const owner = s.activeGoalId || PUBLIC_OWNER
+    set({ ...s, docArea: withOwners(opened, claimTab(opened.tabOwners, owner, tabKey(ref))) })
     return tabKey(ref)
   }, [getLatest, set])
 
@@ -615,109 +889,55 @@ export function useTabOpening({
   )
 
   // 主进程推来的两条（见 electron/app/webSession）：要开的新网页页签，与从网页里
-  // 转发回来的应用快捷键（焦点在网页里时 DOM 层收不到）。转发来的键当成一次普通
-  // 按键交给快捷键注册表——那些键在那里都有注册，不用第二套分派。
-  // 功能键（F11 一类）不带修饰键转发（主进程小写送来），其余是 Ctrl 组合。
+  // 转发回来的应用快捷键（焦点在网页里时 DOM 层收不到，见 guestKeyBridge）。
   useEffect(() => {
     if (!isElectron()) return
     const browser = native().browser
-    const offTab = browser.onOpenTab((url) => openWebTab(url))
-    const offKey = browser.onShortcut((key) => {
-      const fn = /^f(\d{1,2})$/.exec(key)
-      window.dispatchEvent(
-        new KeyboardEvent('keydown', {
-          key: fn ? 'F' + fn[1] : key,
-          ctrlKey: !fn,
-          bubbles: true,
-          cancelable: true,
-        }),
-      )
+    const offTab = browser.onOpenTab((url, wcId) => {
+      // 智能体浏览器里的 target=_blank：接回同一 agent 的浏览器页签（不落成用户页签）
+      const guest = (wcId !== undefined ? agentWebGuestOf(wcId) : null) ?? locateAgentWebGuest(getLatest(), wcId)
+      if (guest) {
+        // target=_blank 可能带不可归一地址；失败就丢掉，绝不落成用户页签
+        try {
+          openAgentWebTab(guest.agentId, url)
+        } catch (err) {
+          console.warn('[agent-web] 未能接住新页签', err)
+        }
+        return
+      }
+      openWebTab(url)
     })
+    // 焦点在网页页签里的按键走专用通道（见 guestKeyBridge）：上行推转发集、下行合成 keydown
+    const offKeys = attachGuestKeyBridge()
     return () => {
       offTab()
-      offKey()
+      offKeys()
     }
-  }, [openWebTab])
+  }, [openWebTab, openAgentWebTab, getLatest])
 
   /**
    * 文档区全部关闭时的反向联动：目标已经没有活动文档，就移除目标级导师页签。
-   * 固定聊天页签不落在 agentTabs 里，子代理页签也保留，让后台任务不因文档区操作被中断。
+   * 子代理页签保留，让后台任务不因文档区操作被中断。
    */
   const closeAgentTabsForGoals = useCallback((s: LearnStore, goalIds: readonly string[]): LearnStore => {
     const removed = removeAgentTabsOfGoals(s.agentTabs ?? [], s.agentActiveTab ?? null, new Set(goalIds))
-    return withAgentTabs(
-      s,
-      removed.tabs,
-      removed.active ?? 'free',
-    )
+    return withAgentTabs(s, removed.tabs, removed.active)
   }, [])
-
-  /**
-   * 顶栏目标名菜单：清空某个目标的页签组缓存。
-   */
-  const dropGoalCache = useCallback(
-    (goalId: string) => {
-      const s = getLatest()
-      const goalOfNode = (nodeId: string) => nodeById(s, nodeId)?.goalId ?? null
-      // 1. 从停靠场里清理该目标缓存
-      const nextParked = { ...(s.docArea.parkedTabs ?? {}) }
-      delete nextParked[goalId]
-
-      // 2. 找到当前活动页签中属于该目标的页签并关闭
-      const all = allTabs(s.docArea)
-      const victims = goalTabsOf(s.docArea.tabOwners, all, goalOfNode, goalId)
-      let docArea = s.docArea
-      if (victims.length > 0) {
-        docArea = closeIds(docArea, victims.map((v) => v.id), { preserveActiveAsBlank: true })
-      }
-
-      // 3. 从归属表中移除该目标
-      const nextOwners = { ...(docArea.tabOwners ?? {}) }
-      delete nextOwners[goalId]
-      docArea = withOwners(withParked(docArea, Object.keys(nextParked).length > 0 ? nextParked : undefined), nextOwners)
-
-      // 4. 清理导师页签中属于该目标的页签
-      let nextStore = closeAgentTabsForGoals({ ...s, docArea }, [goalId])
-
-      // 5. 如果当前激活的目标就是它，清空激活目标与节点，文档区置空白
-      if (nextStore.activeGoalId === goalId) {
-        const fg = focusedGroup(docArea)
-        if (fg) {
-          const blank = makeBlankTab()
-          docArea = withGroup(docArea, fg.id, (g) => ({
-            ...g,
-            tabs: [blank],
-            active: blank.id,
-          }))
-        }
-        nextStore = {
-          ...nextStore,
-          docArea,
-          activeGoalId: null,
-          activeNodeId: null,
-        }
-      }
-      set(nextStore)
-    },
-    [getLatest, set, closeAgentTabsForGoals],
-  )
 
   return {
     goalTabGroup,
     retargetGoal,
     retargetNode,
     openTab,
-    aliveGoalTabGroups,
-    switchGoalGroup,
     openGoalGroup,
     activateTab,
     webMeta,
     patchWebMeta,
     pendingJumpsRef,
     openWebTab,
+    openAgentWebTab,
     openBlankTab,
     commitWebUrl,
     closeAgentTabsForGoals,
-    dropGoalCache,
   }
 }

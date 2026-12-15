@@ -4,7 +4,7 @@
  * 数据在磁盘上（见 electron/storage.ts 与 learn/files.ts），启动时一次性读进
  * 内存，之后各存储模块都是同步读内存——界面代码不必到处 await。所以顺序很要紧：
  *
- *   loadPlugins()         按开关装插件（文档渲染要用，见 lib/plugins，必须在首帧之前）
+ *   loadPlugins()         按开关装插件（编译入口、登记配置页与音视频来源，见 lib/plugins）
  *   bootstrapUsers()      列出 users/ 下的用户（一个都没有就建默认用户）
  *   restoreSession()      读会话，校验用户还在不在，设置当前作用域
  *   enterUserScope(uid)   读该用户的 setting.yaml（外观 + AI）与 docs/ 教学文档
@@ -15,10 +15,15 @@
 import { refreshAppearance } from './appearance'
 import { loadUiLocale } from './uiLocale'
 import { refreshShortcuts } from './shortcuts'
-import { flushCommits, flushCommitsSync, setRoot } from './storage'
+import { flushCommits, flushCommitsSync, setRoot, setUserScope } from './storage'
 import { hydrateUserSettings } from './userSettings'
 import { hydrateUsageLog } from '../ai/usageLog'
-import { hydrateFreeChat } from '../learn/freeChat'
+import { hydrateGroupChat } from '../learn/groupChat'
+import { hydratePromptFiles } from '../agent/promptFileStore'
+import { hydrateAgentSkills } from '../agent/skillStore'
+import { hydrateMcpConfig } from '../agent/mcpConfig'
+import { hydrateExternalAgents } from '../agent/externalAgentStore'
+import { hydrateExternalModules } from './externalModules'
 import { t } from '../i18n'
 import { bootstrapUsers } from '../user/store'
 import { reconcileBackgroundAssets } from '../user/background'
@@ -26,11 +31,6 @@ import { restoreSession, type Session } from '../user/session'
 import { hydrateLearnStore } from '../learn/store'
 import { autoMigrateIfNeeded } from './migration/autoMigrate'
 import { loadPlugins } from './plugins'
-// 内置功能性插件要在 loadPlugins 之前完成登记（开关按 id 认它，见 lib/plugins）
-import './voice/plugin'
-import './tts/plugin'
-import { refreshVoiceGpuDefault } from './voice/settings'
-import { loadSkillsFromDisk } from '../agent/skill/fs'
 import { startupMark } from './startupTrace'
 import { vfsBus } from '../vfs'
 import type { User } from '../user/types'
@@ -46,17 +46,36 @@ export interface BootResult {
  */
 export async function enterUserScope(uid: string | null): Promise<void> {
   startupMark('r:scope-start')
+  /*
+   * 所有“相对当前用户”的读写（prompts/、agents/、assets/…）都依赖 scopeUid。
+   * 它原先在 hydrateLearnStore 里才设置，而提示词文件库与外部 agent 目录都比
+   * learn store 更早载入——启动阶段 listUserDir() 于是拿到空数组，表现为
+   * “创建成功、重启后全部消失”。先把作用域定下来，再按顺序 hydrate。
+   */
+  setUserScope(uid)
   await hydrateUserSettings(uid)
   startupMark('r:settings-done')
   // 用量台账跟着用户走（users/{uid}/usage.json）：与设置同一时刻换作用域。
   // 待写的尾巴在这里先落掉（旧目录的数据不动），然后才清缓存读新的
   await hydrateUsageLog(uid)
-  // 自由聊天的会话同样跟着用户走（users/{uid}/free-chat.json，learn/freeChat）
-  await hydrateFreeChat(uid)
+  // 群聊流水同样跟着用户走（users/{uid}/group-chat.json，learn/groupChat）
+  await hydrateGroupChat(uid)
+  // 共用提示词文件库（users/{uid}/prompts/*.xml，兼容旧 .md）也要在页面首帧前就位
+  await hydratePromptFiles(uid)
+  // 外部 agent 目录（users/{uid}/agents/*/agent.json）同样在首帧前载入
+  await hydrateExternalAgents(uid)
+  // 外部 skill（users/{uid}/agents/*/skills/*/SKILL.md）：work 提示词只注入 frontmatter，
+  // 首帧前扫好，建 work 时同步取得到
+  await hydrateAgentSkills(uid)
+  // MCP 清单（users/{uid}/agents/*/mcp.json）：沙箱是同步取的，所以首帧前读进缓存
+  await hydrateMcpConfig(uid)
   if (uid) {
     await autoMigrateIfNeeded(uid)
   }
   await hydrateLearnStore(uid)
+  // 设计 / 课堂的外部 TSX 组件（users/{uid}/doc-design/*.tsx）：首帧前扫描并开启热更新。
+  // 必须放在 hydrateLearnStore 之后：用户内相对路径依赖 setUserScope(uid)。
+  await hydrateExternalModules()
   startupMark('r:learn-done')
   refreshAppearance()
   /*
@@ -77,12 +96,8 @@ export async function bootApp(): Promise<BootResult> {
   startupMark('r:boot-entry')
   // 界面语言跟机器走（global.yaml）：先于一切渲染应用——登录页也得用上它
   await loadUiLocale()
-  // 插件要在第一帧之前装好：renderNote 一旦跑过，没人认领的语法就只能当代码块显示了
+  // 插件要在第一帧之前装好：顶栏「插件」列表与视频来源插件都直接读管理器
   await loadPlugins()
-  // 技能独立目录初始化与预扫描
-  void loadSkillsFromDisk()
-  // 设备上有没有显卡：语音输入的「GPU 加速」默认值跟着它（见 lib/voice/settings）
-  await refreshVoiceGpuDefault()
   startupMark('r:plugins-done')
   const users = await bootstrapUsers()
   startupMark('r:users-done')

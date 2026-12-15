@@ -3,18 +3,19 @@
 所有数据都保存在**本机的用户数据目录**里，不上传任何服务器。
 
 ```
-{root}/plugins/           文档渲染插件：*.js + enabled.json（启用清单）。**代码**，与用户无关，
-│                         跟着数据目录走；默认不加载，见 rendering.md
+{root}/plugins/           本地插件：{uuid}/ 目录 + enabled.json（启用清单）。**代码**，与用户无关，
+│                         跟着数据目录走；默认不加载。{uuid}/data.jsonl 是该插件自己的数据，
+│                         只有插件通过 unyra.storage（旧名 unyra.data）读写，见 plugins.md
 {root}/runcache.json      代码块的伪编译产物 + 「无输出」标记：键都是「语言 + 代码内容」的指纹，
 │                         前者是编译好的 JS，后者是导师判定「这段没什么可跑的」的结论。
 │                         删掉只是下次要重编，见 code-run.md
 {root}/users/{uid}/
 ├─ user.yaml            用户信息（画像）
 ├─ setting.yaml         用户配置：外观（主题、字号、两栏宽度与左右位置、教学模式）+ 快捷键改键
-│                       + AI 提供商与模型 + 语音开关 + agent（压缩阈值等）
+│                       + AI 提供商与模型 + 语音开关 + agent（权限白名单、提示词文件、实体配置）
 ├─ state.json           学习区的界面状态（当前目标 / 节点 / 对话 / 正在看哪份文档 / 没保存的暂存）
 │                       + 专注记录（它是用户级的：今天专注了多久与哪门课无关）
-│                       + 长期记忆（跨目标的那一半，见 learn/memory；工作记忆在各自目标的 mind.json）
+│                       + 公共记忆 + 各 agent 的个人长期记忆（见 learn/memory；个人工作记忆在各自目标的 mind.json）
 ├─ assets/              **用户级静态资源**（头像、全局背景图）：真实文件，如 avatar-{时间戳}.png、
 │                       bg-{时间戳}-{序号}.png。配置里只记一个短地址——`user.yaml` 的头像字段是
 │                       `asset:文件名`，`setting.yaml` 的背景图同理（内置壁纸记 `preset:壁纸 id`）。

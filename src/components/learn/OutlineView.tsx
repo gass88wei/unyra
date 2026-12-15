@@ -1,21 +1,21 @@
 /*
  * 这个文件负责：结构页（页签 kind 'outline'）——**一个目标的节点图**。
  *
- * 支持双模式切换：
- * 1. 拓扑图（自由无限画布节点图）：类型化节点图、卡片就是节点、连线自由派生、位置由用户拖拽
- *    （见 learn/structure 与 components/learn/structure/StructureCanvas）。
- * 2. 大纲树视图（横向思维导图）：横向层级、只读、下游分支可展开收起、点击节点直接打开对应页签
- *    （见 components/learn/outline/MindmapView）。
+ * 结构页默认且只显示拓扑图（见 components/learn/structure/StructureCanvas）。
+ * 大纲树退成**二级视图**：在拓扑图里右键一份教学文档，选「以该节点为根看大纲树」，
+ * 才按这份文档为根打开横向思维导图（见 components/learn/outline/MindmapView）。
+ * 根文档只是当前这一次查看的起点，不是目标入口，也不落盘。
  *
- * 图是**目标级**的（`docs/{目标}/structure.json`，含坐标表与 viewMode），不是节点级。
+ * 图是**目标级**的（`docs/{目标}/structure.json`，含坐标表），不是节点级。
  * 页签绑定的那个节点只决定「打开时先看谁」（见 focusTarget）。
  */
 
-import { memo, useCallback, useMemo } from 'react'
-import { FolderTree, LayoutGrid } from 'lucide-react'
+import { memo, useCallback, useMemo, useState } from 'react'
+import { FolderTree, X } from 'lucide-react'
 import type { KnowledgeNode, LearnStore } from '../../learn/types'
+import { nodeById } from '../../learn/v4/view'
+import { getGoalDocNodes } from '../../learn/v4/selectors'
 import type { StructureMap } from '../../learn/structure'
-import { nodeById, normalizeKey } from '../../learn/graph'
 import { t } from '../../i18n'
 import type { ExamActions, NodeDocActions } from './explorer/types'
 import { StructureCanvas, type StructureCanvasProps } from './structure/StructureCanvas'
@@ -37,11 +37,13 @@ export type CanvasChannelProps = Pick<
   | 'onUpdateVideoNode'
   | 'onGenerateDoc'
   | 'onGenerateOutline'
-  | 'onGenerateVideoDoc'
+  | 'onGenerateClassroom'
   | 'onSetProjectPath'
   | 'onOpenProjectFile'
   | 'onBindFile'
+  | 'onBindWebUrl'
   | 'onOpenFileNode'
+  | 'onMarkNodeSeen'
 >
 
 export interface OutlineViewProps {
@@ -59,7 +61,7 @@ export interface OutlineViewProps {
   /** 外部指定的聚焦目标（如 chip 路由） */
   focusTarget?: { nodeId: string; nonce: number } | null
   onFocusHandled?: () => void
-  /** 统一通道：节点的建 / 删 / 连 / 改名（宿主用 NodeService 落地，与 agent 同一条路） */
+  /** 统一通道：节点的建 / 删 / 连 / 改名（宿主用 V4 算子落地，与 agent 同一条路） */
   channel: CanvasChannelProps
 }
 
@@ -67,12 +69,7 @@ function sameOutlineView(prev: OutlineViewProps, next: OutlineViewProps): boolea
   if (prev.goalId !== next.goalId) return false
   if (prev.node !== next.node) return false
   if (prev.store.structure !== next.store.structure) return false
-  if (prev.store.nodes !== next.store.nodes || prev.store.exams !== next.store.exams) return false
-  // 视频卡（绑定的标题 / 空卡占位）读 videoNodes 与 videos：绑定变了图要跟着变
-  if (prev.store.videoNodes !== next.store.videoNodes || prev.store.videos !== next.store.videos) return false
-  // 项目卡（路径声明 / 解析结果）读 projects：声明变了图要跟着变
-  if (prev.store.projects !== next.store.projects) return false
-
+  if (prev.store !== next.store) return false
   if (prev.docs !== next.docs || prev.exams !== next.exams) return false
   if (prev.channel !== next.channel) return false
   if (prev.focusTarget !== next.focusTarget) return false
@@ -92,113 +89,80 @@ export default memo(function OutlineView({
   channel,
 }: OutlineViewProps) {
   const goalId = propGoalId || node?.goalId || ''
-  const saved = store.structure?.[goalId]
-  const viewMode = saved?.viewMode === 'tree' ? 'tree' : 'graph'
+  const docNodes = useMemo(
+    () => getGoalDocNodes(store, goalId).flatMap((r) => nodeById(store, r.id) ?? []),
+    [store, goalId],
+  )
+  /** 二级大纲树的根：只活在这次查看里，不写 structure，也不影响拓扑图。 */
+  const [treeRootId, setTreeRootId] = useState<string | null>(null)
+  const treeRoot = useMemo(
+    () => (treeRootId ? docNodes.find((n) => n.id === treeRootId) ?? null : null),
+    [docNodes, treeRootId],
+  )
 
   const change = useCallback(
     (next: StructureMap) => onChangeStructure(goalId, next),
     [onChangeStructure, goalId],
   )
 
-  const handleSetViewMode = useCallback(
-    (nextMode: 'graph' | 'tree') => {
-      onChangeStructure(goalId, {
-        ...(saved ?? { version: 2, positions: {} }),
-        viewMode: nextMode,
-      })
-    },
-    [goalId, saved, onChangeStructure],
-  )
-
-  const handleToggleViewMode = useCallback(() => {
-    handleSetViewMode(viewMode === 'graph' ? 'tree' : 'graph')
-  }, [handleSetViewMode, viewMode])
-
-  const goal = store.goals.find((g) => g.id === goalId)
-  const rootNode = useMemo(() => {
-    if (goal?.rootNodeId) {
-      const r = nodeById(store, goal.rootNodeId)
-      if (r) return r
-    }
-    if (node) return node
-    const found = store.nodes.find((n) => n.goalId === goalId)
-    if (found) return found
-    const placeholder: KnowledgeNode = {
-      id: goal?.id ?? goalId,
-      title: goal?.title || goal?.question || t('新目标'),
-      key: normalizeKey(goal?.title || goal?.question || 'goal'),
-      description: '',
-      docs: { teaching: '' },
-      notes: [],
-      annotations: [],
-      status: 'learning',
-      origin: 'user',
-      goalId,
-      createdAt: goal?.createdAt ?? Date.now(),
-      updatedAt: goal?.updatedAt ?? Date.now(),
-    }
-    return placeholder
-  }, [goal, node, store, goalId])
+  const openOutlineTree = useCallback((nodeId: string) => {
+    setTreeRootId(nodeId)
+  }, [])
 
   return (
-    <div className="relative flex h-full w-full flex-col overflow-hidden bg-paper dark:bg-card/30">
-      {/* 视图模式切换胶囊：拓扑图（自由画布） vs 大纲树（思维导图） */}
-      <div className="absolute top-4 right-4 z-30 flex items-center rounded-xl border border-line bg-card/90 p-1 shadow-sm backdrop-blur select-none">
-        <button
-          type="button"
-          onClick={() => handleSetViewMode('graph')}
-          className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition cursor-pointer ${
-            viewMode === 'graph'
-              ? 'bg-seal text-white shadow-xs'
-              : 'text-ink-soft hover:bg-line/40 hover:text-ink'
-          }`}
-          title={t('自由拓扑画布：任意位置拖动、自由连线与多类型节点')}
-        >
-          <LayoutGrid size={13} />
-          <span>{t('拓扑图')}</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => handleSetViewMode('tree')}
-          className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition cursor-pointer ${
-            viewMode === 'tree'
-              ? 'bg-seal text-white shadow-xs'
-              : 'text-ink-soft hover:bg-line/40 hover:text-ink'
-          }`}
-          title={t('大纲树视图（思维导图）：横向层级、只读、下游分支可展开收起')}
-        >
-          <FolderTree size={13} />
-          <span>{t('大纲树')}</span>
-        </button>
-      </div>
-
+    <div className="relative flex h-full w-full flex-col overflow-hidden bg-paper">
       <div className="relative min-h-0 flex-1">
-        {viewMode === 'tree' ? (
-          <MindmapView
-            store={store}
-            node={rootNode}
-            readOnly
-            docs={docs}
-            exams={exams}
-            onOpenNode={(nodeId: string) => docs.onOpenTeach(nodeId)}
-            focusTarget={focusTarget}
-            onFocusHandled={onFocusHandled}
-            onToggleViewMode={handleToggleViewMode}
-          />
-        ) : (
-          <StructureCanvas
-            store={store}
-            goalId={goalId}
-            onChange={change}
-            docs={docs}
-            exams={exams}
-            onToast={onToast}
-            focusTarget={focusTarget}
-            onFocusHandled={onFocusHandled}
-            onToggleViewMode={handleToggleViewMode}
-            {...channel}
-          />
-        )}
+        <StructureCanvas
+          store={store}
+          goalId={goalId}
+          onChange={change}
+          docs={docs}
+          exams={exams}
+          onToast={onToast}
+          focusTarget={focusTarget}
+          onFocusHandled={onFocusHandled}
+          onOpenDocOutlineTree={openOutlineTree}
+          {...channel}
+        />
+
+        {treeRoot ? (
+          <div className="absolute inset-0 z-40 flex flex-col bg-card/95 backdrop-blur-sm">
+            <div className="flex shrink-0 items-center gap-2 border-b border-line px-4 py-2.5">
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-seal/12 text-seal">
+                <FolderTree size={14} />
+              </span>
+              <span className="min-w-0 truncate text-[13px] font-medium text-ink-strong" title={treeRoot.title}>
+                {treeRoot.title || t('未命名文档')}
+              </span>
+              <span className="shrink-0 rounded-full bg-line/50 px-2 py-0.5 text-[10.5px] text-ink-faint">
+                {t('以这份文档为根的大纲树')}
+              </span>
+              <button
+                type="button"
+                onClick={() => setTreeRootId(null)}
+                className="ml-auto flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-ink-faint transition hover:bg-line/60 hover:text-ink"
+                title={t('关闭大纲树')}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div className="relative min-h-0 flex-1">
+              <MindmapView
+                store={store}
+                node={treeRoot}
+                readOnly
+                docs={docs}
+                exams={exams}
+                onOpenNode={(nodeId: string) => {
+                  setTreeRootId(null)
+                  docs.onOpenTeach(nodeId)
+                }}
+                focusTarget={focusTarget}
+                onFocusHandled={onFocusHandled}
+              />
+            </div>
+          </div>
+        ) : null}
       </div>
     </div>
   )

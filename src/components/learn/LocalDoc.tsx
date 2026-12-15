@@ -1,11 +1,13 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { TriangleAlert as FileWarning, Loader2 } from 'lucide-react'
 import type { DocView } from '../../learn/types'
+import type { Annotation } from '../../learn/types'
+import type { FileOcrCache } from '../../learn/v4/model'
 import { extOf, fileNameOf, isMediaFile, isPdfFile, isPreviewable } from '../../learn/tabs'
 import { readLocalFile, readLocalMediaFile } from '../../lib/localFiles'
 import { renderNoteGfm } from '../../lib/markdown'
+import { renderTypst } from '../../lib/typst/render'
 import { maskChipTokens, restoreChipTokens } from '../../lib/chipSyntax'
-import { countVisibleWords, countVisibleWordsFromHtml } from '../../lib/wordCount'
 import { createLocalDocImageResolver } from '../../lib/docImages'
 import { copySelectionAsMarkdown } from '../../lib/copySource'
 import { fadeMask, useScrollEdges } from '../../lib/scrollFade'
@@ -14,9 +16,10 @@ import type { OutlineHandle } from '../../lib/outline'
 import { localRevealKey, subscribeSourceReveal } from '../../lib/docReveal'
 import MarkdownView from '../MarkdownView'
 import SourceEditor, { type SaveState } from './SourceEditor'
+import LiveSplitPreview from './editor/LiveSplitPreview'
+import { toggleEditorPreview } from './editor/previewBus'
 import { DocContextMenu } from './note/docContextMenu'
 import { useDocContextMenu, type SourceSpan } from './note/useDocContextMenu'
-import { DocStatChip } from './DocFloat'
 import ZenResizeHandles from './workspace/ZenResizeHandles'
 import { useDocOutline } from './note/useDocView'
 import PdfDocView from './pdf/PdfDocView'
@@ -68,8 +71,25 @@ interface Props {
    * （切视图是页签上的选择，本组件只负责把请求递出去，见 lib/docReveal）。
    */
   onRevealSource?: (loc: SourceSpan) => void
+  onCloseTab?: (force?: boolean) => void
+  onCloseOtherTabs?: (force?: boolean, opts?: { skipDirty?: boolean }) => void
+  onNewTab?: () => void
+  /** 外部修改通知版本号（仅真实外部变动时递增触发平滑回读，不销毁组件树） */
+  tick?: number
   /** 说一句话（读不到剪贴板、复制成功这类）：接到全局 toast 上 */
   onToast?: (message: string) => void
+  /** PDF 右键「创建节点」：把这份外部 PDF 复制进目标 files/ 并建卡，返回节点供标记闸门续写 */
+  onPdfCreateNode?: (
+    path: string,
+    title: string,
+    seed?: { annotations: Annotation[]; ocrCache?: FileOcrCache },
+  ) => Promise<{ nodeId: string } | null> | void
+  /** 这枚页签背后的文件节点（缺省 = 未绑定，标注只能暂存本地） */
+  fileNodeId?: string
+  nodeAnnotations?: Annotation[]
+  nodeOcrCache?: FileOcrCache
+  /** 写回文件节点：PDF 标注 / OCR 缓存都存这里 */
+  onPdfUpdateNode?: (patch: { annotations?: Annotation[]; ocrCache?: FileOcrCache }) => void
 }
 
 export default function LocalDoc({
@@ -86,7 +106,16 @@ export default function LocalDoc({
   outlineSlot,
   onNeedEdit,
   onRevealSource,
+  onCloseTab,
+  onCloseOtherTabs,
+  onNewTab,
+  tick,
   onToast,
+  onPdfCreateNode,
+  fileNodeId,
+  nodeAnnotations,
+  nodeOcrCache,
+  onPdfUpdateNode,
 }: Props) {
   const name = fileNameOf(path)
   const previewable = isPreviewable(path)
@@ -145,7 +174,7 @@ export default function LocalDoc({
     return () => {
       alive = false
     }
-  }, [path, media])
+  }, [path, media, tick])
 
   // 媒体文件：读一次二进制（data URL），图片 / 音频 / 视频各按 mime 渲染（PDF 独立由 PdfDocView 自行管理加载与视口懒渲染）
   useEffect(() => {
@@ -190,7 +219,7 @@ export default function LocalDoc({
     return () => {
       alive = false
     }
-  }, [path, media])
+  }, [path, media, tick])
 
   /*
    * md 打开时是空的：把默认视图从预览切到编辑（效果体在下面 base 定义之后，
@@ -235,7 +264,11 @@ export default function LocalDoc({
   // 外部 md 走 GFM 严格语义（软换行不折行）：徽章这类「一行一个」的写法在预览里
   // 要像 GitHub 那样并排流开，而不是被 <br> 摞成一列（见 lib/markdown 的 renderNoteGfm）
   const html = useMemo(() => {
-    if (!previewable || !path.toLowerCase().endsWith('.md')) return ''
+    if (!previewable) return ''
+    if (/\.(typ|typst)$/i.test(path)) {
+      return renderTypst(text)
+    }
+    if (!path.toLowerCase().endsWith('.md')) return ''
     const { masked, tokens } = maskChipTokens(text)
     return restoreChipTokens(renderNoteGfm(masked), tokens)
   }, [text, previewable, path])
@@ -278,14 +311,6 @@ export default function LocalDoc({
     onError: onToast,
     onCopied: () => onToast?.(t('已复制为 Markdown')),
   })
-
-  // 预览模式只统计可视文字
-  const [wordCount, setWordCount] = useState(() => countVisibleWordsFromHtml(html))
-  useLayoutEffect(() => {
-    if (bodyRef.current) {
-      setWordCount(countVisibleWords(bodyRef.current, html))
-    }
-  }, [html])
 
   // 监听定位请求（在预览视图中平滑滚动到对应段落）
   useEffect(() => {
@@ -330,9 +355,40 @@ export default function LocalDoc({
   const scrollEdges = useScrollEdges(scrollRef)
   const mask = fadeMask(scrollEdges)
 
+  const editorContainerRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    if (view === 'source') {
+      const tryFocus = () => {
+        const cm = editorContainerRef.current?.querySelector<HTMLElement>('.cm-content')
+        if (cm && document.activeElement !== cm) {
+          cm.focus()
+          return true
+        }
+        return false
+      }
+      if (!tryFocus()) {
+        const id1 = requestAnimationFrame(() => {
+          if (!tryFocus()) setTimeout(tryFocus, 60)
+        })
+        return () => cancelAnimationFrame(id1)
+      }
+    }
+  }, [view])
+
   // PDF 文件：直接交由专用 PdfDocView 渲染（内含自己的独立加载态、分页与高清矢量渲染）
   if (isPdfFile(path)) {
-    return <PdfDocView path={path} scale={scale} />
+    return (
+      <PdfDocView
+        path={path}
+        scale={scale}
+        onToast={onToast}
+        onCreateNode={onPdfCreateNode}
+        fileNodeId={fileNodeId}
+        nodeAnnotations={nodeAnnotations}
+        nodeOcrCache={nodeOcrCache}
+        onUpdateNode={onPdfUpdateNode}
+      />
+    )
   }
 
   if (loading) {
@@ -394,7 +450,12 @@ export default function LocalDoc({
     )
   }
 
-  if (view === 'source' || !previewable) {
+  /*
+   * 编辑体与阅读体**都常驻**（合并页面后的模式切换只翻 hidden，不重建）：
+   * CodeMirror 与分栏预览的开合比例、阅读态的滚动位置与大纲都原样保留。
+   * 不能预览的文件（txt 之类）没有「阅读」可言，只有编辑体。
+   */
+  if (!previewable) {
     return (
       <SourceEditor
         value={text}
@@ -402,77 +463,111 @@ export default function LocalDoc({
         state={state}
         error={saveError ?? error}
         label={path}
+        historyKey={'local:' + path}
         scale={editorScale ?? scale}
         ext={extOf(path)}
         // 「定位源码」放下的一次性请求：挂载时按这个身份取走并选中（见 lib/docReveal）
         revealKey={localRevealKey(path)}
+        onCloseTab={onCloseTab}
+        onCloseOtherTabs={onCloseOtherTabs}
+        onNewTab={onNewTab}
       />
     )
   }
 
-  if (isHtml) {
-    // 预览 html 用 iframe + 空 sandbox：剔除脚本与 modulepreload 外链，避免在沙箱 iframe 中触发脚本执行拦截或 CORS 跨域报错
-    const safeHtml = text
-      .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-      .replace(/<link\b[^>]*\brel=["']?(?:modulepreload|preload)["']?[^>]*>/gi, '')
-
-    return (
-      <div className="print-flat flex min-h-0 flex-1 flex-col bg-white">
-        {/*
-          预览 html 用 iframe + 空 sandbox，而不是把内容塞进 DOM：
-          本地 html 里可能有自己的样式与脚本，塞进宿主 DOM 会**污染整个应用的样式**，
-          脚本更不该跑（那是「预览」，不是「运行这个页面」）。
-          空 sandbox 意味着：不给脚本、不给同源、不给表单，只把它当一张会排版的图片看。
-        */}
-        <iframe
-          title={name}
-          sandbox=""
-          srcDoc={safeHtml}
-          className="h-full w-full border-0 bg-white"
-        />
-      </div>
-    )
-  }
+  const safeHtml = isHtml
+    ? // 预览 html 用 iframe + 空 sandbox：剔除脚本与 modulepreload 外链，避免在沙箱 iframe 中触发脚本执行拦截或 CORS 跨域报错
+      text
+        .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
+        .replace(/<link\b[^>]*\brel=["']?(?:modulepreload|preload)["']?[^>]*>/gi, '')
+    : ''
 
   return (
-    <div className="print-flat relative min-h-0 flex-1 flex flex-col bg-card">
-      {/* 字数统计：排在右上角悬浮组的正下方（见 DocFloat 的 DocStatChip） */}
-      <DocStatChip>
-        <span className="tabular-nums">{t('{0} 字', wordCount)}</span>
-      </DocStatChip>
-
-      {/* 两端渐隐的 mask 挂在滚动容器外面一层：两者落在同一层时，滚动合成层与遮罩层
-          套在一起，边缘有抖出一像素缝的先例（理由与笔记正文那边一致，见 note/DocBody） */}
-      <div className="flex min-h-0 flex-1 flex-col" style={{ maskImage: mask, WebkitMaskImage: mask }}>
-        <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
-          {/* 复制同样走源文：预览里选的这一段，进剪贴板的该是它 Markdown 的样子（见 lib/copySource） */}
-          <div
-            ref={bodyRef}
-            className="note-preview moji-node-note doc-measure relative px-7 pt-2.5 pb-6"
-            style={{ '--doc-scale': scale } as CSSProperties}
-            onCopy={(e) => copySelectionAsMarkdown(e, e.currentTarget, text)}
-          >
-            <ZenResizeHandles />
-            <MarkdownView html={html} resolveLocalImage={resolveLocalImage} />
-          </div>
-        </div>
+    <>
+      {/*
+        编辑态：双栏实时预览（分栏的开合、比例与对调都在 LiveSplitPreview 里保活）。
+        藏着时也保持挂载——光标、撤销栈与分栏几何不因切去阅读态而丢。
+      */}
+      <div
+        ref={editorContainerRef}
+        className={view === 'source' ? 'relative flex min-h-0 flex-1 flex-col' : 'hidden'}
+        {...(view !== 'source' ? { hidden: true } : {})}
+      >
+        <LiveSplitPreview value={text} ext={extOf(path)} storageKey={'local:' + path}>
+          <SourceEditor
+            value={text}
+            onChange={edit}
+            state={state}
+            error={saveError ?? error}
+            label={path}
+            historyKey={'local:' + path}
+            scale={editorScale ?? scale}
+            ext={extOf(path)}
+            revealKey={localRevealKey(path)}
+            onCloseTab={onCloseTab}
+            onCloseOtherTabs={onCloseOtherTabs}
+            onNewTab={onNewTab}
+            onSplitView={() => toggleEditorPreview(true, 'local:' + path)}
+          />
+        </LiveSplitPreview>
       </div>
 
-      {/* 正文右键菜单（复制 / 粘贴 / 定位源码）：fixed 定位，挂在预览这一层的外面，
-          免得被滚动容器裁掉（见 note/useDocContextMenu） */}
-      {ctxMenuMounted && (
-        <DocContextMenu
-          menu={ctxMenu}
-          menuRef={ctxMenuRef}
-          closing={ctxMenuClosing}
-          canPaste
-          canReveal={!!onRevealSource}
-          onCopy={ctxCopy}
-          onPaste={ctxPaste}
-          onReveal={ctxReveal}
-          onClose={ctxMenuClose}
-        />
+      {isHtml ? (
+        /*
+          阅读态（html）：iframe + 空 sandbox，而不是把内容塞进 DOM——本地 html 里可能有
+          自己的样式与脚本，塞进宿主 DOM 会污染整个应用的样式，脚本更不该跑。
+          藏着时摘掉 srcDoc（undefined）：逐字编辑不再触发 iframe 反复导航，切回来才装载。
+        */
+        <div
+          className={view !== 'source' ? 'print-flat flex min-h-0 flex-1 flex-col bg-white' : 'hidden'}
+          {...(view === 'source' ? { hidden: true } : {})}
+        >
+          <iframe
+            title={name}
+            sandbox=""
+            srcDoc={view !== 'source' ? safeHtml : undefined}
+            className="h-full w-full border-0 bg-white"
+          />
+        </div>
+      ) : (
+        <div
+          className={view !== 'source' ? 'print-flat relative min-h-0 flex-1 flex flex-col bg-card' : 'hidden'}
+          {...(view === 'source' ? { hidden: true } : {})}
+        >
+          {/* 两端渐隐的 mask 挂在滚动容器外面一层：两者落在同一层时，滚动合成层与遮罩层
+              套在一起，边缘有抖出一像素缝的先例（理由与笔记正文那边一致，见 note/DocBody） */}
+          <div className="flex min-h-0 flex-1 flex-col" style={{ maskImage: mask, WebkitMaskImage: mask }}>
+            <div ref={scrollRef} className="doc-reader-scroll min-h-0 flex-1 overflow-y-auto overflow-x-auto">
+              {/* 复制同样走源文：预览里选的这一段，进剪贴板的该是它 Markdown 的样子（见 lib/copySource） */}
+              <div
+                ref={bodyRef}
+                className="note-preview moji-node-note doc-measure doc-reader relative px-7 pt-2.5 pb-6"
+                style={{ '--doc-scale': scale } as CSSProperties}
+                onCopy={(e) => copySelectionAsMarkdown(e, e.currentTarget, text)}
+              >
+                <ZenResizeHandles />
+                <MarkdownView html={html} resolveLocalImage={resolveLocalImage} />
+              </div>
+            </div>
+          </div>
+
+          {/* 正文右键菜单（复制 / 粘贴 / 定位源码）：fixed 定位，挂在预览这一层的外面，
+              免得被滚动容器裁掉（见 note/useDocContextMenu） */}
+          {ctxMenuMounted && (
+            <DocContextMenu
+              menu={ctxMenu}
+              menuRef={ctxMenuRef}
+              closing={ctxMenuClosing}
+              canPaste
+              canReveal={!!onRevealSource}
+              onCopy={ctxCopy}
+              onPaste={ctxPaste}
+              onReveal={ctxReveal}
+              onClose={ctxMenuClose}
+            />
+          )}
+        </div>
       )}
-    </div>
+    </>
   )
 }

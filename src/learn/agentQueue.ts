@@ -8,31 +8,29 @@
  *
  * 为什么不让消息直接挤进正在跑的那一轮：一轮 Agent 是一次完整的模型循环，用户消息是
  * 它的输入之一，半路改输入会让这一轮实发的结构（system / messages / tools 的前缀）
- * 整段作废——前缀缓存与门禁都建在「一轮之内上下文不变」这条规矩上（见 agent/prefixGate）。
+ * 整段作废——前缀缓存建在「一轮之内上下文不变」这条规矩上。
  * 排到下一轮再进上下文，两边的账都干净。
  *
  * 队列**只在内存里**：条目里带着没落盘的附件（File 原件），关掉应用就没有了——
  * 这与输入框草稿的待遇一致（草稿也不落盘）。真要落盘，落下的也只是半条消息。
  */
 
-import type { PendingFile, PendingImage } from '../agent/types'
+import type { ChannelStamp, PendingFile, PendingImage } from '../agent/types'
 import type { AgentRunTarget } from './agent/sandboxOps'
 
 export interface QueuedMessage {
   id: string
-  /** 这一段对话（也是它在队列表里的键）：派发时按它找路（导师轮 / 自由聊天） */
+  /** 这一段对话（也是它在队列表里的键）：派发时按它找目标/节点 */
   conversationId: string
   /** 发出去的那一刻作为 user 消息进上下文（与直接发送逐字相同） */
   text: string
   /** 还没转存的图片附件；附件生命周期随条目走（见 releaseQueued） */
   images: PendingImage[]
   files: PendingFile[]
-  /**
-   * 落到哪个目标上（导师轮）。自由聊天没有目标（它不在任何目标下），
-   * 靠 free 认——两条路的派发方式不同（见 useAgent 的 dispatchQueued）。
-   */
+  /** 落到哪个目标上（导师轮） */
   target?: AgentRunTarget
-  free?: boolean
+  /** 这条消息的来源通道（排进队列时先记下来，派发时还原成 user 消息的来源戳） */
+  channel?: ChannelStamp
   /** 排进来的时刻（列表按它排序就是按发出来的先后，同时也是排查用的时间戳） */
   at: number
 }

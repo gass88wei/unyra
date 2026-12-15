@@ -24,14 +24,43 @@ import type {
   StorageRootResult,
   UpdateChannel,
   UpdateState,
-  VoiceDownloadResult,
-  VoiceModelStatus,
-  VoiceTranscribeRequest,
-  VoiceTranscribeResult,
   ScreenCaptureResult,
   ImageSavePayload,
   ProjectFsResult,
+  McpCallResult,
+  CapsCacheGetResult,
+  CapsCacheSetResult,
+  CapsFilesCreateRequest,
+  CapsFilesCreateResult,
+  CapsFilesDeleteRequest,
+  CapsFilesDeleteResult,
+  CapsFilesListRequest,
+  CapsFilesListResult,
+  CapsFilesRetrieveRequest,
+  CapsFilesRetrieveResult,
+  CapsOcrRequest,
+  CapsOcrResult,
+  CapsSttRequest,
+  CapsSttResult,
+  CapsTtsRequest,
+  CapsTtsResult,
+  CapsPaddleDownloadResult,
+  CapsPaddleModelStatus,
+  CapsPaddlePickResult,
+  CapsPaddleProgress,
+  CapsPaddleServiceResult,
+  DesignPreviewStatus,
+  PluginCreateResult,
+  PluginEnvironmentResult,
+  PluginScriptRunResult,
+  PluginDeleteResult,
+  PluginInstallResult,
+  PluginWebViewCookiesResult,
+  PluginWriteTypesResult,
 } from '../../shared/ipc'
+import { PADDLE_OCR_TOTAL_BYTES } from '../../shared/paddleOcr'
+
+import { t } from '../i18n'
 
 // 本地微服务的基础地址（同一主机端口，或跨端口开发调试时指定）
 const getApiBase = (): string => {
@@ -145,6 +174,7 @@ export function createWebNativeBridge(): NativeBridge {
       readMedia: (p: string) => apiFetch('/api/storage/readImage', { method: 'POST', body: JSON.stringify({ rel: p }) }),
       write: (p: string, content: string) => apiFetch('/api/base/files/write', { method: 'POST', body: JSON.stringify({ path: p, content }) }),
       reveal: () => Promise.resolve({ ok: true }),
+      ensureVimConfig: () => Promise.resolve({ ok: true, path: '/tmp/.vimrc', created: true }),
       pick: () => Promise.resolve({ ok: false, canceled: true }),
       pickAttach: () => Promise.resolve({ ok: false, canceled: true }),
       readAttach: (p: string) => apiFetch('/api/base/files/read', { method: 'POST', body: JSON.stringify({ path: p }) }),
@@ -186,90 +216,87 @@ export function createWebNativeBridge(): NativeBridge {
       },
     },
 
-    mcp: {
-      discover: (server) => apiFetch('/api/mcp/discover', { method: 'POST', body: JSON.stringify({ server }) }),
-      call: (server, tool, args) => apiFetch('/api/mcp/call', { method: 'POST', body: JSON.stringify({ server, tool, args }) }),
-      stop: (serverId?: string) => apiFetch('/api/mcp/stop', { method: 'POST', body: JSON.stringify({ serverId }) }),
-    },
-
     plugins: {
       list: () => Promise.resolve({ ok: true, dir: '', entries: [] }),
       read: () => Promise.resolve({ ok: false, error: 'WebUI 模式暂不支持本地外部插件' }),
+      dataRead: () => Promise.resolve({ ok: true, values: [] }),
+      dataAppend: () => Promise.resolve({ ok: false, error: '插件数据仅桌面端可用' }),
+      dataReplace: () => Promise.resolve({ ok: false, error: '插件数据仅桌面端可用' }),
+      kvGet: () => Promise.resolve({ ok: false, error: '插件 KV 仅桌面端可用' }),
+      kvSet: () => Promise.resolve({ ok: false, error: '插件 KV 仅桌面端可用' }),
+      kvDelete: () => Promise.resolve({ ok: false, error: '插件 KV 仅桌面端可用' }),
+      kvKeys: () => Promise.resolve({ ok: false, error: '插件 KV 仅桌面端可用' }),
+      http: () => Promise.resolve({ ok: false, error: '插件网络请求仅桌面端可用' }),
+      filesHome: () => Promise.resolve({ ok: false, error: '插件文件仅桌面端可用' }),
+      filesList: () => Promise.resolve({ ok: false, error: '插件文件仅桌面端可用' }),
+      filesRead: () => Promise.resolve({ ok: false, error: '插件文件仅桌面端可用' }),
+      filesWrite: () => Promise.resolve({ ok: false, error: '插件文件仅桌面端可用' }),
+      filesMkdir: () => Promise.resolve({ ok: false, error: '插件文件仅桌面端可用' }),
+      filesRemove: () => Promise.resolve({ ok: false, error: '插件文件仅桌面端可用' }),
+      filesPick: () => Promise.resolve({ ok: false, error: '插件文件选择仅桌面端可用' }),
+      filesHandleRead: () => Promise.resolve({ ok: false, error: '插件文件选择仅桌面端可用' }),
+      filesHandleWrite: () => Promise.resolve({ ok: false, error: '插件文件选择仅桌面端可用' }),
+      filesHandleStat: () => Promise.resolve({ ok: false, error: '插件文件选择仅桌面端可用' }),
+      filesHandleRelease: () => Promise.resolve({ ok: false, error: '插件文件选择仅桌面端可用' }),
+      clipboardWrite: () => Promise.resolve({ ok: false, error: '插件剪贴板仅桌面端可用' }),
       setEnabled: () => Promise.resolve({ ok: true }),
       reveal: () => Promise.resolve({ ok: true }),
-      toggles: () => Promise.resolve({ ok: true, toggles: {} }),
-      setToggle: () => Promise.resolve({ ok: true }),
-      // 插件配置只存在于桌面端（safeStorage 在主进程）
-      settingsGet: () => Promise.resolve({ ok: false, error: '插件配置仅桌面端可用' }),
-      settingsSet: () => Promise.resolve({ ok: false, error: '插件配置仅桌面端可用' }),
+      create: (): Promise<PluginCreateResult> => Promise.resolve({ ok: false, error: 'WebUI 模式暂不支持创建本地插件' }),
+      writeTypes: (): Promise<PluginWriteTypesResult> =>
+        Promise.resolve({ ok: false, error: 'WebUI 模式暂不支持写入插件类型声明' }),
+      detail: (): Promise<PluginEnvironmentResult> =>
+        Promise.resolve({ ok: false, error: 'WebUI 模式暂不支持插件环境探测' }),
+      runScript: (): Promise<PluginScriptRunResult> =>
+        Promise.resolve({ ok: false, code: -1, output: '', error: 'WebUI 模式暂不支持执行插件脚本' }),
+      installDeps: (): Promise<PluginScriptRunResult> =>
+        Promise.resolve({ ok: false, code: -1, output: '', error: 'WebUI 模式暂不支持安装插件依赖' }),
+      installUxt: (): Promise<PluginInstallResult> =>
+        Promise.resolve({ ok: false, error: 'WebUI 模式暂不支持导入 .uxt 插件包' }),
+      delete: (): Promise<PluginDeleteResult> =>
+        Promise.resolve({ ok: false, error: 'WebUI 模式暂不支持删除本地插件' }),
+      webviewCookies: (): Promise<PluginWebViewCookiesResult> =>
+        Promise.resolve({ ok: false, error: '插件网页登录态仅桌面端可用' }),
     },
 
-    runner: {
-      artifacts: () => Promise.resolve({ ok: true, items: {}, silent: {} }),
-      putArtifact: () => Promise.resolve({ ok: true }),
-      putSilent: () => Promise.resolve({ ok: true }),
-      clearArtifacts: () => Promise.resolve({ ok: true }),
-      fetch: (url, init) => apiFetch('/api/web/fetch', { method: 'POST', body: JSON.stringify({ url, ...init }) }),
-    },
-
-    voice: {
-      modelStatus: () => apiFetch<VoiceModelStatus>('/api/voice/status'),
-      downloadModel: () => apiFetch<VoiceDownloadResult>('/api/voice/download', { method: 'POST' }),
-      cancelDownload: () => Promise.resolve(true),
-      chooseModel: () => Promise.resolve({ ok: false, canceled: true }),
-      removeModel: () => apiFetch('/api/voice/remove', { method: 'POST' }),
-      transcribe: (req: VoiceTranscribeRequest) =>
-        apiFetch<VoiceTranscribeResult>('/api/voice/transcribe', {
+    /**
+     * 模型能力（WebUI 模式）：网络调用转发给自托管服务端的 /api/caps/*（服务端与桌面端
+     * 共用同一套分流逻辑，见 server/routes/capabilities.ts）。samples 数组化过线。
+     */
+    caps: {
+      ocr: (req: CapsOcrRequest) => apiFetch<CapsOcrResult>('/api/caps/ocr', { method: 'POST', body: JSON.stringify(req) }),
+      tts: (req: CapsTtsRequest) => apiFetch<CapsTtsResult>('/api/caps/tts', { method: 'POST', body: JSON.stringify(req) }),
+      stt: (req: CapsSttRequest) =>
+        apiFetch<CapsSttResult>('/api/caps/stt', {
           method: 'POST',
-          body: JSON.stringify({
-            ...req,
-            samples: req.samples ? Array.from(req.samples) : [],
+          body: JSON.stringify({ ...req, samples: req.samples ? Array.from(req.samples) : [] }),
+        }),
+      cacheGet: (key: string) => apiFetch<CapsCacheGetResult>(`/api/caps/cache/${key}`),
+      cacheSet: (key: string, value: unknown) =>
+        apiFetch<CapsCacheSetResult>('/api/caps/cache', { method: 'POST', body: JSON.stringify({ key, value }) }),
+      filesList: (req: CapsFilesListRequest) => apiFetch<CapsFilesListResult>('/api/caps/files/list', { method: 'POST', body: JSON.stringify(req) }),
+      filesCreate: (req: CapsFilesCreateRequest) => apiFetch<CapsFilesCreateResult>('/api/caps/files/create', { method: 'POST', body: JSON.stringify(req) }),
+      filesRetrieve: (req: CapsFilesRetrieveRequest) => apiFetch<CapsFilesRetrieveResult>('/api/caps/files/retrieve', { method: 'POST', body: JSON.stringify(req) }),
+      filesDelete: (req: CapsFilesDeleteRequest) => apiFetch<CapsFilesDeleteResult>('/api/caps/files/delete', { method: 'POST', body: JSON.stringify(req) }),
+      paddle: {
+        pickDir: (): Promise<CapsPaddlePickResult> => Promise.resolve({ canceled: true, dir: null }),
+        status: (dir: string): Promise<CapsPaddleModelStatus> =>
+          Promise.resolve({
+            dir,
+            installed: false,
+            bytes: 0,
+            totalBytes: PADDLE_OCR_TOTAL_BYTES,
+            files: [],
+            runtime: { installed: false },
+            service: { state: 'stopped', baseUrl: '', model: '' },
           }),
-        }),
-      gpuInfo: () => apiFetch('/api/voice/gpuInfo'),
-      revealModel: () => Promise.resolve(true),
-      onModelProgress: () => () => {},
-    },
-
-    ocr: {
-      setActiveModel: () => Promise.resolve(true),
-      modelStatus: () => Promise.resolve({
-        activeModelId: 'pp-ocrv4-mobile',
-        models: [],
-        sources: [],
-        dir: '',
-      }),
-      downloadModel: () => Promise.resolve({ ok: false, error: 'Web 模式暂不支持本地下载模型' }),
-      cancelDownload: () => Promise.resolve(true),
-      chooseModel: () => Promise.resolve({ ok: false, canceled: true }),
-      removeModel: () => Promise.resolve({ ok: true }),
-      revealModel: () => Promise.resolve(false),
-      onModelProgress: () => () => {},
-      recognize: () => Promise.resolve({ ok: false, error: 'Web 模式暂未接入原生 OCR' }),
-      getCache: () => Promise.resolve(null),
-      setCache: () => Promise.resolve(true),
-    },
-
-    tts: {
-      modelStatus: (modelId?: string) =>
-        Promise.resolve({
-          modelId: modelId || 'vits-melo-tts-zh_en',
-          dir: '',
-          path: '',
-          exists: false,
-          bytes: 0,
-          totalBytes: 0,
-          files: [],
-          url: '',
-          sources: [],
-          availableModels: [],
-        }),
-      downloadModel: () => Promise.resolve({ ok: false, error: 'Web 模式暂不支持本地下载模型' }),
-      cancelDownload: () => Promise.resolve(true),
-      removeModel: () => Promise.resolve({ ok: true }),
-      revealModel: () => Promise.resolve(false),
-      synthesize: () => Promise.resolve({ ok: false, error: 'Web 模式暂不支持本地模型推理' }),
-      onModelProgress: () => () => {},
+        download: (): Promise<CapsPaddleDownloadResult> =>
+          Promise.resolve({ ok: false, error: '模型下载只在桌面端可用' }),
+        start: (): Promise<CapsPaddleServiceResult> =>
+          Promise.resolve({ ok: false, error: '本地服务只在桌面端可用' }),
+        stop: (): Promise<CapsPaddleServiceResult> => Promise.resolve({ ok: true }),
+        cancel: (): Promise<boolean> => Promise.resolve(false),
+        onProgress: (_cb: (p: CapsPaddleProgress) => void): (() => void) => () => {},
+      },
     },
 
     update: {
@@ -296,6 +323,7 @@ export function createWebNativeBridge(): NativeBridge {
       capture: () => Promise.resolve({ ok: false, error: 'Web 模式下不支持全屏截图' }),
       logoSource: () => Promise.resolve(''),
       setAppIcon: () => Promise.resolve(true),
+      setTrayUnread: () => Promise.resolve(true),
       notify: async (payload) => {
         if (typeof Notification !== 'undefined') {
           if (Notification.permission === 'granted') {
@@ -340,15 +368,28 @@ export function createWebNativeBridge(): NativeBridge {
       allowClose: () => {},
     },
 
-    // 上下文轨迹窗口是 Electron 独立窗口，Web 模式没有主进程可开窗：全给空实现
-    traceHost: {
-      open: () => Promise.resolve({ ok: false, error: '上下文轨迹窗口仅桌面端可用' }),
-      push: () => {},
-      onClosed: () => () => {},
+    // 开发者控制台同样是 Electron 独立窗口；Web 模式没有主进程日志可读
+    devConsole: {
+      open: () => Promise.resolve({ ok: false, error: t('开发者控制台仅桌面端可用') }),
+      logs: () => Promise.resolve([]),
+      onEntry: () => () => {},
     },
 
-    traceGuest: {
-      onState: () => () => {},
+    designPreview: {
+      status: () => Promise.resolve({
+        running: false,
+        port: 0,
+        url: '',
+        fileCount: 0,
+        error: t('设计预览服务仅桌面端可用'),
+      } satisfies DesignPreviewStatus),
+      ensure: () => Promise.resolve({
+        running: false,
+        port: 0,
+        url: '',
+        fileCount: 0,
+        error: t('设计预览服务仅桌面端可用'),
+      } satisfies DesignPreviewStatus),
     },
 
     notice: {
@@ -379,6 +420,8 @@ export function createWebNativeBridge(): NativeBridge {
       fetch: (url: string) => apiFetch('/api/web/fetch', { method: 'POST', body: JSON.stringify({ url }) }),
       // Web 模式没有主进程的二进制图片通道；see(url) 在这一模式下会拿到这句明确回执
       fetchBinary: async () => ({ ok: false as const, error: 'Web 模式暂不支持抓取网络二进制（图片/PDF），可改用 base64 传入' }),
+      // 后台抓图靠主进程的 CDP 截图（Electron 专属），Web 模式给一句可读的兜底
+      capture: async () => ({ ok: false as const, error: 'Web 模式不支持后台抓图' }),
     },
 
     // 视频学习（实验）在 Web 模式不可用：媒体中转协议只存在于桌面端主进程里
@@ -389,9 +432,17 @@ export function createWebNativeBridge(): NativeBridge {
 
     browser: {
       onOpenTab: () => () => {},
-      onShortcut: () => () => {},
+      setForwardKeys: () => {},
+      onGuestKey: () => () => {},
+      onGuestDoubleMod: () => () => {},
+      onGuestResetKeys: () => () => {},
       onGuestInput: () => () => {},
       onTranslate: () => () => {},
+      onWebSelection: () => () => {},
+      onSelectionChange: () => () => {},
+      onMarkAction: () => () => {},
+      setPluginSelectionItems: () => {},
+      onPageMakeNode: () => () => {},
       fastTranslate: (t) => Promise.resolve({ ok: true, text: t }),
       snapshot: () => Promise.resolve({ elements: [] }),
       point: () => Promise.resolve({ ok: true }),
@@ -432,7 +483,11 @@ export function createWebNativeBridge(): NativeBridge {
       delete: (id) => apiFetch('/api/base/process/delete', { method: 'POST', body: JSON.stringify({ id }) }),
     },
 
-    syncPermissions: (dirs) => apiFetch('/api/base/permissions/sync', { method: 'POST', body: JSON.stringify({ dirs }) }),
+    // MCP 客户端：Web 模式没有主进程可起子进程，明确回不可用（不假装成功）
+    mcp: {
+      call: (req): Promise<McpCallResult> =>
+        Promise.resolve({ ok: false, error: 'Web 模式不支持 MCP（stdio 需要本机主进程）：' + req.config.id }),
+    },
 
     // 项目路径的文件操作（Web 模式走服务端同款端点；服务端没实现时回中性错误）
     projectFs: (req): Promise<ProjectFsResult> =>
@@ -467,7 +522,11 @@ export function createWebNativeBridge(): NativeBridge {
         get: (id) => apiFetch('/api/base/process/get', { method: 'POST', body: JSON.stringify({ id }) }),
         delete: (id) => apiFetch('/api/base/process/delete', { method: 'POST', body: JSON.stringify({ id }) }),
       },
-      syncPermissions: (dirs) => apiFetch('/api/base/permissions/sync', { method: 'POST', body: JSON.stringify({ dirs }) }),
+      // 与顶层 mcp 同一份实现（两处挂法都要齐全，桥的调用方可能走任一处）
+      mcp: {
+        call: (req): Promise<McpCallResult> =>
+          Promise.resolve({ ok: false, error: 'Web 模式不支持 MCP（stdio 需要本机主进程）：' + req.config.id }),
+      },
     },
 
     tools: {

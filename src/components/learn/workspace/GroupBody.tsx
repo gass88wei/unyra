@@ -1,51 +1,62 @@
-import { ExternalLink, Globe, Maximize2, Minimize2 } from 'lucide-react'
+import { ExternalLink, Globe } from 'lucide-react'
+import type { CSSProperties } from 'react'
+import { createPortal } from 'react-dom'
 import type { LearnTab } from '../../../learn/types'
-import { tabTitle, tabKey, isPdfFile } from '../../../learn/tabs'
-import { setFocus, focusTabsInGroup } from '../../../learn/groups'
-import { nodeById, resolveDisplayedConversation } from '../../../learn/graph'
-import { updateFileNode } from '../../../learn/fileNodes'
+import { setFocus, focusTabsInGroup, groupOf, promoteActivityTab } from '../../../learn/groups'
+import { resolveDisplayedConversation, setNoteFormat } from '../../../learn/v4/view'
+import { getNode, getNodeOfKind, getNodesByKind, getParent } from '../../../learn/v4/selectors'
+import { patchNodeDataInStore } from '../../../learn/v4/storeOps'
+import type { NoteFormat } from '../../../learn/noteFormat'
+import { wsRelOfTab } from '../../../learn/workspace'
+import { userAbsPath } from '../../../lib/storage'
 import { getOutlineSlot } from '../../../lib/outline'
-import { nodeRevealKey } from '../../../lib/docReveal'
 import { isWeb } from '../../../lib/native'
 import { openExternalLink } from '../../../lib/externalLink'
 import { CHIP_MIME, parseChipJson } from '../../../lib/chipSyntax'
 import { parseSuperHref, handleSuperLink } from '../../../lib/nodeLink'
-import { globalSummary } from '../../../ai/settings'
-import { saveAgentSettings } from '../../../agent/settings'
 import { t } from '../../../i18n'
-import TabBar from '../TabBar'
 import WebTabLayer, { type WebTab } from '../web/WebTabLayer'
 import VideoTabLayer, { type VideoTab } from '../../video/VideoTabLayer'
 import FindBar from '../FindBar'
 import SuperDocView from '../SuperDocView'
 import DraftDoc from '../DraftDoc'
-import SourceEditor from '../SourceEditor'
 import ExamCopyView from '../ExamCopyView'
+import OutlineGuideView from '../OutlineGuideView'
 import DocFloat from '../DocFloat'
 import { computeRelations } from '../docRelations/computeRelations'
-import PluginDoc from '../../plugins/PluginDoc'
 import SponsorsDoc from '../../sponsor/SponsorsDoc'
-import SettingsPanel from '../../settings/SettingsPanel'
+import VimCheatSheetView from '../vim/VimCheatSheetView'
+import { PluginPage } from '../../plugins/PluginPage'
+import { SettingsTabLayer } from './SettingsTabLayer'
+import { PromptFileView } from '../agent-team/PromptFileView'
+import UserTabPane from '../../user/UserTabPane'
+import TerminalTabPane from '../../terminal/TerminalTabPane'
 import UsagePanel from '../../settings/UsagePanel'
+import ClassroomView from '../classroom/ClassroomView'
+import AgentTeamPage from '../agent-team/AgentTeamPage'
 import { SchedulePage } from '../../schedule/SchedulePage'
 import MindPanel from '../../agent/MindPanel'
-import AgentSettingsPanel from '../../AgentSettingsPanel'
 import { EmptyDoc } from './chrome'
 import { DocPane } from './DocPane'
 import { OutlinePane } from './OutlinePane'
 import { FileTabLayer } from './FileTabLayer'
-import { paneInfo, examCopyOf, conceptKeysOf } from './panes'
+import { EditorTabLayer } from './EditorTabLayer'
+import { paneInfo, examCopyOf, conceptKeysOf, hasDocFloat as hasDocFloatOf, withPaneResident } from './panes'
 import { createVideoTabBridge } from './videoTabBridge'
-import { openSisterDocView } from './sisterView'
-import { ZONE_BOX } from './drag'
-import { SRC_SCROLL_SUFFIX } from './constants'
-
+import { applyNodeAutoCache } from './nodeAutoCache'
+import { returnToAgentPage, openSettingsTab } from './agentSlotTabs'
+import { openUnreadEntry, openTeamPage } from './unreadEntryNavigation'
+import { memoryDocKey } from '../../../lib/memoryMode'
 import type { GroupBodyCtx } from './GroupBodyCtx'
-
-/**
+import { stripAppPages } from './groupTabBar'
+import { AppPageEntries, type AppPageKind } from './AppPageEntries'
+import { effectiveAgentPanePct, setAgentPaneTab } from './agentPane'
+import { PaneStrip } from './PaneStrip'
+import { renderWorkspaceTabBar } from './workspaceTabBar'
+import { AgentProfileTab } from './AgentProfileTab'
 /**
  * 一格正文的完整渲染：页签栏（含收起补间）、页签类型分派、常驻正文/大纲/视频/网页层、
- * 查找条、悬浮组、纯净阅读按钮与拖页签落点高亮。
+ * 查找条、悬浮组与拖页签落点高亮。
  *
  * 从 LearnWorkspace.renderGroup 原样搬入：格内派生在这里现算，宿主能力全部走 ctx。
  */
@@ -58,7 +69,13 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
     set,
     onToast,
     openTab,
-    onRootChanged,
+    users,
+    activeUserId,
+    onSelectUser,
+    onCreateUser,
+    onUpdateUser,
+    onDeleteUser,
+    onSignOut,
     tabOwners,
     shownTabIds,
     residentPanes,
@@ -67,18 +84,12 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
     docView,
     docSource,
     docPending,
-    unsavedIds,
-    tabTrails,
     webMeta,
     patchWebMeta,
     outlineFocus,
     handleOutlineFocusHandled,
-    pure,
-    pureMoving,
-    toggleZen,
-    essayGoalId,
-    setEssayOpen,
-    essayBtnRef,
+    topTabsSlot,
+    agentPane,
     findMode,
     findTick,
     setFindMode,
@@ -96,65 +107,90 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
     docScale,
     editorScale,
     activateTab,
-    reorderTabList,
-    toggleTabPin,
-    onTabDragMove,
-    onTabDrop,
-    tabDrag,
-    tabDocPayload,
-    openChipInGroup,
+    openChipInGroup, makeFileNode, ensureWebNode, patchFileNode,
     openNewFileInPlace,
     pickLocalInPlace,
     openWebInPlace,
     openNewGoalInPlace,
-    openWebTab,
-    openBlankTab,
     commitWebUrl,
     pendingJumpsRef,
-    isTabFavorite,
-    toggleTabFavorite,
     isUrlFavorite,
     toggleUrlFavorite,
     favoriteTitleOf,
     openFavorite,
     blankRecents,
-    openRecent,
+    openRecent, removeRecent,
     scheduleActions,
     scheduleRinging,
     memoryCreate,
     memoryUpdate,
     memoryDelete,
     memoryClearWork,
-    agentSettings,
-    hasKey,
-    debugWin,
-    openContextTrace,
-    workflowRows,
-    runWorkflowRow,
-    removeWorkflowRow,
     requestGenerateDoc,
     getNoteActions,
     agent,
+    agentSlotDeps,
     updateStructure,
     explorerDocs,
     explorerExams,
     canvasChannel,
     runSuperMethod,
     docBox,
-    groupHosts,
-    stripHosts,
     examTabTitle,
   } = ctx
-  const g = paneInfo(store, docs, groupId, examTabTitle)
+  /*
+   * 这一格的**全局激活**页签（group.active）：顶栏那条页签条点亮它、副栏依附它。
+   *
+   * 它必须单独取，不能用下面的 gTab 反推——副栏形态下 gTab 已经被换成副栏那一枚了
+   * （见 paneInfo 的覆盖参数）。把这两件事混在一处，副栏就会自己「依附自己」。
+   */
+  const group = groupOf(docs, groupId)
+  const globalActiveTab = group?.tabs.find((t) => t.id === group.active) ?? null
+  /** 全局激活正停在聊天页：这是「副栏依附在智能体页」的结构性判据 */
+  const splitChatTab = globalActiveTab?.ref.kind === 'agentTeam' ? globalActiveTab : null
+  const isFocused = groupId === docs.focus
+  /*
+   * 副栏右列看哪一枚：**副栏自己的激活**（agentPane.tabId），与这一格的激活页签分离。
+   * 必须在取正文信息之前算出来——下面整条正文分支链（节点、视图、标题、悬浮组、
+   * 网页/终端/视频常驻层）都以 gTab 为轴，换掉这一枚它们就一起跟着走，不用各改一遍。
+   *
+   * 它必须仍在文档区这一格里（页签被关掉时 GroupBodyHost 会收掉副栏，这里是双保险），
+   * 且不能是聊天页自己——否则右列会把左列那份聊天再画一遍。
+   */
+  const paneTabId =
+    agentPane?.open &&
+    agentPane.tabId &&
+    agentPane.tabId !== splitChatTab?.id &&
+    group?.tabs.some((t) => t.id === agentPane.tabId)
+      ? agentPane.tabId
+      : null
+  /**
+   * 副栏形态成立：副栏开、有正文可看、全局激活停在聊天页、且是焦点格（非焦点格不进两列）。
+   *
+   * **它同时是 paneInfo 的覆盖开关**：不在副栏形态时绝不覆盖，正文必须跟着全局激活——
+   * 否则「点了顶栏某一枚页签」的那一帧会先把旧正文整幅画出来，再被收栏那一帧换掉。
+   */
+  const split = Boolean(paneTabId) && isFocused && splitChatTab !== null
+  const g = paneInfo(store, docs, groupId, examTabTitle, split ? paneTabId! : undefined)
   const dg = g
   const gTab = g.tab
   /** 这一格显示的页签 id；回调里用（TS 的收窄穿不进闭包，见下面几处 onChange） */
   const gTabId = gTab?.id ?? ''
   /** 网页页签携带的 URL：闭包里用（TS 的收窄穿不进闭包） */
   const gWebUrl = gTab?.ref.kind === 'web' ? gTab.ref.url : ''
-  const isFocused = groupId === docs.focus
+  /**
+   * 这一格要不要画左侧悬浮工具条（DocFloat，渲染处在下方）。
+   * 同一个条件还决定**正文盒要不要给它让出一条左列**（见正文盒的 pl-[50px]）：
+   * 工具条 absolute 锚在格容器上，对调分栏后无论哪一栏排在最左都得从它后面起排——
+   * 旧做法让位长在编辑栏 gutter 上，对调后按钮叠在预览正文上、编辑栏前还剩一条
+   * 无主的空列（2026-11-14 修复）。判据本身收在 panes 的 hasDocFloat（单一来源）。
+   */
+  const hasDocFloat = hasDocFloatOf(dg)
   const gExam = examCopyOf(store, gTab)
   const panes = residentPanes.filter((p) => p.group === groupId)
+  // 副栏那一枚不在常驻名单里（不是这一格的激活页签，重启后也没有「最近显示」的登记）：
+  // 补进来，否则右列条与工具条都在、正文却是一片空白（见 panes 的 withPaneResident）
+  const panesShown = split ? withPaneResident(groupId, dg, panes) : panes
   /**
    * 这一格**看得见**的页签：公共 + 当前目标，且本目标的排在前面（见 groups/goals）。
    *
@@ -166,7 +202,9 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
     tabOwners,
     activeGoalId,
   )
-  /** 这一格挂着的网页页签：WebTabLayer 常驻层只挂一份，切页签只藏不卸（见下） */
+  /**
+   * 这一格挂着的网页页签：WebTabLayer 常驻层只挂一份，切页签只藏不卸（见下）。
+   */
   const gWebTabs = gVisibleTabs.filter((x): x is WebTab => x.ref.kind === 'web')
   /** 这一格挂着的视频页签（含创建态）：VideoTabLayer 常驻，切页签只藏不卸（用户定的 keepalive） */
   const gVideoTabs = (g.group?.tabs ?? []).filter((x): x is VideoTab => x.ref.kind === 'video')
@@ -177,9 +215,40 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
     (x): x is LearnTab & { ref: { kind: 'outline'; nodeId: string; goalId?: string } } => x.ref.kind === 'outline',
   )
   /** 这一格挂着的文件页签（本地文件与工作区文件）：keepalive 常驻，切页签只藏不卸，保持编辑器状态与光标 */
+  /** 这一格挂着的终端页签：每个终端独立成为一枚顶层页签，keepalive 常驻保活 */
+  const gTerminalTabs = (g.group?.tabs ?? []).filter((t) => t.ref.kind === 'terminal')
+  /** 这一格挂着的智能体团队页签（按当前目标过滤后 keepalive 常驻保活，切走只藏不卸） */
+  const gAgentTeamTabs = gVisibleTabs.filter((t) => t.ref.kind === 'agentTeam')
   const gFileTabs = (g.group?.tabs ?? []).filter((x) => x.ref.kind === 'local' || x.ref.kind === 'ws')
+  /** 这一格挂着的教学文档 / 笔记 / 超级文档页签：编辑态常驻层（EditorTabLayer）照此挂起 */
+  const gEditorTabs = (g.group?.tabs ?? []).filter(
+    (x) => x.ref.kind === 'teach' || x.ref.kind === 'note' || x.ref.kind === 'super',
+  )
+  /** 当前格处于**编辑态**的那枚页签（view 是 source 才有）；阅读态走 DocPane 的 paneActive */
+  const gSourceTabId = gTab && dg.view === 'source' ? gTab.id : null
+  /**
+   * 当前页签的分栏预览状态键（与 LiveSplitPreview 的 storageKey 同一份口径）：
+   * DocFloat 的分栏按钮与教学文档的「进编辑自动展开」都点名广播，只作用于眼前这一份。
+   */
+  const gPreviewKey = (() => {
+    if (!gTab) return ''
+    if (gTab.ref.kind === 'super') return 'super:' + gTabId
+    if (gTab.ref.kind === 'local') return 'local:' + gTab.ref.path
+    if (gTab.ref.kind === 'ws') {
+      const rel = wsRelOfTab(store, gTab.ref)
+      return rel ? 'local:' + userAbsPath(rel) : ''
+    }
+    return 'note:' + gTabId
+  })()
   const gNodeId = dg.node?.id ?? (gTab?.ref && 'nodeId' in gTab.ref ? (gTab.ref as { nodeId: string }).nodeId : undefined)
   const relations = gNodeId ? computeRelations(store, gNodeId, gTab?.ref) : undefined
+
+  /**
+   * 栏上画哪几批：**设置与智能体被分离出去**（它们走顶栏两颗常驻入口，见 chrome 的
+   * TopbarPageEntries）。顶栏形态与副栏形态用的是同一批、同一个组件（见 groupTabBar），
+   * 只是落点与「点亮哪一枚」不同。
+   */
+  const strip = stripAppPages(gVisibleTabs)
 
   /** 这一格的正文层：切页签的过场、查找条与数据属性都挂在它身上 */
   const boxProps = {
@@ -187,13 +256,80 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
     // 焦点格的额外标记：ui.scroll / ui.dom / 导出抓图都只认它（见 lib/docDom）
     'data-doc-area-focus': isFocused ? '' : undefined,
   }
+  /*
+   * 副栏形态（见 workspace/agentPane）：
+   *
+   * 用户口径（2026-12-02 更正版）：副栏是**智能体页面里长出来的一栏**，不是文档区的
+   * 第二种排布，也不是页签栏的另一种形态——
+   *
+   * - 它依附在智能体页：这一格的激活页签必须是聊天页，聊天占左列；全局激活一旦离开
+   *   智能体页（用户点了顶栏任一页签），副栏连同右列一起消失（收口在 GroupBodyHost）；
+   * - 右列是「**副栏自己的页签条**（水平，贴在右列顶部）+ 该页签正文」，这条页签条
+   *   点亮的是**副栏自己的激活**（agentPane.tabId），与全局激活分离——全局激活此刻
+   *   还停在聊天页；
+   * - 设置与智能体这两页不在这条栏里（它们走顶栏两颗入口，见 stripAppPages）。
+   *
+   * 所以这里只改布局，不搬 DOM：聊天页的保活层（gAgentTeamTabs 那一堆绝对定位层）
+   * 与正文相关的每一层仍在同一个父级下，靠 data-doc-split 的几何规则分到两列
+   * （见 styles/workspace.css）。换父会让 CodeMirror / 网页 guest / 终端进程全部重挂。
+   */
+  /** 左列宽 = 100% - 副栏占比；拖动中读实时值（见 agentPane 的 effectiveAgentPanePct） */
+  const paneLeftPct = 100 - effectiveAgentPanePct()
+  const paneVars = split ? ({ '--moji-pane-left': `${paneLeftPct}%` } as CSSProperties) : undefined
+  /*
+   * **全应用只有这一条页签栏**（用户 2026-12-02）：顶栏形态把它 portal 到顶栏中段，
+   * 副栏形态整条搬进副栏顶部（见下面 PaneStrip），不存在两条同时画着。
+   *
+   * 点亮哪一枚、点某枚时改哪一份激活，两种形态不同：
+   * - 顶栏形态：点亮全局激活；点某枚 = 全局激活。
+   * - 副栏形态：点亮副栏自己的激活；点某枚只换右列正文，全局激活仍停在聊天页。
+   *
+   * 栏首那两颗应用页（设置 / 智能体）**不属于这条栏**：它们常驻顶栏，不随栏搬家
+   * （见下面 appEntriesNode）。所以它们的点亮只看全局激活——副栏形态下全局激活
+   * 仍是智能体页，智能体那颗照样亮着，这才是「我现在在哪一页」。
+   */
+  const appActiveKind: AppPageKind | null =
+    globalActiveTab?.ref.kind === 'settings'
+      ? 'settings'
+      : globalActiveTab?.ref.kind === 'agentTeam'
+        ? 'agentTeam'
+        : null
+  const tabBarTarget = isFocused ? topTabsSlot : null
+  // 栏首两颗按钮（形态切换 / 收起副栏）与「点亮哪一枚」都在这一处算，见 workspaceTabBar
+  const tabBarNode = renderWorkspaceTabBar(ctx, {
+    strip,
+    paneTabId,
+    split,
+    isFocused,
+    globalActiveId: globalActiveTab?.id ?? null,
+    setAgentPaneTab,
+    activateTab,
+  })
+  /** 两颗应用页入口：与页签同款外观，但**钉在顶栏、排在页签栏前面**，不跟栏走 */
+  const appEntriesNode = (
+    <AppPageEntries
+      active={appActiveKind}
+      unread={ctx.agentUnread}
+      showUnread={appActiveKind !== 'agentTeam'}
+      // 副栏形态下顶栏只剩这两颗，后面没有文档页签可分隔
+      divider={!split}
+      // 智能体页是「对着某个目标聊」：没打开目标就没有这一页，入口也不画
+      hasGoal={Boolean(activeGoalId)}
+      // 设置是全局页：开了就该把副栏顶掉（切走即关）；顶栏这颗齿轮永远先落「常规」
+      onOpenSettings={() => openSettingsTab(openTab)}
+      onOpenAgentTeam={() => openTeamPage({ tabs: group?.tabs, activeGoalId, activateTab, openTab })}
+      onOpenUnread={(entry) =>
+        openUnreadEntry(entry, {
+          tabs: group?.tabs, activeGoalId, activateTab, openTab,
+          selectConversationIn: agentSlotDeps.selectConversationIn,
+        })
+      }
+    />
+  )
+
   return (
     <div
       key={groupId}
-      ref={(el) => {
-        if (el) groupHosts.current.set(groupId, el)
-        else groupHosts.current.delete(groupId)
-      }}
       /*
        * 指针落在哪一格，焦点就挪到哪一格：ui.dom、Ctrl+S、导出、下一页签都跟着焦点走。
        * 挂在**捕获之外的这一层**（冒泡到这里时正文自己那套处理已经跑完），只改状态、不拦事件。
@@ -210,94 +346,69 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-paper"
     >
       {/*
-        页签栏：纯净阅读时整条收起。
-
-        手法是「格子高度闭合 + 整条向上滑出去」两件事同时做：
-        - 高度交给 grid-template-rows 的 1fr → 0fr 补间（Chrome 107 起可补间），
-          这样不必去量页签栏此刻多高——它是随页签内容变的；
-        - 内容自己 translateY(-100%) 从顶边滑出去，于是看着是「收上去」而不是「被压扁」。
-
-        裁溢出（用的是 overflow-clip，理由见下）**只在收起与补间期间**加：平时必须放开，
-        页签顶上那颗棱形（见 TabBar 的 measureMark）是探出栏外的，裁了就没了。
-        棱形在补间里确实会被裁掉——它本来就在最上沿，是第一个滑出去的，看不见也不突兀。
+        顶栏中段的落点，**全应用只有这一条页签栏**（见 tabBarNode）：
+        - 顶栏形态：应用入口 + 页签栏一起落进顶栏中段（入口在左、栏在右）；
+        - 副栏形态：页签栏整条搬进副栏顶部（见下面 PaneStrip），顶栏中段**只留那两颗
+          应用入口**——它们不跟着栏跑（用户 2026-12-02）；
+        - 没有顶栏槽（非焦点格 / 早期首帧）：画在格内自己头上，同样是入口在前、栏在后。
       */}
-      <div
-        className={
-          'grid shrink-0 grid-cols-[minmax(0,1fr)] transition-[grid-template-rows] duration-300 ease-out ' +
-          (pure ? 'grid-rows-[0fr]' : 'grid-rows-[1fr]')
-        }
-      >
-        {/*
-          列轨必须锁成 minmax(0,1fr)：不写列模板时隐式轨道按内容的 max-content 取宽，
-          而页签是 shrink-0 的——页签一多轨道就把整条 grid 撑得比文档列更宽，
-          页签条的 overflow-x-auto 永远等不到触发的机会，页签直接画进隔壁导师栏。
-          锁住之后轨道宽 = 文档列宽，页签超了才真正「溢出」，滚动接管。
-
-          裁溢出用 overflow-clip 而不是 hidden：hidden 会生成一个滚动容器，
-          里面那些页签按钮一旦被 Tab 聚焦，这一格就会被滚走（同 NoteDialog 的取舍）。
-        */}
-        <div className={'min-h-0 ' + (pure || pureMoving ? 'overflow-clip' : '')}>
-          {/*
-            invisible 与位移一起走：滑出去之后整条栏还在 DOM 里（页签、关闭键都在），
-            不加它，Tab 键还会一个个跳进那些看不见的按钮里。
-            visibility 参与补间是「到末尾才真的切过去」，所以它是等滑完了才失效的
-            （与右侧栏收起时的做法一致，见 SplitRow）。
-          */}
-          <div
-            className={
-              'transition-[transform,visibility] duration-300 ease-out ' +
-              (pure ? '-translate-y-full invisible' : '')
-            }
-          >
-            <TabBar
-              tabs={gVisibleTabs}
-              paneTotal={g.group?.tabs.length}
-              activeId={g.group?.active ?? null}
-              titleOf={(ref) =>
-                tabTitle(ref, (id) => nodeById(store, id)?.title, examTabTitle, (vid) => store.videoNodes?.find((vn) => vn.id === vid)?.title ?? store.videos?.find((v) => v.id === vid)?.title)
-              }
-              trailOf={(ref) => tabTrails[tabKey(ref)] ?? ''}
-              onActivate={activateTab}
-              onClose={(id, mode, opts) => closeTab(groupId, id, mode, opts)}
-              onReorder={(ids) => reorderTabList(groupId, ids)}
-              unsaved={unsavedIds}
-              onDragMove={onTabDragMove}
-              onStripHost={(el) => {
-                if (el) stripHosts.current.set(groupId, el)
-                else stripHosts.current.delete(groupId)
-              }}
-              // 上层只认坐标（它知道别的格在哪），TabBar 交出落点那一刻的指针位置
-              onDrop={(tabId, _ids, x, y, commit) => onTabDrop(tabId, x, y, commit)}
-              // 页签拖进对话输入框时交给它的那份信息（路径信息在这里算，TabBar 不认得 store）
-              docPayloadOf={tabDocPayload}
-              // web 页签的活标题/站点图标（加载完才有，见 WebTabMeta）
-              webMetaOf={(tab) => (tab.ref.kind === 'web' ? webMeta[tab.id] : undefined)}
-              // 右键菜单的收藏/取消收藏（见 learn/favorites）
-              favoriteOf={isTabFavorite}
-              onToggleFavorite={toggleTabFavorite}
-              onTogglePin={(tab) => toggleTabPin(groupId, tab)}
-              // 资源管理器/外部拖进来的引用落在这一格的页签栏上：还原成页签开在这一格里
-              onDropChip={openChipInGroup(groupId)}
-              focused={isFocused}
-              // 栏上空白处的右键菜单要开新网页页签（见 TabBar 的 BarMenu）；WebUI 模式下不提供
-              onOpenWebTab={isWeb() ? undefined : () => openWebTab('')}
-              // 「新页签」就长在最后一枚页签后面（原先在顶栏，见 TabBar 的 onNewTab）
-              onNewTab={() => openBlankTab()}
-              store={store}
-            />
+      {tabBarTarget ? (
+        split ? (
+          createPortal(appEntriesNode, tabBarTarget)
+        ) : (
+          createPortal(
+            <>
+              {appEntriesNode}
+              {tabBarNode}
+            </>,
+            tabBarTarget,
+          )
+        )
+      ) : (
+        <div className="grid shrink-0 grid-cols-[minmax(0,1fr)] grid-rows-[1fr]">
+          <div className="min-h-0">
+            <div>{split ? appEntriesNode : <>{appEntriesNode}{tabBarNode}</>}</div>
           </div>
         </div>
-      </div>
+      )}
 
       {/*
-        文档内容 + 右上角悬浮组。悬浮组是绝对定位的，所以这一层必须 relative，
-        并且它是**唯一**能被悬浮组盖住的地方——它不会跑到页签栏或对话栏上去。
+        文档内容 + 左侧工具条 + 右上角悬浮组。悬浮组是绝对定位的，所以这一层必须
+        relative，并且它是**唯一**能被悬浮组盖住的地方——它不会跑到页签栏或对话栏上去。
+
+        副栏形态下这一层同时是两列的坐标原点（data-doc-split）：子元素按
+        styles/workspace.css 里那几条几何规则分到左右两列，DOM 结构一动不动。
       */}
-      <div className="relative flex min-h-0 flex-1 flex-col">
-          <div
+      <div
+        data-doc-split={split ? '' : undefined}
+        style={paneVars}
+        className={'relative flex min-h-0 flex-1 bg-card ' + (split ? 'flex-row' : 'flex-col')}
+      >
+        <div
             ref={isFocused ? docBox : undefined}
             {...boxProps}
-            className="flex h-full min-h-0 flex-1 flex-col overflow-hidden"
+            /*
+             * 副栏形态下正文盒整体落进右列、并让开顶部那条页签条（见 workspace.css 的
+             * [data-doc-right-flex]）：它是 flex 子项不是绝对定位层，所以用外边距推，
+             * 而不是 left。
+             */
+            data-doc-right-flex=""
+            className={
+              'flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden' +
+              /*
+               * 左侧工具条（DocFloat）的让位就挂在这里：正文盒整体从工具条后面起排。
+               * 让位是「列」不是某个栏的内边距——分栏对调后最左那栏（编辑或预览）
+               * 都在它后面，按钮永远不会叠上正文，也不会剩一条无主的空列
+               * （画不画工具条与让不让位共用 hasDocFloat 一个条件，不会分家）。
+               */
+              (hasDocFloat ? ' pl-[50px]' : '')
+            }
+            onPointerDownCapture={() => {
+              const tab = gTab
+              if (!tab?.activity) return
+              const latest = getLatest()
+              set({ ...latest, docArea: promoteActivityTab(latest.docArea, tab.id) })
+            }}
             onDragOver={(e) => {
             // 整个正文区都是 chip 的落点：资源管理器 / 收藏里拖来的引用，拖到这里
             // 直接开成本格的页签（不必再瞄准上面那条窄页签栏）。系统文件拖入
@@ -312,34 +423,6 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
             e.preventDefault()
             const p = parseChipJson(raw)
             if (p) openChipInGroup(groupId)(p)
-          }}
-          onDoubleClick={(e) => {
-            /*
-              快速双击 = 切换纯净阅读（与右上角那颗按钮、F11 同一件事）。
-              双击在文字上本来就是「选一个词」：**命中的是词本身**（指针落在选区矩形里）
-              就不当开关，不然读正文时随手双击一个词就进出了。要靠选区矩形而不是
-              「选区空不空」来判：点在段落空白 / 行边距上时，Chromium 会顺手选中最邻近
-              的词——选区非空，但那个词不在指针底下，这次双击该归开关。
-              点在按钮 / 输入框 / 链接这类可交互的东西上也不算。
-              超级文档是 iframe，guest 里的事件到不了这里，天然不受影响。
-            */
-            const sel = window.getSelection()
-            if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
-              const r = sel.getRangeAt(0).getBoundingClientRect()
-              if (
-                e.clientX >= r.left - 2 &&
-                e.clientX <= r.right + 2 &&
-                e.clientY >= r.top - 2 &&
-                e.clientY <= r.bottom + 2
-              ) {
-                return
-              }
-              // 顺手选中的那个词不是用户要的：清掉，别让切换后还挂着一截蓝
-              sel.removeAllRanges()
-            }
-            const el = e.target as HTMLElement
-            if (el.closest('button, input, textarea, a, iframe, [contenteditable="true"], [role="button"]')) return
-            toggleZen()
           }}
         >
           {gTab?.ref.kind === 'web' ? (
@@ -383,7 +466,7 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
               favoriteTitleOf={favoriteTitleOf}
               onOpenFavorite={openFavorite}
               recents={blankRecents}
-              onOpenRecent={openRecent}
+              onOpenRecent={openRecent} onRemoveRecent={removeRecent}
             />
 
           ) : gTab?.ref.kind === 'schedule' ? (
@@ -410,29 +493,104 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
               播放与已解析的流都留着）。这里只让出位置，别画任何东西。
             */
             null
-          ) : gTab?.ref.kind === 'pluginDoc' ? (
-            /*
-              插件开发文档（设置 → 插件里的入口打开）：契约说明 + 导出 .md。
-              静态内容，没有会话态（见 components/plugins/PluginDoc）。
-            */
-            <PluginDoc />
           ) : gTab?.ref.kind === 'sponsors' ? (
             /*
               赞助者名单与特别鸣谢页签：docs/sponsors.md Markdown 原文渲染。
               静态内容，提供导出与致谢名册（见 components/sponsor/SponsorsDoc）。
             */
             <SponsorsDoc />
-          ) : gTab?.ref.kind === 'settings' ? (
+          ) : gTab?.ref.kind === 'vim' ? (
             /*
-              设置面板：文档区的一枚页签（不再是弹窗）。全局只有这一份（tabKey 恒定），
-              从任何入口打开都是切到它；分页与内容都在面板内部（见 settings/SettingsPanel）。
+              Vim 命令大全页签：全量按键与命令速查（高密度表格，见 vim/VimCheatSheetView）。
             */
-            <SettingsPanel
-              onRootChanged={onRootChanged}
+            <VimCheatSheetView />
+          ) : gTab?.ref.kind === 'user' ? (
+            /*
+              用户中心：多用户切换、创建用户、删除用户、编辑用户画像与退出登录。
+            */
+            <UserTabPane
+              users={users ?? []}
+              activeUserId={activeUserId ?? null}
+              onSelect={onSelectUser ?? (() => {})}
+              onCreate={onCreateUser ?? (() => {})}
+              onUpdate={onUpdateUser ?? (() => {})}
+              onDelete={onDeleteUser ?? (() => {})}
+              onSignOut={onSignOut ?? (() => {})}
               onToast={onToast}
-              scheduleSound={store.schedule?.sound}
-              onScheduleSoundChange={scheduleActions.setSound}
-              onSwitchSection={(sec) => openTab({ kind: sec === 'agent' ? 'agentSettings' : 'settings' })}
+            />
+          ) : gTab?.ref.kind === 'terminal' ? (
+            /*
+              终端控制台：由下方的常驻保活层（keepalive）接管，切页签时仅翻 hidden，
+              不销毁组件与后台子进程。这里让出位置。
+            */
+            null
+          ) : gTab?.ref.kind === 'classroom' ? (
+            /*
+              课堂：16:9 连续播放的教学视频（画面 + 动作 + 字幕 + 导出 MP4）。
+            */
+            <ClassroomView
+              key={gTab.ref.nodeId}
+              classroomId={gTab.ref.nodeId}
+              store={store}
+              onToast={onToast}
+              onUpdateClassroom={(nextEntity) => {
+                const latest = getLatest()
+                const classroomId = gTab.ref.kind === 'classroom' ? gTab.ref.nodeId : ''
+                if (!classroomId) return
+                const r = patchNodeDataInStore(latest, classroomId, 'classroom', {
+                  course: nextEntity.course ?? null,
+                })
+                if (r.ok) set(r.store)
+              }}
+              onOpenTab={(kind, targetId) => {
+                if (kind === 'doc') {
+                  openTab({ kind: 'teach', nodeId: targetId })
+                } else if (kind === 'exam') {
+                  const exam = getNodeOfKind(store, targetId, 'exam')
+                  if (exam) {
+                    openTab({ kind: 'exam', nodeId: exam.id, ...(exam.data.attempts[0] ? { attemptId: exam.data.attempts[0].id } : {}) })
+                  }
+                } else if (kind === 'file') {
+                  const fn = getNodeOfKind(store, targetId, 'file')
+                  if (fn) {
+                    if (fn.data.fileKind === 'web') openTab({ kind: 'web', url: fn.data.url, key: 'fn_' + fn.id, fileNodeId: fn.id })
+                    else openTab({ kind: 'local', path: fn.data.url, title: fn.title })
+                  } else {
+                    openTab({ kind: 'local', path: targetId })
+                  }
+                }
+              }}
+              onGenerateClassroom={canvasChannel?.onGenerateClassroom}
+            />
+          ) : gTab?.ref.kind === 'agentTeam' || gTab?.ref.kind === 'settings' ? (
+            /* 智能体团队 / 设置页：由下方常驻保活层接管，切页签只藏不卸，这里让出位置 */
+            null
+          ) : gTab?.ref.kind === 'pluginPage' ? (
+            /*
+              插件配置页：完全由插件注册的 React 组件渲染（见 components/plugins/PluginPage）。
+              宿主只给容器与错误边界，页签标题来自插件注册时的 title。
+            */
+            <PluginPage pluginId={gTab.ref.pluginId} pageId={gTab.ref.pageId} />
+          ) : gTab?.ref.kind === 'agentProfile' ? (
+            /* 单智能体设置页（它自己是谁、用什么跑；与设置页的「全局智能体」分页两份数据） */
+            <AgentProfileTab ctx={ctx} agentId={gTab.ref.agentId} />
+          ) : gTab?.ref.kind === 'prompt' ? (
+            /* 内置提示词只读页：内容与设置页清单同源，外置文件走普通本地 md 页签 */
+            <PromptFileView
+              agentId={gTab.ref.agentId}
+              layer={gTab.ref.layer}
+              fileId={gTab.ref.fileId}
+              onBack={() =>
+                returnToAgentPage({
+                  groupId,
+                  promptTabId: gTab.id,
+                  agentTabs: gAgentTeamTabs,
+                  activeGoalId,
+                  activateTab,
+                  openTab,
+                  closeTab,
+                })
+              }
             />
           ) : gTab?.ref.kind === 'mind' ? (
             /*
@@ -444,40 +602,12 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
             <MindPanel
               goalId={gTab.ref.goalId}
               goals={store.goals}
-              memory={store.memory ?? { long: [], work: {} }}
+              memory={store.memory ?? { personal: {} }}
               onCreate={memoryCreate}
               onUpdate={memoryUpdate}
               onDelete={memoryDelete}
               onClearWork={memoryClearWork}
               onToast={onToast}
-            />
-          ) : gTab?.ref.kind === 'agentSettings' ? (
-            /*
-              超级导师设置：原先是弹窗，现在是文档区的一枚页签。数据是 agent/settings
-              那一份（与全局设置分开），改动当场生效。
-            */
-            <AgentSettingsPanel
-              settings={agentSettings}
-              hasKey={hasKey}
-              model={globalSummary()}
-              onChange={(next) => {
-                saveAgentSettings(next)
-                onToast(t('超级导师设置已保存'))
-              }}
-              onOpenContextDebugger={() => debugWin.setOpen(true)}
-              onOpenContextTrace={openContextTrace}
-              flowRows={workflowRows}
-              onRunWorkflow={runWorkflowRow}
-              onRemoveWorkflow={removeWorkflowRow}
-              goals={store.goals}
-              memory={store.memory ?? { long: [], work: {} }}
-              activeGoalId={activeGoalId}
-              onMemoryCreate={memoryCreate}
-              onMemoryUpdate={memoryUpdate}
-              onMemoryDelete={memoryDelete}
-              onMemoryClearWork={memoryClearWork}
-              onToast={onToast}
-              onSwitchSection={(sec) => openTab({ kind: sec === 'agent' ? 'agentSettings' : 'settings' })}
             />
           ) : gTab?.ref.kind === 'draft' ? (
             /*
@@ -488,6 +618,7 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
             */
             <DraftDoc
               draft={dg.draft}
+              tabId={gTabId}
               scale={editorScale}
               onDraft={(text) => stageNewFileDraft(gTabId, text)}
               saving={docSaving}
@@ -520,28 +651,23 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
               切去其它页签时仅隐藏保活，切回时零延迟复原相机与状态。这里让出位置。
             */
             null
+          ) : gTab?.ref.kind === 'guide' ? (
+            /*
+              大纲导读页签：一份大纲的「导读」讲解（OutlineDoc/OutlineEntity 的 guide），**只读**。
+              内容从大纲数据现派生（页签没有状态）——「生成大纲导读」工作流写完 guide 的那一刻
+              这里就是成稿；大纲没了或还没写导读时给一句指路。
+            */
+            <OutlineGuideView store={store} outlineId={gTab.ref.nodeId} scale={docScale} />
           ) : gTab?.ref.kind === 'super' && dg.node && dg.superDoc ? (
             /*
-              超级文档：一份完整的可交互 HTML。预览跑在沙箱化的 iframe 里
-              （见 SuperDocView），源码视图直接改 HTML——暂存与 Ctrl+S 与
-              其它文档同一套（保存写回 node.superdocs，见 saveDocNow）。
+              超级文档：一份完整的可交互 HTML，阅读态跑在沙箱化的 iframe 里（见 SuperDocView）。
               key 绑「节点 + 名字」：换一份就重挂，脚本从头执行、状态归零。
+              编辑态不在这里挂——由下方 EditorTabLayer 常驻层渲染（与阅读层只翻 hidden，
+              CodeMirror 不重建）；**阅读态每次进都重挂是它的语义**：脚本从头执行。
             */
-            dg.view === 'source' ? (
-              <SourceEditor
-                key={dg.node.id + ':super:' + gTab.ref.name}
-                value={dg.draft ?? dg.superDoc.html}
-                onChange={(text) => editDocSource(gTabId, text)}
-                state={docSaving ? 'saving' : dg.draft === undefined ? 'saved' : 'dirty'}
-                label={dg.title}
-                scale={editorScale}
-                scrollTop={store.docScroll[gTabId + SRC_SCROLL_SUFFIX]}
-                onScrollTop={(top) => rememberScroll(gTabId + SRC_SCROLL_SUFFIX, top)}
-                ext=".html"
-              />
-            ) : (
+            dg.view === 'source' ? null : (
               <SuperDocView
-                key={dg.node.id + ':super:' + gTab.ref.name}
+                key={dg.node.id + ':super:' + (getNode(store, gTab.ref.nodeId)?.title ?? '')}
                 html={dg.superDoc.html}
                 onMethodCall={runSuperMethod}
                 // 文档里的 moji:super 链接：BRIDGE 拦截后转回来，走上面注册的同一个处理器
@@ -552,28 +678,13 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
               />
             )
           ) : dg.node && dg.source ? (
-            dg.view === 'source' ? (
-              /*
-                源码视图：直接改 Markdown。改动先进**暂存区**（见 learn/drafts），
-                按 Ctrl+S 才写进文档——底栏上的「已保存 / 未保存」读的就是暂存区里
-                有没有这一份，而不是「store 落盘了没有」。
-              */
-              <SourceEditor
-                key={dg.title + ':' + dg.source.kind + ':' + (dg.source.note ?? '')}
-                value={dg.source.content}
-                onChange={(text) => editDocSource(gTabId, text)}
-                state={docSaving ? 'saving' : dg.draft === undefined ? 'saved' : 'dirty'}
-                label={dg.title}
-                scale={editorScale}
-                ext=".md"
-                // 编辑位置与阅读位置各记各的：同一份文档在源码里改到一半、
-                // 切到预览又读到别处，共用一格会互相拽（见 learn/types 的 DocScroll）
-                scrollTop={store.docScroll[gTabId + SRC_SCROLL_SUFFIX]}
-                onScrollTop={(top) => rememberScroll(gTabId + SRC_SCROLL_SUFFIX, top)}
-                // 「定位源码」放下的一次性请求：挂载时按这个身份取走并选中（见 lib/docReveal）
-                revealKey={nodeRevealKey(dg.node.id, dg.source.kind, dg.source.note)}
-              />
-            ) : null /* 预览那一份由下面的常驻列表渲染（见 DocPane） */
+            /*
+              教学文档与笔记：**阅读与编辑都由常驻层渲染**，这里不再按视图分支挂载——
+              阅读态在 DocPane（切页签只藏不卸），编辑态在 EditorTabLayer（切模式、切页签
+              同样只藏不卸，光标与撤销栈原样保留）。同一份文档只有一枚页签，两种模式就是
+              这两层之间翻 hidden（左侧按钮组切换，见 DocFloat）。
+            */
+            null
           ) : (
             <EmptyDoc
               onNewFile={() => openNewFileInPlace(groupId, gTabId)}
@@ -585,7 +696,7 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
               favoriteTitleOf={favoriteTitleOf}
               onOpenFavorite={openFavorite}
               recents={blankRecents}
-              onOpenRecent={openRecent}
+              onOpenRecent={openRecent} onRemoveRecent={removeRecent}
             />
           )}
 
@@ -594,7 +705,7 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
             常驻片按**它所属的那一格**分派（见 residentPanes 的 group）：同一片正文在
             两处渲染会各自建一份 DOM，那就白常驻了。
           */}
-          {panes.map(({ tab, node, source }) => {
+          {panesShown.map(({ tab, node, source }) => {
             const paneActive = tab.id === gTab?.id && dg.view === 'preview'
             const goalConvId = resolveDisplayedConversation(store, node.goalId) ?? null
             const isAgentRunning = !!(goalConvId && agent.runningByConversation[goalConvId])
@@ -616,6 +727,7 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
                   }
                 }}
                 knownConceptKeys={conceptKeysOf(store, node)}
+                goalKnowledge={store.knowledge?.[node.goalId] ?? []}
                 // 大纲句柄槽：每片正文对应自己页签的那一份（见 lib/outline 的 OutlineHandle）
                 outlineSlot={getOutlineSlot(tab.id)}
                 // 读到哪儿了：记在页签 id 上，重启回来接着读（见 lib/docScroll）
@@ -631,17 +743,25 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
             切去其它页签时仅藏不卸，切回时零延迟复原导图相机与选中状态。
           */}
           {gOutlineTabs.map((tab) => {
-            const goal = store.goals.find((g) => g.id === tab.ref.nodeId || g.rootNodeId === tab.ref.nodeId)
-            const oNode = tab.ref.kind === 'outline' ? nodeById(store, tab.ref.nodeId) : null
+            /*
+             * 结构页签的 ref 上就带着 goalId：节点被删、或根文档换锚之后，
+             * 不能再只靠“node 还在 / 它还是 goal.rootNodeId”认出这一页。
+             * 少了这一条，删掉根文档时这里会 `return null`，整块结构页直接消失。
+             */
+            const goalIdHint = tab.ref.kind === 'outline' || tab.ref.kind === 'guide' ? tab.ref.goalId : undefined
+            const goal = store.goals.find(
+              (g) => g.id === goalIdHint || g.id === tab.ref.nodeId || g.rootNodeId === tab.ref.nodeId,
+            )
+            const oNode = tab.ref.kind === 'outline' ? getNode(store, tab.ref.nodeId) : null
             if (!oNode && !goal) return null
-            const isActive = gTab?.id === tab.id
+            const isActive = gTab?.id === tab.id && gTab?.ref.kind !== 'outline' // 结构页已移除：outline 只留作组锚
             return (
               <OutlinePane
                 key={tab.id}
                 tabId={tab.id}
                 active={isActive}
                 store={store}
-                node={oNode ?? undefined}
+                node={oNode as unknown as import('../../../learn/types').KnowledgeNode | undefined}
                 goalId={goal?.id ?? oNode?.goalId ?? ''}
                 onChangeStructure={updateStructure}
                 docs={explorerDocs}
@@ -672,18 +792,40 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
               localTicks={localTicks}
               stageLocalDraft={stageLocalDraft}
               closeTab={closeTab}
+              openTab={openTab}
               setTabView={setTabView}
               getOutlineSlot={getOutlineSlot}
               onToast={onToast}
+              onPdfCreateNode={makeFileNode}
+              onPatchFileNode={patchFileNode}
+            />
+          )}
+
+          {/*
+            教学文档 / 笔记 / 超级文档的编辑态常驻层（keepalive）：页签开着就挂在 DOM 里，
+            处于编辑态的那一份显示，其余（以及处于阅读态的所有份）带着 hidden 保活——
+            切模式、切页签都不重建 CodeMirror。阅读态的常驻在上面 DocPane 那一层。
+          */}
+          {gEditorTabs.length > 0 && (
+            <EditorTabLayer
+              groupId={groupId}
+              tabs={gEditorTabs}
+              activeSourceTabId={gSourceTabId}
+              store={store}
+              editorScale={editorScale}
+              docSaving={docSaving}
+              editDocSource={editDocSource}
+              closeTab={closeTab}
+              openTab={openTab}
+              rememberScroll={rememberScroll}
             />
           )}
         </div>
 
         {/*
-          网页层（见 components/learn/web/WebTabLayer）：常挂在格子里、切去文档时
-          整层藏起来（guest 进程照跑）。z-10 盖过正文，又在拖放高亮（z-30）之下。
+          网页层（WebTabLayer）常挂，切去文档只藏不卸；视频、终端、智能体团队同理。
+          常驻层的 z-10 盖过正文、又在拖放高亮（z-30）之下。
         */}
-        {/* 视频页签常驻层（keepalive）：开着就挂着，切走只藏不卸（见 VideoTabLayer） */}
         {gVideoTabs.length > 0 && (
           <VideoTabLayer
             tabs={gVideoTabs}
@@ -691,10 +833,58 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
             store={store}
             onCommitStore={set}
             videos={store.videos}
-            videoNodes={store.videoNodes}
+            videoNodes={getNodesByKind(store, 'video')}
             {...videoBridge}
           />
         )}
+
+        {/* 终端控制台常驻层（keepalive）：开着就挂在 DOM 中，切走只藏不卸（进程持续流式运行，直到页签或应用关闭） */}
+        {gTerminalTabs.map((t) => {
+          const isCur = gTab?.id === t.id
+          const termRef = t.ref as { kind: 'terminal'; termId?: string; shell?: any; title?: string }
+          const termId = termRef.termId || t.id
+          return (
+            <div
+              key={t.id}
+              data-doc-right=""
+              className={`absolute inset-0 z-10 flex flex-col ${isCur ? '' : 'hidden pointer-events-none'}`}
+            >
+              <TerminalTabPane
+                tabId={t.id}
+                termId={termId}
+                shell={termRef.shell}
+                active={isCur}
+                onToast={onToast}
+              />
+            </div>
+          )
+        })}
+
+        {/* 智能体团队常驻层：切页签只藏不卸；副栏形态下它就是右列左边的聊天列（只让这一格那位显形） */}
+        {gAgentTeamTabs.map((t) => {
+          const isCur = gTab?.id === t.id
+          const isSplitChat = split && t.id === splitChatTab?.id
+          const visible = isCur || isSplitChat
+          return (
+            <div
+              key={t.id}
+              data-doc-left={isSplitChat ? '' : undefined}
+              className={`moji-chat-layer absolute inset-0 z-10 flex flex-col ${visible ? '' : 'hidden pointer-events-none'}`}
+            >
+              <AgentTeamPage active={visible} focused={visible && isFocused} groupId={groupId} goalId={t.ref.kind === 'agentTeam' ? t.ref.goalId : undefined} agentSlotDeps={agentSlotDeps} />
+            </div>
+          )
+        })}
+
+        {/* 设置常驻层（keepalive）：切去文档 / 聊天只藏不卸，左栏分页、草稿与滚动位置都保留 */}
+        <SettingsTabLayer tabs={gVisibleTabs.filter((t) => t.ref.kind === 'settings')} activeId={gTab?.id ?? null} ctx={ctx} />
+
+        {/* 副栏顶部页签条 + 拖宽条（PaneStrip）：点亮的是副栏自己的激活，与全局激活分离。
+            两颗栏首按钮（形态切换 / 收起副栏）都在页签栏里面，见上面的 afterLeading */}
+        {split ? <PaneStrip>{tabBarNode}</PaneStrip> : null}
+
+        {/* 入场扫描线：副栏刚撑开时扫一次就撤（纯装饰，不接事件、不占布局） */}
+        {split ? <div data-doc-pane-sweep="" aria-hidden="true" /> : null}
 
         {!isWeb() && gWebTabs.length > 0 && (
           <WebTabLayer
@@ -707,12 +897,12 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
             // 地址栏的收藏星标（收藏认网址，见 learn/favorites）
             favoriteOf={isUrlFavorite}
             onToggleFavoriteUrl={toggleUrlFavorite}
-            fileNodes={store.fileNodes}
-            onUpdateFileNode={(nodeId, patch) => {
-              const r = updateFileNode(getLatest(), nodeId, patch)
-              if (!('error' in r)) set(r.store)
-            }}
+            fileNodes={getNodesByKind(store, 'file')}
+            webNodes={getNodesByKind(store, 'web')}
+            onAutoCache={(node, patch) => applyNodeAutoCache({ getLatest, set }, node, patch)}
             pendingJumpsRef={pendingJumpsRef}
+            onEnsureNode={ensureWebNode}
+            onActivateTab={activateTab}
           />
         )}
 
@@ -743,56 +933,32 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
           悬浮组（这一格右上角，横向一条，见 components/learn/DocFloat）：左半边是这个
           节点的工具（笔记 / 超级文档 / 学习状态 / 试卷），右半边是这份文档的动作
           （源码 / 预览 / 导出）。一个页签都没有的空格子不画。
-
-          **新建文件页不画**（用户报的：那一条会压住页头右侧的「保存…」按钮）：
-          这一页右上角是它自己的页头，保存按钮就长在那儿；而悬浮组里的东西对它也
-          基本没意义——还没有类型，切不了预览，大纲也不存在。纯净阅读仍可用 F11。
+          画不画的口径收在 hasDocFloat 一个常量里（正文盒的让位也用它，见上）。
         */}
-        {gTab &&
-          gTab.ref.kind !== 'web' &&
-          gTab.ref.kind !== 'settings' &&
-          gTab.ref.kind !== 'usage' &&
-          gTab.ref.kind !== 'schedule' &&
-          gTab.ref.kind !== 'mind' &&
-          gTab.ref.kind !== 'agentSettings' &&
-          gTab.ref.kind !== 'outline' &&
-          gTab.ref.kind !== 'draft' &&
-          // 视频学习页（实验）也不画：大纲/视图切换对播放器没有意义，纯净阅读
-          // 仍可用 F11（用户定的：这一页右上角不要按钮组）
-          gTab.ref.kind !== 'video' &&
-          // 插件文档页同样不画：它是参考手册，不是可编辑文档
-          gTab.ref.kind !== 'pluginDoc' &&
-          // 赞助者名单页同样不画：它是致谢名册
-          gTab.ref.kind !== 'sponsors' &&
-          // PDF 浏览页不画：严格只读，左上角不需要浮动工具栏（纯净阅读仍可用 F11）
-          !(gTab.ref.kind === 'local' && isPdfFile(gTab.ref.path)) &&
-          !(gTab.ref.kind === 'ws' && isPdfFile(gTab.ref.seg)) && (
+        {hasDocFloat && (
           <DocFloat
             /*
+             * 这条竖条锚定在页签容器上（不属于编辑列）：编辑列与预览列对调时保持原位不动。
+             *
              * key 绑「格 + 节点」：换节点时重挂，各块 tip 的展开状态自然回到收起；
              * 拖页签分割之后新格里的悬浮组也是新的一份，不会继承旧格展开着的那块。
              */
-            key={groupId + ':' + (dg.node?.id ?? gTab.id)}
+            key={groupId + ':' + (dg.node?.id ?? gTabId)}
             view={dg.view}
             previewable={dg.previewable}
+            previewKey={gPreviewKey}
             previewHint={
-              dg.emptyNote ? t('这份笔记还是空的：先在源码视图里写点东西，才有得预览') : undefined
+              dg.emptyNote ? t('这份笔记还是空的：先切到编辑模式写点东西，才有得预览') : undefined
             }
             onSwitchView={(v) => {
+              // 同一枚页签就地切模式（阅读 ↔ 编辑）：不再开对偶页签（合并后的单页签，
+              // 左侧按钮组切换，见 types/tabs 的 view 注释）
               if (v === 'source' || v === 'preview') {
-                openSisterDocView(store, gTab, v, groupId, set)
+                setTabView(gTabId, v)
               }
             }}
-            showBackToDoc={gTab.ref.kind === 'note' || gTab.ref.kind === 'super'}
-            onBackToDoc={() => dg.node && openTab({ kind: 'teach', nodeId: dg.node.id })}
-            // 纯净阅读那颗：它与 F11 / Esc 是同一个动作（见 toggleZen）。
-            // 每一格的悬浮组都画一颗，而状态是**全局一个**——点哪一格都是同一件事
-            pure={pure}
-            onTogglePure={toggleZen}
             // 标题大纲：按当前页签的槽取（渲染组件装进去，见 lib/outline 的 OutlineHandle）
             outlineSlot={getOutlineSlot(gTabId)}
-            showEssay={Boolean(essayGoalId)}
-            onOpenEssay={() => setEssayOpen(true)}
             relations={relations}
             onOpenRelation={(ref, item) => {
               if (item?.kind === 'exam' && item.attemptsCount === 0 && item.examId) {
@@ -801,41 +967,32 @@ export function renderGroupBody(ctx: GroupBodyCtx) {
               }
               openTab(ref)
             }}
-            essayBtnRef={essayBtnRef}
+            onOpenVimConfig={(p) => openTab({ kind: 'local', path: p, title: '.vimrc' }, 'source')}
+            noteFormat={gTab?.ref.kind === 'note' ? (dg.source?.format ?? 'markdown') : undefined}
+            onChangeNoteFormat={
+              gTab?.ref.kind === 'note'
+                ? (fmt: NoteFormat) => {
+                    const ref = gTab.ref
+                    if (ref.kind !== 'note') return
+                    const s = getLatest()
+                    const host = getParent(s, ref.nodeId)
+                    const title = getNode(s, ref.nodeId)?.title
+                    if (!host || !title) return
+                    const nextStore = setNoteFormat(s, host.id, title, fmt)
+                    set(nextStore)
+                  }
+                : undefined
+            }
+            // 记忆模式的文档键（教学文档才有；与 NodeNote 里那一次 memoryDocKey 同一公式）
+            memoryKey={
+              dg.node && dg.source && dg.source.kind === 'teaching'
+                ? memoryDocKey(dg.node.id, dg.source.kind, dg.source.note)
+                : undefined
+            }
           />
         )}
 
-        {/*
-          画布页签（大纲页）右上角的纯净阅读入口：悬浮组不画 outline（它不是文档），
-          这颗补位。画布内的双击归画布自己（适应画布 / 聚焦节点），进纯净阅读
-          只走这颗按钮与 F11——两套双击手势不再打架。
-        */}
-        {gTab?.ref.kind === 'outline' && (
-          <button
-            type="button"
-            title={pure ? t('退出纯净阅读（F11 / Esc）') : t('纯净阅读：收起两侧栏、页签栏与顶栏，只留正文（F11）')}
-            aria-pressed={pure}
-            onClick={toggleZen}
-            className="absolute right-4 top-4 z-20 flex h-8 w-8 items-center justify-center border-0 bg-transparent text-ink-soft transition hover:text-ink hover:scale-105 active:scale-95"
-          >
-            {pure ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
-          </button>
-        )}
-
-        {/*
-          拖页签的落点高亮：指针停在某一格的边上时，把那半边画出来——
-          松手就长成新的一格。中间那一块是「放进这一格」，画满整格。
-        */}
-        {tabDrag?.over?.group === groupId && (
-          <div aria-hidden="true" className="pointer-events-none absolute inset-0 z-30">
-            <div
-              className={
-                'absolute rounded-md border-2 border-seal/60 bg-seal/10 transition-all duration-100 ' +
-                ZONE_BOX[tabDrag.over.zone]
-              }
-            />
-          </div>
-        )}
+        {/* 画布页不额外补位：页签栏已经统一在顶栏中段 */}
       </div>
     </div>
   )

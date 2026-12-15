@@ -68,8 +68,8 @@ export interface NodeDocActions {
 export interface ExamActions {
   /** 开考：开一个独立的考试窗口（正在考另一份时由上层提示） */
   onStart: (nodeId: string, examId: string) => void
-  /** 手动重跑「判分 + 讲解」：导师中途断了、或当时没配 Key，都靠它补 */
-  onGrade: (nodeId: string) => void
+  /** 手动重跑「判分 + 讲解」：导师中途断了、或当时没配 Key，都靠它补；examId 钉住阅卷对象（右键的是哪份判哪份） */
+  onGrade: (nodeId: string, examId?: string) => void
   /** 删除一份试卷（两档确认由上层弹） */
   onDelete: (exam: Exam) => void
   /** 打开一次作答的只读副本页签（卷子 + 作答 + 判分 + 错题讲解） */
@@ -99,8 +99,8 @@ export type MenuTarget =
   | { kind: 'teach'; node: KnowledgeNode }
   | { kind: 'outline'; node: KnowledgeNode }
   | { kind: 'folder'; node: KnowledgeNode; folder: 'docs' }
-  | { kind: 'note'; node: KnowledgeNode; name: string }
-  | { kind: 'super'; node: KnowledgeNode; name: string }
+  | { kind: 'note'; node: KnowledgeNode; noteId: string; name: string }
+  | { kind: 'super'; node: KnowledgeNode; superId: string; name: string }
   | { kind: 'exam'; node: KnowledgeNode; exam: Exam }
   | { kind: 'attempt'; node: KnowledgeNode; exam: Exam; attempt: ExamAttempt }
   | { kind: 'local'; file: LocalFile }
@@ -156,6 +156,8 @@ export interface RowMenuProps {
   /** 工作区的新建与改名（真实文件 / 目录） */
   ws: WsActions
   onDeleteNode: (nodeId: string) => void
+  /** 显式删除整个学习目标（目标行菜单；与删一个文档节点彻底分开） */
+  onDeleteGoal: (goalId: string) => void
   onRemoveLocal: (path: string) => void
   onRevealLocal: (path: string) => void
   onStartRename: (nodeId: string, name: string) => void

@@ -9,13 +9,20 @@
  */
 
 import { useCallback, useEffect, useState } from 'react'
-import type { MessageQuote, PendingFile, PendingImage } from '../../agent/types'
+import type { ChannelStamp, MessageFile, MessageImage, MessageQuote, PendingFile, PendingImage } from '../../agent/types'
+import type { AgentVoice } from '../../agent/agentProfile'
+import { DEFAULT_AGENT_NAME } from '../../agent/agentProfile'
 import type { AgentRunTarget } from '../agent/sandboxOps'
 import type { PromptModule } from '../ai/promptModules'
-import { addConversation, conversationById, nodeById, resolveDisplayedConversation } from '../graph'
+import { addConversation, conversationById, nodeById, resolveDisplayedConversation } from '../v4/view'
+import { getAllNodes } from '../v4/selectors'
+import { resolveRoleConversation, roleConversationId, roleOfConversation, ensureRoleConversation } from '../roleWork/roles'
 import { findWorkflow, renderWorkflowInstruction, workflowModules, workflowPrep } from '../workflows'
+import { appendGroupMessage } from '../groupChat'
+import { groupPeer, inboundEnvelope, peerOf, userPeer } from '../roleWork/channels'
+import { resolveWorkflowDispatch } from '../roleWork/workflowDispatch'
 import { native } from '../../lib/native'
-import { MIN_ACTIVE_MESSAGES, activeMessages } from '../compact'
+import { CONTEXT_COMPRESSION_COMMAND, MIN_ACTIVE_MESSAGES, activeMessages } from '../compact'
 import { t } from '../../i18n'
 import type { LearnStore } from '../types'
 
@@ -47,6 +54,11 @@ export function useAgentActions(deps: {
     isCompactTurn?: boolean,
     modules?: PromptModule[],
     wfParams?: Record<string, string | number>,
+    channel?: ChannelStamp,
+    /** 已经落过盘的附件引用（群聊 / 渠道入站；与 runTurn 同名参数对齐） */
+    known?: { images?: MessageImage[]; files?: MessageFile[] },
+    /** 手动「压缩」轮：不给工具，输出纯正文快照（见 hook 的同名参数） */
+    compressionMode?: boolean,
   ) => Promise<void>
 }) {
   const { getLatest, set, goalId, nodeId, conversationId, running, onNoticeRef, pendingWfRef, wfChainRef, autoCompactRef, wfDrainRef, runTurn } = deps
@@ -64,6 +76,8 @@ export function useAgentActions(deps: {
         quote?: MessageQuote
         images?: PendingImage[]
         files?: PendingFile[]
+        /** 这条用户消息的来源通道（写进消息，history 据此补来源/时间戳） */
+        channel?: ChannelStamp
         /**
          * 显式目标：keepalive 的页签面板各自绑定自己的会话——后台页签的输入框
          * 发出去也要落到它自己那一段对话上，不能借用「眼前激活的页签」。
@@ -82,10 +96,16 @@ export function useAgentActions(deps: {
               : null) ?? resolveDisplayedConversation(s, effectiveGoalId)
           const effectiveNodeId =
             (nodeId && nodeById(s, nodeId)?.goalId === effectiveGoalId ? nodeId : null) ??
-            (s.goals.find((g) => g.id === effectiveGoalId)?.rootNodeId || s.nodes.find((n) => n.goalId === effectiveGoalId)?.id || null)
+            (s.goals.find((g) => g.id === effectiveGoalId)?.rootNodeId || getAllNodes(s).find((n) => n.goalId === effectiveGoalId)?.id || null)
 
           if (effectiveConvId) {
-            t = { goalId: effectiveGoalId, nodeId: effectiveNodeId || null, conversationId: effectiveConvId }
+            // 声部随会话走（agent team 分工）：当前显示的可能是承接声部的工作会话
+            t = {
+              goalId: effectiveGoalId,
+              nodeId: effectiveNodeId || null,
+              conversationId: effectiveConvId,
+              voice: roleOfConversation(conversationById(s, effectiveConvId)) as AgentVoice,
+            }
           }
         }
       }
@@ -98,19 +118,23 @@ export function useAgentActions(deps: {
         opts?.quote,
         opts?.images,
         opts?.files,
+        undefined,
+        false,
+        undefined,
+        undefined,
+        opts?.channel,
       )
     },
     [goalId, nodeId, conversationId, runTurn, getLatest],
   )
 
   /**
-   * 手动压缩上下文（输入区「更多 → 压缩上下文」）。
+   * 手动压缩的状态槽（输入区「更多 → 压缩」）。
    *
-   * 与自动压缩共用 summarize，差别只在谁触发（记进摘要里，界面上那句说明会跟着变）。
+   * 正在压的是哪一段会话（null = 没在压）：keepalive 后多个面板要各认各的。
    * 跑着的时候不让压：这一轮结束时还要往会话里写回复，中途把历史换掉，
    * 那一轮的结果就落在一份已经作废的历史上了。
    */
-  /** 正在手动压缩的是哪一段会话（null = 没在压）：keepalive 后多个面板要各认各的 */
   const [compactingConv, setCompactingConv] = useState<string | null>(null)
 
   /**
@@ -124,6 +148,9 @@ export function useAgentActions(deps: {
    *
    * 触发前的响铃**只有带 prep 的才做**（见 workflowPrep）；主栏不再由这里切——
    * agent 栏页签化之后，「眼前看的是哪位导师」由用户自己决定。
+   *
+   * 外部触发统一交给工作流分发器（learn/roleWork/workflowDispatch）按认领关系分派；
+   * 调度员只调度，不做任何工作流执行。
    */
   const runWorkflow = useCallback(
     (
@@ -137,10 +164,18 @@ export function useAgentActions(deps: {
         hint?: string
         /** 显式目标：节点刚创建、hook 状态还没跟上时用 */
         target?: AgentRunTarget
+        /**
+         * 兼容旧调用方的 role 提示；**外部工作流不再用它决定承接者**——统一由
+         * `resolveWorkflowDispatch` 按全局注册表认领关系分派。显式 target 的内部续跑才留在私聊。
+         * compact 不给 voice：压缩是当前会话的维护操作，也不经分发器。
+         */
+        voice?: AgentVoice
         /** 附带的图片附件 */
         images?: PendingImage[]
         /** 附带的文件附件 */
         files?: PendingFile[]
+        /** 显式要求从群聊进入（外部触发但带来了固定 target 的工作流，如报错修复） */
+        viaGroup?: boolean
       },
     ) => {
       let target = opts?.target ?? null
@@ -149,18 +184,28 @@ export function useAgentActions(deps: {
         const targetNodeId = opts?.nodeId ?? nodeId ?? s.activeNodeId ?? null
         const targetNode = targetNodeId ? nodeById(s, targetNodeId) : null
         const targetGoalId = targetNode?.goalId ?? goalId ?? s.activeGoalId ?? null
+        const nid =
+          (targetNode && targetNode.goalId === targetGoalId ? targetNode.id : null) ??
+          (nodeId && nodeById(s, nodeId)?.goalId === targetGoalId ? nodeId : null) ??
+          (s.goals.find((g) => g.id === targetGoalId)?.rootNodeId || getAllNodes(s).find((n) => n.goalId === targetGoalId)?.id || null)
 
-        if (targetGoalId) {
+        if (targetGoalId && opts?.voice && opts.voice !== 'tutor') {
+          // 旧调用方指定了 role：先落它的会话作为 base target；外部触发随后会被
+          // 工作流分发器覆盖成真正认领这条工作流的 Agent。
+          //（没有就给确定性 id，首轮启动落库，见 learn/roleWork/roles）
+          target = {
+            goalId: targetGoalId,
+            nodeId: nid || null,
+            conversationId:
+              resolveRoleConversation(s, opts.voice, targetGoalId) ?? roleConversationId(targetGoalId, opts.voice),
+            voice: opts.voice,
+          }
+        } else if (targetGoalId) {
           // 外部触发的工作流必须优先使用当前显示的上下文（正在交互的导师会话）
           const convId =
             (conversationId && conversationById(s, conversationId)?.goalId === targetGoalId
               ? conversationId
               : null) ?? resolveDisplayedConversation(s, targetGoalId)
-
-          const nid =
-            (targetNode && targetNode.goalId === targetGoalId ? targetNode.id : null) ??
-            (nodeId && nodeById(s, nodeId)?.goalId === targetGoalId ? nodeId : null) ??
-            (s.goals.find((g) => g.id === targetGoalId)?.rootNodeId || s.nodes.find((n) => n.goalId === targetGoalId)?.id || null)
 
 
           if (convId) {
@@ -169,9 +214,10 @@ export function useAgentActions(deps: {
         }
       }
       if (!target) return
-      const found = findWorkflow(getLatest(), target.goalId, ref)
+      const baseTarget = target
+      const found = findWorkflow(getLatest(), baseTarget.goalId, ref)
       if (!found) {
-        onNoticeRef.current?.(t('没有叫「{0}」的工作流（列表见超级导师设置，或让导师 api.wf.list()）', ref))
+        onNoticeRef.current?.(t('没有叫「{0}」的工作流（列表见超级导师设置）', ref))
         return
       }
       // 响铃：workflowPrep 说该响就响一声（提醒用户「导师要问你东西了」）
@@ -184,9 +230,105 @@ export function useAgentActions(deps: {
       }
       // 档位全应用唯一（全局滑条）：聊天轮与工作流轮同档，绝不自动翻面（见 learn/effortGuard）。
       // 把这一轮的 promise 交回给调用方：手动压缩要知道「这一轮什么时候跑完」（见 compactNow）
+      const instruction = renderWorkflowInstruction(found.instruction, opts?.params)
+      /*
+       * 外部入口（新目标 / 出卷 / 阅卷 / 开讲 / 超级实验室 / 联网调研 / 释义 / 大纲导读…）
+       * 统一走工作流分发器：先查全局注册表的认领者，再落一条 `@认领者` 的群流水，
+       * 并把同一件事以隐藏工作流指令投给该 role。
+       * 群消息是用户可见的任务票；隐藏指令保留模块 / 参数 / 兜底，目标 role 的回复因为
+       * recent inbound = group 会回到群里。调度员只调度，不再承接执行。
+       *
+       * 内部续跑（wfDrain / 手动压缩）带显式 target，或属于 compact 维护轮，
+       * 走私聊闭环，不能在用户没要求时凭空往群里塞消息；外部触发但带固定 target 的入口
+       * （自动开讲、报错修复）用 opts.viaGroup 显式要求进群——绝不直接写目标 role 的 mind 或走私聊。
+       */
+      const external = found.id !== 'compact' && (opts?.viaGroup ?? !opts?.target)
+      /*
+       * 工作流分发器：外部触发不按调用方传的 voice 走，而是统一查全局注册表的认领关系。
+       * 认领者就是承接者；未注册 / 无人认领就明确拒绝，绝不把活落回调度员自己执行。
+       */
+      const dispatched = external ? resolveWorkflowDispatch(found.id) : null
+      if (external && !dispatched) {
+        onNoticeRef.current?.(t('工作流「{0}」没有注册或无人认领，无法分派', found.name))
+        return
+      }
+      const groupVoice = dispatched?.agentId ?? opts?.voice ?? 'dispatcher'
+      const viaGroup = external
+      if (viaGroup) {
+        const latest = getLatest()
+        const ensured = ensureRoleConversation(latest, groupVoice, baseTarget.goalId)
+        if (ensured.store !== latest) set(ensured.store)
+        const groupTarget = {
+          ...baseTarget,
+          conversationId: ensured.conversationId,
+          voice: groupVoice,
+        }
+        const roleName = DEFAULT_AGENT_NAME[groupVoice]
+        const rolePeer = peerOf('agent', groupVoice, roleName)
+        const from = userPeer()
+        const now = Date.now()
+        const label = found.name
+        const body = `@${roleName} 【外部工作流 · ${label}】已由分发器派给你，请处理。`
+        const params = opts?.params ?? {}
+        const paramLines = Object.entries(params).map(([key, value]) => {
+          const text = String(value)
+          return `- ${key}: ${text.length > 500 ? text.slice(0, 500) + `…（省略 ${text.length - 500} 字符）` : text}`
+        })
+        const detail = paramLines.length
+          ? `${instruction}\n\n### 启动参数\n\n${paramLines.join('\n')}`
+          : instruction
+        const groupMessage = inboundEnvelope({
+          channel: 'group',
+          from,
+          to: groupPeer(),
+          text: body,
+          ts: now,
+          cc: [rolePeer],
+          goalId: groupTarget.goalId,
+          extra: { title: `工作流指令 · ${label}`, text: detail },
+        })
+        appendGroupMessage(groupMessage)
+        // 群聊入站信封落进目标 role 的通道：chat.send 的「从哪来回哪去」与兜底都读最近入站。
+        const current = conversationById(getLatest(), groupTarget.conversationId)
+        if (current) {
+          const inbound = inboundEnvelope({
+            channel: 'group',
+            from,
+            to: rolePeer,
+            text: body,
+            ts: now,
+            id: groupMessage.id,
+            cc: [rolePeer],
+            goalId: groupTarget.goalId,
+            extra: { title: `工作流指令 · ${label}`, text: detail },
+          })
+          set({
+            ...getLatest(),
+            conversations: getLatest().conversations.map((c) =>
+              c.id === groupTarget.conversationId
+                ? { ...c, channels: [...(c.channels ?? []), inbound].slice(-200), updatedAt: now }
+                : c,
+            ),
+          })
+        }
+        return runTurn(
+          groupTarget,
+          instruction,
+          true,
+          opts?.hint,
+          undefined,
+          opts?.images,
+          opts?.files,
+          found.name,
+          false,
+          workflowModules(found),
+          opts?.params,
+          { channel: 'group', from, to: rolePeer, ts: now, envelopeId: groupMessage.id, goalId: groupTarget.goalId ?? undefined },
+        )
+      }
       return runTurn(
-        target,
-        renderWorkflowInstruction(found.instruction, opts?.params),
+        baseTarget,
+        instruction,
         true,
         opts?.hint,
         undefined,
@@ -208,12 +350,12 @@ export function useAgentActions(deps: {
   )
 
   /**
-   * 手动压缩（「更多 → 压缩上下文」）：跑一轮**压缩工作流**。convId 缺省 = 当前会话；
-   * keepalive 的页签面板各自传自己的会话（压缩中标记也按会话记，见 compactingConv）。
+   * 手动「压缩」：输入框「更多 → 压缩」触发。
    *
-   * 与上一版的分别：不再由宿主另起一次「把历史重发一遍再总结」的模型请求——
-   * 导师本来就看得到整段上下文，让它自己把摘要写出来（见 learn/compact 与工作流指令）。
-   * 「旧消息失活」发生在那轮 loop 结束时（见 runTurn 的 finally）。
+   * 与自动压缩（workflow `compact` + api.compact）不同，这里按产品要求的快照方案跑：
+   * 1. 只在 agent 空闲、且没有任何 running / 未完成任务 的 work 时放行；
+   * 2. 发一条固定的系统指令（CONTEXT_COMPRESSION_COMMAND），这一轮**不挂任何工具**；
+   * 3. 模型输出纯正文；收口时把这份正文装成摘要，全部旧消息失活（见 settleTurn）。
    */
   const compactNow = useCallback(async (convId?: string) => {
     const id = convId ?? conversationId
@@ -225,34 +367,57 @@ export function useAgentActions(deps: {
     const latest = getLatest()
     const conv = conversationById(latest, id)
     if (!conv) return
+    const busyWork = (conv.works?.sessions ?? []).find(
+      (work) => work.status === 'running' || work.task?.status === 'open',
+    )
+    if (busyWork) {
+      onNoticeRef.current?.(t('还有任务或 work 正在运行，等它空闲后再压缩'))
+      return
+    }
     if (activeMessages(conv.messages).length < MIN_ACTIVE_MESSAGES) {
       onNoticeRef.current?.(t('这一段对话还很短，现在压缩省不下什么'))
       return
     }
+    const goal = latest.goals.find((item) => item.id === conv.goalId)
+    const target = {
+      goalId: conv.goalId,
+      nodeId: goal?.rootNodeId || null,
+      conversationId: id,
+      voice: roleOfConversation(conv) as AgentVoice,
+    }
     setCompactingConv(id)
     try {
-      // 显式会话：目标整份给全（nodeId 取该目标的总目标节点，压缩轮不看节点，只为凑齐 target）
-      if (convId && id !== conversationId) {
-        const goal = latest.goals.find((g) => g.id === conv.goalId)
-        await runWorkflow('compact', {
-          target: { goalId: conv.goalId, nodeId: goal?.rootNodeId || null, conversationId: id },
-        })
-      } else {
-        await runWorkflow('compact')
-      }
+      await runTurn(
+        target,
+        CONTEXT_COMPRESSION_COMMAND,
+        true,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        t('压缩上下文'),
+        true,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        true,
+      )
     } finally {
       setCompactingConv(null)
     }
     // onNoticeRef 是跨渲染稳定的 ref：列进依赖不改变记忆化行为
-  }, [conversationId, running, getLatest, runWorkflow, onNoticeRef])
+  }, [conversationId, running, getLatest, runTurn, onNoticeRef])
 
   // 下面两个 ref 的**本体**在 hook 本体里、早于 runTurnUnchecked 声明（runTurn 的 finally
   // 要读它们）；这里在每次渲染装填最新的一份闭包（runWorkflow 在本文件、晚于 runTurn，
   // 前面的闭包追不到它——挂 ref 每渲染刷新正是为此）。
   useEffect(() => {
-    autoCompactRef.current = (ratio: number) => {
+    autoCompactRef.current = (ratio: number, target?: AgentRunTarget) => {
       onNoticeRef.current?.(t('上下文已用到 {0}%，正在压缩前面的对话…', Math.round(ratio * 100)))
-      void runWorkflow('compact')
+      // target = 刚收口的这一轮：承接声部的会话压的是它自己（target.voice 随目标走），
+      // 不给 target = 导师当前显示的那段（老口径）
+      void runWorkflow('compact', target ? { target } : {})
     }
     wfDrainRef.current = (target: AgentRunTarget) => {
       const q = pendingWfRef.current.get(target.conversationId)
@@ -295,6 +460,9 @@ export function useAgentActions(deps: {
     ) => {
       runWorkflow('teach-node', {
         target,
+        // 建节点后自动开讲是**外部触发**：先以用户身份在群通道落一条 @助理龟 的任务票，
+        // 再由隐藏工作流指令进入助理龟的上下文；不要借显式 target 直接走私聊 / 只写 mind。
+        viaGroup: true,
         hint: extra,
         params: target.nodeId ? { target: target.nodeId } : {},
         images: attachments?.images,
@@ -330,7 +498,21 @@ export function useAgentActions(deps: {
           set(made.store)
           return made.conversation.id
         })()
-      void runTurn({ goalId: node.goalId, nodeId: node.id, conversationId: conv }, text, true, undefined, undefined, undefined, undefined, mark)
+      void runTurn(
+        {
+          goalId: node.goalId,
+          nodeId: node.id,
+          conversationId: conv,
+          voice: roleOfConversation(conversationById(getLatest(), conv)) as AgentVoice,
+        },
+        text,
+        true,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        mark,
+      )
     },
     [nodeId, conversationId, getLatest, set, runTurn],
   )
@@ -347,7 +529,16 @@ export function useAgentActions(deps: {
   const resumeInterrupted = useCallback(
     (override?: AgentRunTarget) => {
       // 局部变量避开 t：外层那个 t 是 i18n 函数，指令文本要用它
-      const tgt = override ?? (goalId && conversationId ? { goalId, nodeId: nodeId || null, conversationId } : null)
+      const tgt =
+        override ??
+        (goalId && conversationId
+          ? {
+              goalId,
+              nodeId: nodeId || null,
+              conversationId,
+              voice: roleOfConversation(conversationById(getLatest(), conversationId)) as AgentVoice,
+            }
+          : null)
       if (!tgt) return
       if (running[tgt.conversationId]) {
         onNoticeRef.current?.(t('导师正在回答，等这一轮结束再继续'))
@@ -365,7 +556,7 @@ export function useAgentActions(deps: {
       )
     },
     // onNoticeRef 是跨渲染稳定的 ref：列进依赖不改变记忆化行为
-    [goalId, nodeId, conversationId, running, runTurn, onNoticeRef],
+    [goalId, nodeId, conversationId, running, runTurn, onNoticeRef, getLatest],
   )
 
   return { send, compactingConv, runWorkflow, compactNow, autoTeach, runHidden, resumeInterrupted }

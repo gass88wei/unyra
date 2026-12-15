@@ -1,5 +1,8 @@
 import type { DocView, LearnTab, TabRef } from './types'
 import { t } from '../i18n'
+import { pluginPageTitle } from '../lib/plugins'
+import { agentNameOf, profileOf } from '../agent/agentProfile'
+import { loadAgentSettings } from '../agent/settings'
 
 /**
  * 自由页签的纯逻辑：怎么算一个页签的身份、开关与左右关闭各留下什么、默认用哪种视图。
@@ -10,8 +13,8 @@ import { t } from '../i18n'
  * 2. 后续还有别的入口要开页签（大纲链接、agent、搜索结果），逻辑只该有一份。
  */
 
-/** 能渲染出预览的扩展名：markdown 与 html。别的文本类型只能看源码（见 viewOf） */
-const PREVIEW_EXTS = ['.md', '.markdown', '.html', '.htm']
+/** 能渲染出预览的扩展名：markdown、html 与 typst。别的文本类型只能看源码（见 viewOf） */
+const PREVIEW_EXTS = ['.md', '.markdown', '.html', '.htm', '.typ', '.typst']
 
 /** 本地文件的**媒体预览**扩展名：图片 / 音频 / 视频（看的是内容本身，不是文本） */
 const MEDIA_EXTS = new Set([
@@ -52,59 +55,108 @@ export function isMediaFile(name: string): boolean {
  * 页签的身份。各种来源共用一个命名空间，前缀把它们分开：
  * 节点的教学文档是 `t:`、某一份笔记是 `n:`、某一份超级文档是 `s:`、
  * 某一次考试的只读副本是 `e:`、某个目标的大纲页是 `o:`、本地文件是 `l:`、
- * 网页页签是 `w:`（key 是开签那一刻生成的随机身份，见 newWebKey）。
+ * 网页页签是 `w:`（key 是开签那一刻生成的随机身份，见 newWebKey）、
+ * 单智能体设置页是 `ap:`（按 agent 一枚）。
  * 于是「同一个东西只开一次」这件事只要比字符串就够了——笔记改名时替换的也是它
  * （见 replaceTabRef）。
  *
  * 试卷副本按**考试**（而不是试卷）开页签：同一份卷子考两次是两份不同的副本，
  * 各带各的作答、判分与错题讲解。
  */
+/** 全局唯一设置页的页签 id：它在任何目标下都常驻，归属恒为公共 */
+export const SETTINGS_TAB_ID = 'set:settings'
+
 export function tabKey(ref: TabRef): string {
-  const v = 'view' in ref && ref.view ? ':' + ref.view : ''
-  if (ref.kind === 'teach') return 't:' + ref.nodeId + v
-  if (ref.kind === 'note') return 'n:' + ref.nodeId + ':' + ref.note + v
-  if (ref.kind === 'super') return 's:' + ref.nodeId + ':' + ref.name + v
-  if (ref.kind === 'exam') return 'e:' + ref.examId + ':' + ref.attemptId
+  if (ref.kind === 'teach') return 't:' + ref.nodeId
+  if (ref.kind === 'note') return 'n:' + ref.nodeId
+  if (ref.kind === 'super') return 's:' + ref.nodeId
+  if (ref.kind === 'exam') return 'e:' + ref.nodeId + ':' + (ref.attemptId ?? '')
   if (ref.kind === 'outline') return 'o:' + ref.nodeId
+  // 大纲导读：认大纲节点——同一份大纲只有一枚导读页签
+  if (ref.kind === 'guide') return 'g:' + ref.nodeId
   // 工作区内部文件：节点 + 「相对工作区目录」的路径段（目录改名不影响它，见 types 的 ws 分支）
-  if (ref.kind === 'ws') return 'ws:' + ref.nodeId + ':' + ref.seg + v
-  // 网页按**开签那一刻生成的 key**（而不是网址）认身份：同一个网址可以开两枚，起始页也不冲突
-  if (ref.kind === 'web') return ref.fileNodeId ? 'w:fn:' + ref.fileNodeId : 'w:' + ref.key
+  if (ref.kind === 'ws') return 'ws:' + ref.nodeId + ':' + ref.seg
+  // 网页按**开签那一刻生成的 key**（而不是网址）认身份：同一个网址可以开两枚，起始页也不冲突。
+  // agent 浏览器页签把作用域写进 id：同一只 agent 的页签独占一个命名空间，与用户页签不撞。
+  if (ref.kind === 'web') {
+    if (ref.fileNodeId) return 'w:fn:' + ref.fileNodeId
+    if (ref.owner === 'agent' && ref.agentId) return 'w:a:' + ref.agentId + ':' + ref.key
+    return 'w:' + ref.key
+  }
   // 视频学习（实验）同样全局只有一份：顶栏那颗按钮点多少次都是切回同一枚，
   // 上一次解析到哪个视频还留在页签里
-  if (ref.kind === 'video') return ref.videoNodeId ? 'vn:' + ref.videoNodeId : ref.videoId ? 'v:' + ref.videoId : 'v:new'
-  // 插件文档全局一份：设置里的入口点多少次都是切回同一页
-  if (ref.kind === 'pluginDoc') return 'p:plugin-doc'
+  if (ref.kind === 'video') return ref.nodeId ? 'vn:' + ref.nodeId : ref.videoId ? 'v:' + ref.videoId : 'v:new'
   if (ref.kind === 'sponsors') return 'p:sponsors'
+  // Vim 学习与命令大全全局一份
+  if (ref.kind === 'vim') return 'v:vim'
   // 设置页与用量页同样全局只有一份：从哪个入口打开都是切到它，不会开出第二枚
-  if (ref.kind === 'settings') return 'set:settings'
+  if (ref.kind === 'settings') return SETTINGS_TAB_ID
+  // 插件配置页：一个插件的一页只有一枚；pageId 参与身份，插件以后扩展多页也够用
+  if (ref.kind === 'pluginPage') return 'pp:' + ref.pluginId + ':' + (ref.pageId ?? '')
+  if (ref.kind === 'user') return 'usr:user'
+  if (ref.kind === 'terminal') return ref.termId ? 'term:' + ref.termId : 'term:terminal'
+  if (ref.kind === 'classroom') return 'c:' + ref.nodeId
   if (ref.kind === 'usage') return 'u:usage'
   // 日程表全局只有一份：从顶栏 tip、提醒弹层还是设置里打开，都是切到同一枚页签
   if (ref.kind === 'schedule') return 'sc:schedule'
   // 超级导师设置全局一份；记忆按目标归档，页签也一枚目标一份
   if (ref.kind === 'mind') return 'm:' + ref.goalId
-  if (ref.kind === 'agentSettings') return 'set:agent'
+  // **单智能体设置**按 agent 一枚：同一位置开第二次只是切回同一枚（不会开出第二份）
+  if (ref.kind === 'agentProfile') return 'ap:' + ref.agentId
+  // 内置提示词页签：同一 agent、同一层、同一份文件只有一枚（外置是 local 页签，不在此列）
+  if (ref.kind === 'prompt') return `pm:${ref.agentId}:${ref.layer}:${ref.fileId}`
+  if (ref.kind === 'agentTeam') return ref.goalId ? 'team:' + ref.goalId : 'team:all'
   if (ref.kind === 'blank') return 'b:' + ref.key
   // 新建文件页签：还没有落点，身份只能是开签那一刻的随机后缀
   if (ref.kind === 'draft') return 'd:' + ref.key
-  return 'l:' + ref.path + v
+  // 文件节点页签认节点身份（同一张文件卡只有一枚）；普通外部文件浏览页签仍按路径
+  if (ref.kind === 'local' && ref.fileNodeId) return 'l:fn:' + ref.fileNodeId
+  return 'l:' + ref.path
 }
 
-/** 判断页签是否为固定页签：结构tab（节点宇宙，kind === 'outline'）永远固定，不可取消固定 */
+/**
+ * 结构页签（outline）、智能体团队页签（agentTeam）与全局设置页（settings）
+ * 始终处于固定状态，不可取消固定。设置页是全局常驻页，切目标也不该消失。
+ */
+export function isAlwaysPinnedRef(ref: TabRef): boolean {
+  return ref.kind === 'outline' || ref.kind === 'agentTeam' || ref.kind === 'settings'
+}
+
+/**
+ * 系统固定页签的展示顺序：设置 → 智能体团队 → 结构（大纲）。
+ * 新开的固定页签按打开顺序追加，这里统一校正一次。
+ */
+export function orderSystemPinnedTabs<T>(tabs: T[], kindOf: (t: T) => TabRef['kind'] | undefined): T[] {
+  let out = [...tabs]
+  // 设置页恒在最左：它是全局常驻页，不属于任何目标
+  const settingsIdx = out.findIndex((t) => kindOf(t) === 'settings')
+  if (settingsIdx > 0) {
+    const [settings] = out.splice(settingsIdx, 1)
+    if (settings) out.unshift(settings)
+  }
+  // 智能体团队排在结构页之前
+  const teamIdx = out.findIndex((t) => kindOf(t) === 'agentTeam')
+  const outlineIdx = out.findIndex((t) => kindOf(t) === 'outline')
+  if (teamIdx >= 0 && outlineIdx >= 0 && teamIdx > outlineIdx) {
+    const [team] = out.splice(teamIdx, 1)
+    if (team) out.splice(outlineIdx, 0, team)
+  }
+  return out
+}
+
+/** 判断页签是否为固定页签：结构与智能体团队始终固定，其余页签看显式 pinned 标记 */
 export function isTabPinned(tab: LearnTab): boolean {
-  if (tab.ref.kind === 'outline') return true
-  return tab.pinned ?? false
+  return isAlwaysPinnedRef(tab.ref) || (tab.pinned ?? false)
 }
 
 export function makeTab(ref: TabRef, at: number, view?: DocView): LearnTab {
-  const isStructure = ref.kind === 'outline'
-  const explicitView = 'view' in ref && ref.view ? ref.view : (view === 'source' || view === 'preview' ? view : undefined)
-  const finalRef = explicitView ? ({ ...ref, view: explicitView } as TabRef) : ref
+  // 视图只住在页签上（LearnTab.view），不进 ref、不进身份：同一份文档永远只有一枚页签，
+  // 阅读/编辑是页面内的两种模式（见 types/tabs 的 view 注释）
+  const v = view === 'source' || view === 'preview' ? view : undefined
   return {
-    id: tabKey(finalRef),
-    ref: finalRef,
-    ...(explicitView ? { view: explicitView } : {}),
-    ...(isStructure ? { pinned: true } : {}),
+    id: tabKey(ref),
+    ref,
+    ...(v ? { view: v } : {}),
     createdAt: at,
   }
 }
@@ -150,16 +202,26 @@ export function isBlankTab(tab: LearnTab): boolean {
 
 /** 页签挂在哪个节点上；本地文件、网页、守卫、报告、设置与用量页都不属于任何节点（工作区内部文件挂在它的节点上） */
 export function tabNodeId(ref: TabRef): string | null {
+  // 大纲导读跟着大纲节点走；游离大纲的导读也认这个节点
+  if (ref.kind === 'guide' || ref.kind === 'outline') return ref.nodeId
+  // 视频节点页签跟着节点走；只带 videoId 的视频库资源不挂节点
+  if (ref.kind === 'video') return ref.nodeId ?? null
+  // 课堂页签跟着课堂节点走
+  if (ref.kind === 'classroom') return ref.nodeId
   return ref.kind === 'local' ||
     ref.kind === 'web' ||
-    ref.kind === 'video' ||
-    ref.kind === 'pluginDoc' ||
     ref.kind === 'sponsors' ||
+    ref.kind === 'vim' ||
     ref.kind === 'settings' ||
+    ref.kind === 'pluginPage' ||
+    ref.kind === 'user' ||
+    ref.kind === 'terminal' ||
     ref.kind === 'usage' ||
     ref.kind === 'schedule' ||
     ref.kind === 'mind' ||
-    ref.kind === 'agentSettings' ||
+    ref.kind === 'agentProfile' ||
+    ref.kind === 'prompt' ||
+    ref.kind === 'agentTeam' ||
     ref.kind === 'blank' ||
     // 新建文件页签还没有落点：保存那一刻才知道它属于哪儿（见 types 的 draft 分支）
     ref.kind === 'draft'
@@ -181,6 +243,7 @@ export function tabIdNodeId(id: string): string | null {
     !id.startsWith('n:') &&
     !id.startsWith('s:') &&
     !id.startsWith('o:') &&
+    !id.startsWith('g:') &&
     !id.startsWith('ws:')
   )
     return null
@@ -208,11 +271,19 @@ function rawTabTitle(
   goalTitle?: (goalId: string) => string | undefined,
 ): string {
   if (ref.kind === 'teach') return nodeTitle(ref.nodeId) ?? t('已删除的节点')
-  if (ref.kind === 'note') return ref.note
-  if (ref.kind === 'super') return ref.name
-  if (ref.kind === 'exam') return examTitle?.(ref.examId, ref.attemptId) ?? t('试卷副本')
+  if (ref.kind === 'note') return nodeTitle(ref.nodeId) ?? t('已删除的笔记')
+  if (ref.kind === 'super') return nodeTitle(ref.nodeId) ?? t('已删除的超级文档')
+  if (ref.kind === 'exam') return examTitle?.(ref.nodeId, ref.attemptId ?? '') ?? t('试卷副本')
   if (ref.kind === 'outline') return (nodeTitle(ref.nodeId) ?? goalTitle?.(ref.nodeId) ?? t('已删除的节点')) + t(' · 结构')
+  // 大纲导读：附身大纲用宿主文档的标题；游离大纲（或文档已不在）就只叫「大纲导读」
+  if (ref.kind === 'guide') return (nodeTitle(ref.nodeId) ?? t('大纲导读')) + t(' · 导读')
   if (ref.kind === 'web') {
+    /*
+     * 网页卡点开的那一页（fileNodeId）先认节点名：那张卡的标题就是这一页的标题，
+     * 断网/还没加载完时也说得清自己是谁。其余页签照旧兜底出域名，起始页没有域名。
+     */
+    const bound = ref.fileNodeId ? nodeTitle(ref.fileNodeId) : undefined
+    if (bound) return bound
     // 页面的真标题是活信息（见 types 的 WebTabMeta），这里只能兜底出域名；起始页没有域名
     if (!ref.url) return t('新网页页签')
     try {
@@ -223,33 +294,45 @@ function rawTabTitle(
   }
   // 视频学习（实验）页签：解析到的视频标题活在页签内容里，栏上统一叫这一个名字
   if (ref.kind === 'video') {
-    if (ref.videoNodeId && videoTitle) {
-      const tVal = videoTitle(ref.videoNodeId)
+    if (ref.nodeId && videoTitle) {
+      const tVal = videoTitle(ref.nodeId)
       if (tVal) return tVal
     }
     return ref.videoId ? (videoTitle?.(ref.videoId) ?? t('视频学习')) : t('视频学习')
   }
-  if (ref.kind === 'pluginDoc') return t('插件开发文档')
   if (ref.kind === 'sponsors') return t('赞助者名单')
+  if (ref.kind === 'vim') return t('Vim 命令大全')
   if (ref.kind === 'settings') return t('设置')
+  if (ref.kind === 'pluginPage') return pluginPageTitle(ref.pluginId, ref.pageId)
+  if (ref.kind === 'user') return t('用户中心')
+  if (ref.kind === 'terminal') {
+    if (ref.title) return ref.title
+    if (!ref.termId && !ref.shell) return t('终端')
+    const shell = ref.shell ? (ref.shell === 'powershell' ? 'pwsh' : ref.shell) : 'pwsh'
+    const idStr = ref.termId ? `${ref.termId}` : '1'
+    return `${idStr}: ${shell}`
+  }
   if (ref.kind === 'usage') return t('用量统计')
   if (ref.kind === 'schedule') return t('日程安排')
+  if (ref.kind === 'classroom') return t('课堂')
   if (ref.kind === 'mind') return t('记忆管理')
-  if (ref.kind === 'agentSettings') return t('超级导师设置')
+  /*
+   * 单智能体设置页签的名字里**带上这位智能体的显示名**（「导师龟 · 智能体设置」）：
+   * 同时开两三位时只有「说的是谁」能区分它们；名字来自 profile，改名之后栏上当场跟着变。
+   * 与设置页的「全局智能体」分页（标题是「设置」）因此一眼就能分开——两份数据、两个页面。
+   */
+  if (ref.kind === 'agentProfile')
+    return agentNameOf(profileOf(loadAgentSettings(), ref.agentId), ref.agentId) + t(' · 智能体设置')
+  if (ref.kind === 'prompt') return ref.title
+  // 页签上就叫「智能体」：目标归属由页签组本身表达（每个目标自己的页签组各有一枚），
+  // 不再把目标名拼进标题（跨组重名时 trail 也不给它后缀，见 tabTrail）
+  if (ref.kind === 'agentTeam') return t('智能体')
   if (ref.kind === 'blank') return t('新页签')
   // 新建文件页签：还没有文件名，就叫「未命名」——保存之后它变成 local 页签，显示真实文件名
   if (ref.kind === 'draft') return t('未命名')
   // 工作区内部文件：显示文件名（相对段可能带几层目录）
   if (ref.kind === 'ws') return fileNameOf(ref.seg)
   return (ref.title ? fileNameOf(ref.title) : '') || fileNameOf(ref.path)
-}
-
-/** 判断一个页签指向的内容是否支持渲染预览 */
-export function isTabRefPreviewable(ref: TabRef): boolean {
-  if (ref.kind === 'teach' || ref.kind === 'note' || ref.kind === 'super') return true
-  if (ref.kind === 'local') return isPreviewable(ref.path)
-  if (ref.kind === 'ws') return isPreviewable(ref.seg)
-  return false
 }
 
 export function tabTitle(
@@ -259,12 +342,8 @@ export function tabTitle(
   videoTitle?: (videoId: string) => string | undefined,
   goalTitle?: (goalId: string) => string | undefined,
 ): string {
-  const base = rawTabTitle(ref, nodeTitle, examTitle, videoTitle, goalTitle)
-  if ('view' in ref && ref.view) {
-    if (ref.view === 'preview') return base + ' (' + t('预览') + ')'
-    if (ref.view === 'source' && isTabRefPreviewable(ref)) return base + ' (' + t('源码') + ')'
-  }
-  return base
+  // 视图后缀没有了：阅读/编辑是同一枚页签里的两种模式（不再是两枚对偶页签），名字无需区分
+  return rawTabTitle(ref, nodeTitle, examTitle, videoTitle, goalTitle)
 }
 
 /**
@@ -283,22 +362,32 @@ export function tabTrail(
 ): string {
   if (ref.kind === 'exam') return ''
   if (ref.kind === 'web') return ''
+  if (ref.kind === 'guide') return ''
   // 系统页（设置/用量/导师设置/新建目标/空白页签）不挂在节点上，也没有「住在哪儿」可言；
   // 新建文件页签同样还没有落点——保存之后它换成 local，后缀才会出现
   if (
     ref.kind === 'video' ||
-    ref.kind === 'pluginDoc' ||
     ref.kind === 'sponsors' ||
+    ref.kind === 'vim' ||
     ref.kind === 'settings' ||
+    ref.kind === 'pluginPage' ||
+    ref.kind === 'user' ||
+    ref.kind === 'classroom' ||
+    ref.kind === 'terminal' ||
     ref.kind === 'usage' ||
     ref.kind === 'schedule' ||
-    ref.kind === 'agentSettings' ||
+    // 单智能体设置页：名字里已经带着「是谁」，不需要再缀一条路径
+    ref.kind === 'agentProfile' ||
+    ref.kind === 'prompt' ||
     ref.kind === 'blank' ||
     ref.kind === 'draft'
   )
     return ''
 
   if (ref.kind === 'mind') return goalLabel ? goalLabel(ref.goalId) : ''
+  // 智能体页签不给后缀：它就叫「智能体」，目标归属由所在页签组表达（多个目标各开一枚
+  // 也都叫智能体——栏上只见当前目标的那一套，分屏同看两目标时名字相同是接受的取舍）
+  if (ref.kind === 'agentTeam') return ''
   if (ref.kind === 'local') {
     const i = Math.max(ref.path.lastIndexOf('/'), ref.path.lastIndexOf('\\'))
     return i > 0 ? ref.path.slice(0, i) : ''
@@ -312,28 +401,31 @@ export function tabTrail(
 }
 
 /**
- * 这个页签此刻该用哪种视图。
+ * 这份文档页面此刻该用哪种模式（阅读 preview / 编辑 source）。
  *
- * 默认值按文件类型给：教学文档与笔记都是 Markdown，默认看渲染结果；
- * 本地文件里只有 md / html 能预览，其余（txt 之类）默认落到源码——
- * 给一个纯文本文件渲染出一个「预览」是骗人的。
+ * 默认值按文档类型给（用户口径：**同一页面、左侧按钮切模式**）：
+ * - 教学文档与超级文档默认**阅读**（教学文档多半是导师写好给人看的；超级文档是交互页），
+ *   切到编辑模式时自动展开分栏预览（见 workspace/EditorPane）；
+ * - 笔记、markdown 与 html 默认**编辑**，并自动打开分栏实时预览（LiveSplitPreview 的默认态）；
+ * - 其余文本（txt 之类）默认编辑——给一个纯文本文件渲染出一个「预览」是骗人的。
  *
  * empty = 这份正文此刻是空的（见 LearnWorkspace 的 emptyNote）：空笔记的预览是一片空白，
- * 而用户打开它就是要往里写，所以默认落到源码（编辑）视图，预览按钮也一并置灰。
- * 用户自己选过视图（tab.view）就听他的——他刚在空笔记里点过预览，那是他的选择。
+ * 而用户打开它就是要往里写，所以默认落到编辑视图，预览按钮也一并置灰。
+ * 用户自己选过模式（tab.view）就听他的——他刚在空笔记里点过阅读，那是他的选择。
  */
 export function viewOf(tab: LearnTab, empty = false): DocView {
-  if ('view' in tab.ref && tab.ref.view) return tab.ref.view
   if (tab.view) return tab.view
   // 新建文件页签还没有类型可言：它就是一张用来写的纸，永远进编辑视图
   if (tab.ref.kind === 'draft') return 'source'
   if (empty) return 'source'
-  // 工作区内部文件与本地文件同一套默认：媒体进媒体预览、markdown 进预览、其余落到源码
+  // 笔记默认进编辑模式（用户指令：笔记默认编辑，且默认打开分栏实时预览）
+  if (tab.ref.kind === 'note') return 'source'
+  // 本地文件与工作区文件同一套默认：媒体进媒体预览，其余文本一律编辑（md/html 也不例外，
+  // 它们的分栏预览由 LiveSplitPreview 默认展开）
   if (tab.ref.kind === 'local' || tab.ref.kind === 'ws') {
     const name = tab.ref.kind === 'local' ? tab.ref.path : tab.ref.seg
     if (isMediaFile(name)) return 'media'
-    // 需求口径：markdown 默认预览，**其余文本一律默认编辑**（html 也不例外）
-    return /\.(md|markdown)$/i.test(name) ? 'preview' : 'source'
+    return 'source'
   }
   return 'preview'
 }
@@ -374,6 +466,30 @@ export function isDocumentTab(ref: TabRef): boolean {
     // 新建文件页签算文档：它装着用户正在写的东西，「关闭非文档」不该把它一起收掉
     ref.kind === 'draft'
   )
+}
+
+/**
+ * 判断一个页签是否允许切换为源码编辑模式：
+ * 教学文档、笔记、超级文档、新建草稿，以及非媒体、非 PDF 的外部文件和工作区文件允许编辑；
+ * 其余系统页（设置、用户中心、用量、日程、导读、思维导图、考试副本、网页、视频、插件文档、赞助者名单等）不可编辑。
+ */
+export function canTabSwitchToEdit(tab?: LearnTab | null): boolean {
+  if (!tab) return false
+  const ref = tab.ref as any
+  const kind = ref?.kind ?? (tab as any).kind
+  if (!kind) return false
+  if (kind === 'teach' || kind === 'note' || kind === 'super' || kind === 'draft') {
+    return true
+  }
+  if (kind === 'local') {
+    const p = String(ref?.path ?? (tab as any).path ?? '').toLowerCase()
+    return !isMediaFile(p) && !p.endsWith('.pdf')
+  }
+  if (kind === 'ws') {
+    const seg = String(ref?.seg ?? (tab as any).seg ?? '').toLowerCase()
+    return !isMediaFile(seg) && !seg.endsWith('.pdf')
+  }
+  return false
 }
 
 /** 右键菜单里的关闭方式 */
@@ -447,9 +563,18 @@ export function closeTabs(
   } else {
     for (const t of tabs) if (t.id !== id) closing.add(t.id)
   }
-  // 规矩：固定 tab 只能由自身直接关闭（自身关闭按钮/自身右键菜单中的「关闭」），不受非直接关闭方式影响
+  // 规矩 1：固定 tab 只能由自身直接关闭（自身关闭按钮/自身右键菜单中的「关闭」），不受非直接关闭方式影响
+  // 规矩 2：关闭其他（:tabo / mode === 'others'）不关闭拓扑图大纲页签（大纲为常驻组锚结构，tabo 对其不生效/不关闭它）
   for (const t of tabs) {
+    // 设置页是全局常驻页签：任何关闭方式（自身、force、全部）都不能把它带走
+    if (t.ref.kind === 'settings') {
+      closing.delete(t.id)
+      continue
+    }
     if (isTabPinned(t) && ((mode !== 'self' && mode !== 'force') || t.id !== id)) {
+      closing.delete(t.id)
+    }
+    if (mode === 'others' && t.ref.kind === 'outline' && t.id !== id) {
       closing.delete(t.id)
     }
   }
@@ -519,9 +644,11 @@ export function reorderTabs(tabs: LearnTab[], ids: string[]): LearnTab[] {
   }
   for (const t of tabs) if (!out.includes(t)) out.push(t)
   // 固定 tab 永远显示在最前面
-  const pinned = out.filter(isTabPinned)
+  const pinnedAll = out.filter(isTabPinned)
   const unpinned = out.filter((t) => !isTabPinned(t))
-  return [...pinned, ...unpinned]
+  // 两枚系统固定页签的相对顺序由系统钉死：智能体团队排在结构（大纲）之前；
+  // 其余固定页签（用户 pin 的文档）保持原相对位置不动
+  return [...orderSystemPinnedTabs(pinnedAll, (t) => t.ref.kind), ...unpinned]
 }
 
 /**

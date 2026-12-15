@@ -1,143 +1,64 @@
 /**
- * 本文件负责：资源管理器删除操作的**撤回**——删除前把会被连带拿走的那几片数据
- * 引用下来，Ctrl+Z 时原样接回去（见 components/learn/workspace/useExplorerUndo）。
+ * 删除撤回（V4 快照版）：**一种数据快照**，不再有 12 种 `UndoCapture` 变体。
  *
- * 为什么捕获是「引用旧片」而不是逐项克隆：store 的每次操作都返回新对象
- * （不可变更新，图操作一律如此），删除只换数组、从不改旧对象的内容——
- * 所以把旧引用收进条目里，内容就一个字节都不会变；恢复时把它们接回新数组即可。
+ * 快照由 `learn/v4/undo` 的 `captureDeleteUndo` 生成——只装「被删的那一个节点 +
+ * 它的边 + 它的坐标 + 目标根锚点」；子节点不连坐（删除后它们只是游离），所以
+ * 不需要整棵子树。这也意味着撤回只是把节点与边接回切片，再经 bridge 落回
+ * LearnStore（笔记/超级文档/试卷/视频/项目/文件各自的池子由 bridge 映射还原）。
  *
- * 覆盖面与各删除函数的级联一一对应（对不上的话，撤回就会丢东西或长出幽灵）：
- * - deleteNode（单节点）：节点、触及它的边、它的试卷、它的临时变量、它在阅读账里那一片；
- * - deleteGoal（目标是根）：整棵子树、目标本体、会话、两本账（阅读/打卡整本——目标没了
- *   它们的账不会再有新写入，整份引用原样放回就是删除前一刻）；
- * - deleteNote / removeSuperDoc：那份文档（含正文）与它那一片阅读记录（pruneDocReading 的逆）；
- * - removeExam / removeLocalFile：单条数据本身。
- *
- * **页签不恢复**：撤回还原的是数据；关掉的页签让用户自己重新打开——删完到撤回之间
- * 界面可能已经换了好几轮，硬把旧页签插回去反而会把人拽到他不看的地方。
+ * 两种例外仍在外层：
+ * - `store`：删**整个目标**（`deleteGoal`）会级联清掉所有下级、会话与两本账，
+ *   单个节点快照装不下，只能留删除前整份 store；
+ * - `local`：只是从「本地文件」列表里移除一条，磁盘不动。
  */
-import type {
-  DependencyEdge,
-  KnowledgeNode,
-  LearningGoal,
-  LearnStore,
-  LocalFile,
-  NoteFile,
-  SuperDocFile,
-  TmpEntry,
-  VideoNodeEntity,
-  FileNodeEntity,
-} from './types'
-import type { Exam } from './exam'
-import type { Conversation } from '../agent/types'
-import { scrubDetached } from './detached'
-import { findNote, notesOf } from './notes'
-import { findSuperDoc } from './superdocs'
-import { superDocsOf } from './types'
-import { sortLocalFiles } from './localfiles'
-import { withVideoMirror } from './video/nodes'
-import { goalSubtreeIds, nodeById } from './graph'
+
+import type { LearnStore } from './types'
 import { t } from '../i18n'
+import { applyGraph, graphOf } from './v4/storeGraph'
+import type { DeleteUndoSnapshot } from './v4/types'
+import { applyDeleteUndo, captureDeleteUndo } from './v4/undo'
+import { getChildren, getNode } from './v4/selectors'
 
-/** 一次可撤回的删除：捕获什么、怎么恢复，都随 kind 分派 */
 export type ExplorerUndo =
-  | {
-      kind: 'node'
-      /** 吐司用的一句话，如「删除目标「微积分」」 */
-      label: string
-      goalId: string
-      nodes: KnowledgeNode[]
-      edges: DependencyEdge[]
-      exams: Exam[]
-      /** 只在删目标是根时才有：目标本体 + 会话 */
-      goal?: LearningGoal
-      conversations: Conversation[]
-      /** 只在删目标是根时才捕获：那个目标的视频节点（绑定行，恢复时接回 + 重建资源镜像） */
-      videoNodes?: VideoNodeEntity[]
-      fileNodes?: FileNodeEntity[]
-      tmp: Record<string, Record<string, TmpEntry>>
-    }
-  | { kind: 'note'; label: string; nodeId: string; note: NoteFile }
-  | { kind: 'super'; label: string; nodeId: string; doc: SuperDocFile }
-  | { kind: 'exam'; label: string; exam: Exam }
-  | { kind: 'local'; label: string; file: LocalFile }
+  | { kind: 'node'; label: string; snapshot: DeleteUndoSnapshot; activeNodeId?: string | null }
+  | { kind: 'store'; label: string; before: LearnStore }
+  | { kind: 'local'; label: string; file: LearnStore['localFiles'][number] }
 
-
-/* ---------- 捕获（删除前调用，拿到的是旧 store） ---------- */
-
-/** 删除节点 / 目标前备货：与 deleteNode、deleteGoal 的级联逐项对应 */
+/** 单个节点（含附身大纲、游离笔记/超级文档/试卷/视频/项目/文件）的删除备货 */
 export function captureNodeDelete(store: LearnStore, nodeId: string): ExplorerUndo | null {
-  const goal = store.goals.find((g) => g.id === nodeId || g.rootNodeId === nodeId)
-  if (goal) {
-    const removed = goalSubtreeIds(store, goal.id)
-    const tmp: Record<string, Record<string, TmpEntry>> = {}
-    for (const id of removed) {
-      const bucket = store.tmp?.[id]
-      if (bucket) tmp[id] = bucket
-    }
-    const goalTitle =
-      goal.title ||
-      goal.question ||
-      (goal.rootNodeId ? store.nodes.find((n) => n.id === goal.rootNodeId)?.title : '') ||
-      t('未命名目标')
-    return {
-      kind: 'node',
-      label: t('删除目标「{0}」', goalTitle),
-      goalId: goal.id,
-      nodes: store.nodes.filter((n) => removed.has(n.id)),
-      edges: store.edges.filter((e) => removed.has(e.from) || removed.has(e.to)),
-      exams: store.exams.filter((e) => removed.has(e.nodeId)),
-      goal,
-      conversations: store.conversations.filter((c) => c.goalId === goal.id),
-      videoNodes: (store.videoNodes ?? []).filter((v) => v.goalId === goal.id),
-      fileNodes: (store.fileNodes ?? []).filter((f) => f.goalId === goal.id),
-      tmp,
-    }
+  // 目标级删除：整份 store 才是完整上下文（级联范围远超一个节点）
+  // 节点优先：同一个 id 既是节点又是目标时，这次删的是节点（与 deleteNodeInStore 同口径），
+  // 不能把撤回项捕获成整门目标——否则 Ctrl+Z 会把另一门课也回滚进来。
+  if (!store.nodes[nodeId] && store.goals.some((g) => g.id === nodeId)) {
+    const goal = store.goals.find((g) => g.id === nodeId)!
+    return { kind: 'store', label: t('删除目标「{0}」', goal.title || goal.question || t('未命名目标')), before: store }
   }
-  const node = nodeById(store, nodeId)
+  const slice = graphOf(store)
+  const node = slice.nodes[nodeId]
   if (!node) return null
-  return {
-    kind: 'node',
-    label: t('删除「{0}」', node.title),
-    goalId: node.goalId,
-    nodes: [node],
-    edges: store.edges.filter((e) => e.from === nodeId || e.to === nodeId),
-    exams: store.exams.filter((e) => e.nodeId === nodeId),
-    conversations: [],
-    tmp: store.tmp?.[nodeId] ? { [nodeId]: store.tmp[nodeId] } : {},
-  }
+  const snapshot = captureDeleteUndo(slice, nodeId)
+  return { kind: 'node', label: node.title, snapshot, activeNodeId: store.activeNodeId ?? null }
 }
 
-/** 删除一份笔记前备货（正文与它那一片阅读记录一起） */
+export function captureCanvasDelete(store: LearnStore, uuid: string): ExplorerUndo | null {
+  return captureNodeDelete(store, uuid)
+}
+
+/** 按「宿主文档 + 笔记名」定位投影里的那份笔记，再走统一的节点快照 */
 export function captureNoteDelete(store: LearnStore, nodeId: string, name: string): ExplorerUndo | null {
-  const node = nodeById(store, nodeId)
-  const note = node ? findNote(notesOf(node), name) : undefined
-  if (!node || !note) return null
-  return {
-    kind: 'note',
-    label: t('删除笔记「{0}」', note.name),
-    nodeId,
-    note: { ...note },
-  }
+  const host = getNode(store, nodeId)
+  const note = host ? getChildren(store, nodeId, 'note').find((x) => x.title === name) : undefined
+  return note ? captureNodeDelete(store, note.id) : null
 }
 
-/** 删除一份超级文档前备货（名字按真实的那一份算：findSuperDoc 不区分大小写） */
 export function captureSuperDelete(store: LearnStore, nodeId: string, name: string): ExplorerUndo | null {
-  const node = nodeById(store, nodeId)
-  const doc = node ? findSuperDoc(superDocsOf(node), name) : undefined
-  if (!node || !doc) return null
-  return {
-    kind: 'super',
-    label: t('删除超级文档「{0}」', doc.name),
-    nodeId,
-    doc: { ...doc },
-  }
+  const host = getNode(store, nodeId)
+  const sup = host ? getChildren(store, nodeId, 'superdoc').find((x) => x.title === name) : undefined
+  return sup ? captureNodeDelete(store, sup.id) : null
 }
 
-/** 删除一份试卷前备货（含全部考试记录——撤回要原样带回来） */
 export function captureExamDelete(store: LearnStore, examId: string): ExplorerUndo | null {
-  const exam = store.exams.find((e) => e.id === examId)
-  return exam ? { kind: 'exam', label: t('删除试卷《{0}》', exam.title), exam: { ...exam } } : null
+  return captureNodeDelete(store, examId)
 }
 
 /** 从本地文件列表移除一条前备货（磁盘上的文件不动，撤回只是把它接回列表） */
@@ -150,80 +71,31 @@ export function captureLocalRemove(store: LearnStore, path: string): ExplorerUnd
 
 /** 撤回一次删除；东西已经不在（节点被连根删过、store 换过用户等）时返回 ok:false 与一句话 */
 export function applyUndo(store: LearnStore, entry: ExplorerUndo): { store: LearnStore; ok: boolean; message: string } {
-  let s = store
-  if (entry.kind === 'node') {
-    const present = new Set(s.nodes.map((n) => n.id))
-    const backNodes = entry.nodes.filter((n) => !present.has(n.id))
-    if (backNodes.length !== entry.nodes.length) {
-      return { store, ok: false, message: t('撤回失败：部分数据已经存在（可能重复撤回）') }
+  if (entry.kind === 'local') {
+    if (store.localFiles.some((f) => f.path === entry.file.path)) {
+      return { store, ok: false, message: t('撤回失败：这条文件已经在列表里了') }
     }
-    const goal = entry.goal
-    if (goal && !s.goals.some((g) => g.id === goal.id)) {
-      s = {
-        ...s,
-        goals: [...s.goals, goal],
-        conversations: [...s.conversations, ...entry.conversations.filter((c) => !s.conversations.some((x) => x.id === c.id))],
-      }
-    }
-    const edgeKey = new Set(s.edges.map((e) => e.from + '\u0001' + e.to))
-    const examIds = new Set(s.exams.map((e) => e.id))
-    let next: LearnStore = {
-      ...s,
-      nodes: [...s.nodes, ...backNodes],
-      edges: [...s.edges, ...entry.edges.filter((e) => !edgeKey.has(e.from + '\u0001' + e.to))],
-      exams: [...s.exams, ...entry.exams.filter((e) => !examIds.has(e.id))],
-      tmp: { ...s.tmp, ...entry.tmp },
-    }
-    // 视频节点原样接回（引用旧片，不会重复——删除时是按 goalId 摘的），资源镜像随之重建
-    if (entry.videoNodes?.length) {
-      const back = entry.videoNodes.filter((v) => !(s.videoNodes ?? []).some((x) => x.id === v.id))
-      if (back.length) next = withVideoMirror({ ...next, videoNodes: [...(next.videoNodes ?? []), ...back] })
-    }
-    if (entry.fileNodes?.length) {
-      const back = entry.fileNodes.filter((f) => !(s.fileNodes ?? []).some((x) => x.id === f.id))
-      if (back.length) next = { ...next, fileNodes: [...(next.fileNodes ?? []), ...back] }
-    }
-    // 节点带回来的挂件以节点记录里的那份为准：游离池里的孤儿副本（删除时挪进去的）清掉
-    const restoredIds = new Set(
-      backNodes.flatMap((n) => [...(n.notes ?? []).map((x) => x.id), ...(n.superdocs ?? []).map((x) => x.id)]),
-    )
-    next = scrubDetached(next, restoredIds)
-    return { store: next, ok: true, message: t('已撤回：{0}', entry.label) }
+    return { store: { ...store, localFiles: [...store.localFiles, entry.file] }, ok: true, message: t('已撤回：{0}', entry.label) }
   }
-  if (entry.kind === 'note') {
-    const node = nodeById(s, entry.nodeId)
-    if (!node) return { store, ok: false, message: t('撤回失败：那个节点已经不在了') }
-    if (findNote(notesOf(node), entry.note.name)) return { store, ok: false, message: t('已有一份同名笔记，没有重复撤回') }
-    let next: LearnStore = {
-      ...s,
-      nodes: s.nodes.map((n) =>
-        n.id === entry.nodeId ? { ...n, notes: [...notesOf(n), entry.note], updatedAt: Date.now() } : n,
-      ),
-    }
-    return { store: next, ok: true, message: t('已撤回：{0}', entry.label) }
+
+  if (entry.kind === 'store') {
+    return { store: entry.before, ok: true, message: t('已撤回：{0}', entry.label) }
   }
-  if (entry.kind === 'super') {
-    const node = nodeById(s, entry.nodeId)
-    if (!node) return { store, ok: false, message: t('撤回失败：那个节点已经不在了') }
-    if (findSuperDoc(superDocsOf(node), entry.doc.name)) return { store, ok: false, message: t('已有一份同名超级文档，没有重复撤回') }
-    let next: LearnStore = {
-      ...s,
-      nodes: s.nodes.map((n) =>
-        n.id === entry.nodeId ? { ...n, superdocs: [...superDocsOf(n), entry.doc], updatedAt: Date.now() } : n,
-      ),
-    }
-    return { store: next, ok: true, message: t('已撤回：{0}', entry.label) }
+
+  const slice = graphOf(store)
+  // 重复撤回：节点与边都还在 = 这一笔已经撤过了，明确拒绝而不是静默重复
+  const nodesPresent = entry.snapshot.nodes.every((n) => !!slice.nodes[n.id])
+  const edgesPresent = entry.snapshot.edges.every((e) => slice.edges.some((x) => x.from === e.from && x.to === e.to && (x.slot ?? '') === (e.slot ?? '')))
+  if (nodesPresent && edgesPresent) {
+    return { store, ok: false, message: t('撤回失败：这条数据已经存在（可能重复撤回）') }
   }
-  if (entry.kind === 'exam') {
-    if (s.exams.some((e) => e.id === entry.exam.id)) return { store, ok: false, message: t('这份试卷已经在了，没有重复撤回') }
-    return { store: { ...s, exams: [...s.exams, entry.exam] }, ok: true, message: t('已撤回：{0}', entry.label) }
-  }
-  if (s.localFiles.some((f) => f.path === entry.file.path)) {
-    return { store, ok: false, message: t('这个文件已经在列表里，没有重复撤回') }
-  }
+  const next = applyDeleteUndo(slice, entry.snapshot)
+  const restored = applyGraph(store, next)
+  // 焦点回退：撤回节点后光标回到它（V3 字段仍在，Phase 3B 再随 store 一起迁）
+  const focus = getNode(restored, entry.activeNodeId)?.id === entry.activeNodeId ? entry.activeNodeId : restored.activeNodeId
   return {
-    store: { ...s, localFiles: sortLocalFiles([...s.localFiles, entry.file]) },
+    store: { ...restored, activeNodeId: focus ?? restored.activeNodeId },
     ok: true,
-    message: t('已撤回：{0}', entry.label),
+    message: t('已撤回：{0}', entry.label || t('删除内容')),
   }
 }

@@ -38,14 +38,14 @@ const tab = (ref: TabRef, extra: Partial<LearnTab> = {}): LearnTab => ({
 })
 
 const teach = (nodeId: string): TabRef => ({ kind: 'teach', nodeId })
-const note = (nodeId: string, name: string): TabRef => ({ kind: 'note', nodeId, note: name })
+const note = (nodeId: string, _name?: string): TabRef => ({ kind: 'note', nodeId })
 const local = (path: string): TabRef => ({ kind: 'local', path })
 
 describe('页签的身份', () => {
   it('三种来源各有一个前缀，互不撞车', () => {
     // 前缀把三个命名空间分开：节点 id 与磁盘路径都不可能偶然变成对方
     expect(tabKey(teach('n1'))).toBe('t:n1')
-    expect(tabKey(note('n1', '错题本'))).toBe('n:n1:错题本')
+    expect(tabKey(note('n1', '错题本'))).toBe('n:n1')
     expect(tabKey(local('C:/a/b.md'))).toBe('l:C:/a/b.md')
   })
 
@@ -54,6 +54,14 @@ describe('页签的身份', () => {
     expect(list).toHaveLength(1)
     // 顺序也不能变：页签的位置是用户认路的一部分
     expect(list[0].createdAt).toBe(1)
+  })
+
+  it('终端控制台页签：拥有独立身份，不挂在任何节点，标题为终端且不可切换为源码编辑', () => {
+    const termRef: TabRef = { kind: 'terminal' }
+    expect(tabKey(termRef)).toBe('term:terminal')
+    expect(tabTitle(termRef, () => undefined)).toBe('终端')
+    expect(tabNodeId(termRef)).toBeNull()
+    expect(tabTrail(termRef, () => '')).toBe('')
   })
 
   it('页签挂在哪个节点上：本地文件不属于任何节点', () => {
@@ -80,7 +88,7 @@ describe('页签的身份', () => {
     // 文件名在盘根上：没有目录可说，给空串（上层据此不显示后缀）
     expect(tabTrail(local('notes.md'), path)).toBe('')
     // 试卷副本的名字里已经带着考试时间，再加路径只是噪声
-    expect(tabTrail({ kind: 'exam', nodeId: 'n1', examId: 'e1', attemptId: 'a1' }, path)).toBe('')
+    expect(tabTrail({ kind: 'exam', nodeId: 'e1', attemptId: 'a1' }, path)).toBe('')
   })
 
   it('本地文件页签标题优先使用自定义 title，缺省退回文件名', () => {
@@ -117,10 +125,13 @@ describe('页签的身份', () => {
     expect(tabNodeId(mind)).toBeNull()
     expect(tabTrail(mind, () => '极限', (gid) => '目标' + gid)).toBe('目标g1')
     expect(tabTitle(mind, () => '随便')).toBe('记忆管理')
-    const agentSettings: TabRef = { kind: 'agentSettings' }
-    expect(tabKey(agentSettings)).toBe('set:agent')
-    expect(tabNodeId(agentSettings)).toBeNull()
-    expect(tabTitle(agentSettings, () => '随便')).toBe('超级导师设置')
+    // 单智能体设置：**按 agent 一枚**，标题带这位的显示名——与设置页的「全局智能体」分页
+    // （那枚是 `set:settings`）一眼分得开（2026-12-02 用户报过两者接串）
+    const agentProfile: TabRef = { kind: 'agentProfile', agentId: 'tutor' }
+    expect(tabKey(agentProfile)).toBe('ap:tutor')
+    expect(tabNodeId(agentProfile)).toBeNull()
+    expect(tabTrail(agentProfile, () => '极限')).toBe('')
+    expect(tabTitle(agentProfile, () => '随便')).toBe('导师龟 · 智能体设置')
     const outlineGoal: TabRef = { kind: 'outline', nodeId: 'g1', goalId: 'g1' }
     expect(tabKey(outlineGoal)).toBe('o:g1')
     expect(tabNodeId(outlineGoal)).toBe('g1')
@@ -130,15 +141,16 @@ describe('页签的身份', () => {
 })
 
 describe('默认视图', () => {
-  it('教学文档与笔记都是 Markdown，默认看渲染结果', () => {
+  it('教学文档默认看渲染结果；笔记默认进编辑（口径改动：笔记默认编辑与分栏预览）', () => {
     expect(viewOf(tab(teach('n1')))).toBe('preview')
-    expect(viewOf(tab(note('n1', '笔记')))).toBe('preview')
+    expect(viewOf(tab(note('n1', '笔记')))).toBe('source')
   })
 
-  it('本地文件按扩展名：md 默认预览，媒体进媒体预览，其余文本一律编辑', () => {
-    expect(viewOf(tab(local('C:/a/x.md')))).toBe('preview')
-    expect(viewOf(tab(local('C:/a/x.markdown')))).toBe('preview')
-    // 口径改了：除 markdown 外的文本（含 html）默认都是编辑模式
+  it('本地文件按扩展名：md/html 默认编辑（分栏预览由 LiveSplitPreview 默认展开），媒体进媒体预览，其余文本一律编辑', () => {
+    // 合并页面后的口径：笔记 / markdown / html 打开默认进编辑模式并自动展开分栏预览
+    expect(viewOf(tab(local('C:/a/x.md')))).toBe('source')
+    expect(viewOf(tab(local('C:/a/x.markdown')))).toBe('source')
+    expect(viewOf(tab(local('C:/a/x.html')))).toBe('source')
     expect(viewOf(tab(local('C:/a/x.HTML')))).toBe('source')
     // txt 没有渲染器：硬给一个「预览」只会是一片空白
     expect(viewOf(tab(local('C:/a/x.txt')))).toBe('source')
@@ -147,9 +159,10 @@ describe('默认视图', () => {
     expect(viewOf(tab(local('C:/a/x.mp4')))).toBe('media')
   })
 
-  it('用户手动选过的视图优先，且只作用于那一个页签', () => {
+  it('教学文档默认阅读；用户手动选过的模式优先，且只作用于那一个页签', () => {
+    expect(viewOf(tab(teach('n1')))).toBe('preview')
     const a = tab(local('C:/a/x.md'), { view: 'source' })
-    const b = tab(local('C:/a/y.md'))
+    const b = tab(local('C:/a/y.md'), { view: 'preview' })
     expect(viewOf(a)).toBe('source')
     expect(viewOf(b)).toBe('preview')
   })
@@ -185,6 +198,15 @@ describe('关闭页签', () => {
   it('关掉最右边那一个：右边没有了就往左落', () => {
     const r = closeTabs(tabs, ids[2], 'self', ids[2])
     expect(r.active).toBe(ids[1])
+  })
+
+  it('落点只认可见页签：整格都藏起来时补空白，不激活原本看不见的页签', () => {
+    const two = [tab(teach('a')), tab(teach('b'))]
+    const r = closeTabs(two, tabKey(teach('a')), 'self', tabKey(teach('a')), undefined, (t) => t.id !== tabKey(teach('b')))
+    expect(r.active).not.toBe(tabKey(teach('b')))
+    expect(r.tabs.some((t) => t.id === r.active && t.ref.kind === 'blank')).toBe(true)
+    // 藏着的页签本体没有被删：切到它所属目标时还在
+    expect(r.tabs.map((t) => t.id)).toContain(tabKey(teach('b')))
   })
 
   it('关别人不该把我正在看的这个换掉', () => {
@@ -224,18 +246,18 @@ describe('关闭页签', () => {
   })
 })
 
-describe('笔记改名要连页签一起改', () => {
-  it('身份换成新名字，视图与创建时间留着', () => {
-    const before = [tab(note('n1', '笔记'), { view: 'source' })]
-    const after = replaceTabRef(before, note('n1', '笔记'), note('n1', '错题本'))
-    expect(after[0].id).toBe(tabKey(note('n1', '错题本')))
+describe('页签换形（真正换一种 ref）', () => {
+  it('身份换成新形状，视图与创建时间留着', () => {
+    const before = [tab({ kind: 'draft', key: 'k1' }, { view: 'source' })]
+    const after = replaceTabRef(before, { kind: 'draft', key: 'k1' }, local('C:/x.md'))
+    expect(after[0].id).toBe(tabKey(local('C:/x.md')))
     expect(after[0].view).toBe('source')
     expect(after[0].createdAt).toBe(before[0].createdAt)
   })
 
-  it('没开过那份笔记时原样返回（不凭空造一个页签）', () => {
+  it('没开过那枚页签时原样返回（不凭空造一个页签）', () => {
     const before = [tab(teach('n1'))]
-    expect(replaceTabRef(before, note('n1', '笔记'), note('n1', '错题本'))).toBe(before)
+    expect(replaceTabRef(before, note('note1'), local('C:/x.md'))).toBe(before)
   })
 })
 
@@ -249,10 +271,16 @@ describe('页签标题', () => {
     expect(tabTitle(teach('没了'), () => undefined)).toBe('已删除的节点')
   })
 
-  it('笔记用笔记名，本地文件用文件名', () => {
-    expect(tabTitle(note('n1', '错题本'), () => '节点')).toBe('错题本')
+  it('笔记用笔记节点的名字，本地文件用文件名', () => {
+    expect(tabTitle(note('note1'), (id) => (id === 'note1' ? '错题本' : undefined))).toBe('错题本')
     expect(tabTitle(local('C:/a/b/笔记.md'), () => undefined)).toBe('笔记.md')
     expect(fileNameOf('C:\\a\\b\\笔记.md')).toBe('笔记.md')
+  })
+
+  it('网页卡点开的那一页用节点名，普通网页页签照旧兜底域名', () => {
+    const bound = tabTitle({ kind: 'web', url: 'https://a.com/x', key: 'k', fileNodeId: 'w1' }, (id) => (id === 'w1' ? '示例文章' : undefined))
+    expect(bound).toBe('示例文章')
+    expect(tabTitle({ kind: 'web', url: 'https://a.com/x', key: 'k' }, () => undefined)).toBe('a.com')
   })
 })
 
@@ -274,6 +302,27 @@ describe('拖动排序与左右切换', () => {
     expect(reorderTabs(list, [b.id, b.id, a.id]).map((t) => t.id)).toEqual([b.id, a.id, c.id])
     // 空列表：原样返回
     expect(reorderTabs(list, []).map((t) => t.id)).toEqual([a.id, b.id, c.id])
+  })
+
+  it('智能体团队固定页签始终排在结构（大纲）固定页签之前', () => {
+    const doc = tab({ kind: 'teach', nodeId: 'a' })
+    const oTab = tab({ kind: 'outline', nodeId: 'n1' })
+    const teamTab = tab({ kind: 'agentTeam', goalId: 'g1' })
+    // 物理顺序里团队在结构之后：重排时被提到结构之前
+    expect(reorderTabs([doc, oTab, teamTab], [doc.id, oTab.id, teamTab.id]).map((t) => t.id)).toEqual([
+      teamTab.id,
+      oTab.id,
+      doc.id,
+    ])
+    // 拖拽 / 落盘状态里排成什么样，读回来也钉回这个相对顺序
+    expect(reorderTabs([oTab, teamTab, doc], [oTab.id, teamTab.id, doc.id]).map((t) => t.id)).toEqual([
+      teamTab.id,
+      oTab.id,
+      doc.id,
+    ])
+    // 没有团队页签时其余固定页签的相对位置不动
+    const pinnedDoc = { ...tab({ kind: 'teach', nodeId: 'b' }), pinned: true }
+    expect(reorderTabs([oTab, pinnedDoc], [oTab.id, pinnedDoc.id]).map((t) => t.id)).toEqual([oTab.id, pinnedDoc.id])
   })
 
   it('循环切换：到头绕回另一端', () => {

@@ -1,4 +1,4 @@
-import { AppWindow, Bot, BookOpen, Brain, CalendarClock, ChartColumn, FilePlus, Folder, FolderOpen, Globe, GraduationCap, HardDrive, Heart, ListTree, Loader2, MonitorPlay, NotebookPen, Package, Puzzle, Settings2 } from 'lucide-react'
+import { AppWindow, Bot, BookOpen, Brain, CalendarClock, ChartColumn, FilePlus, FileText, Folder, FolderOpen, Globe, GraduationCap, HardDrive, Heart, ListTree, Loader2, MonitorPlay, NotebookPen, Package, Puzzle, ScrollText, Settings2, Terminal, UserRound, Users } from 'lucide-react'
 
 /**
  * 文档类型的**视觉身份**：一种类型一个图标、一个颜色。
@@ -15,17 +15,23 @@ export type DocKindKey =
   | 'super'
   | 'exam'
   | 'outline'
+  | 'guide'
   | 'local'
   | 'ws'
   | 'web'
   | 'video'
-  | 'pluginDoc'
   | 'sponsors'
   | 'settings'
+  | 'pluginPage'
+  | 'user'
+  | 'terminal'
   | 'usage'
   | 'schedule'
   | 'mind'
-  | 'agentSettings'
+  // 单智能体设置页（kind = agentProfile）：一枚 agent 一份，与「全局智能体」分页同族不同图标
+  | 'agentProfile'
+  | 'prompt'
+  | 'agentTeam'
   | 'blank'
   | 'draft'
 
@@ -35,17 +41,22 @@ const DOC_TYPE_COLOR: Record<DocKindKey, string> = {
   super: '#a066d6', // 紫：超级文档
   exam: '#c0563a', // 朱：试卷（含它的历次考试）
   outline: '#2e8b6e', // 松绿：大纲页（结构化的路线图）
+  guide: '#3f7f68', // 松绿同族的深色：大纲导读（大纲的伴读讲解，与大纲页一族不同调）
   local: '#98928a', // 中性灰：外部文件
   ws: '#7c8f4f', // 橄榄：工作区（项目）内部文件——与外部文件的灰明确分开
   web: '#2aa1b8', // 青：网页（内置浏览器）
   video: '#5d6ac4', // 靛蓝：视频学习（实验）——介于网页的青与超级文档的紫之间，谁也不撞
-  pluginDoc: '#8a6d3b', // 土金：插件开发文档——参考手册的气质，与正文的黑白区分开
   sponsors: '#e11d48', // 玫瑰红：赞助者名单与致谢
   settings: '#7c8698', // 蓝灰：系统页（设置）——与哪一类学习内容都不同族
+  pluginPage: '#8b5cf6', // 紫罗兰：插件自己控制的配置页，与系统设置区分开
+  user: '#d97706', // 琥珀橙：用户中心页
+  terminal: '#10b981', // 翡翠绿：终端控制台（命令行环境经典绿）
   usage: '#7c8698', // 蓝灰：系统页（用量统计），与设置同族同色、图标不同
   schedule: '#c47a3d', // 陶土橙：日程表（时间与约定，与朱红的试卷、琥珀的笔记都不撞）
   mind: '#7c8698', // 蓝灰：系统页（记忆管理），系统页同族
-  agentSettings: '#7c8698', // 蓝灰：系统页（超级导师设置），系统页同族
+  agentProfile: '#5a7fa8', // 蓝灰偏青：单智能体设置（系统页一族，但一眼与设置页分开：这是「某一位」的）
+  prompt: '#8a6d3b', // 土金：内置提示词（只读档案，与设置页同属系统向的参考材料）
+  agentTeam: '#6366f1', // 靛紫：智能体团队协同
   blank: '#8c8c8c', // 浅中性灰：空白页签
   draft: '#6f8fb0', // 雾蓝：新建文件（还没落定的那一份，与「外部文件的灰」分开）
 }
@@ -101,24 +112,35 @@ export function DocTypeIcon({ kind, size = 11 }: { kind: DocKindKey; size?: numb
       <GraduationCap size={size} />
     ) : kind === 'outline' ? (
       <ListTree size={size} />
+    ) : kind === 'guide' ? (
+      <ScrollText size={size} />
     ) : kind === 'web' ? (
       <Globe size={size} />
     ) : kind === 'video' ? (
       <MonitorPlay size={size} />
-    ) : kind === 'pluginDoc' ? (
-      <Puzzle size={size} />
     ) : kind === 'sponsors' ? (
       <Heart size={size} />
     ) : kind === 'settings' ? (
       <Settings2 size={size} />
+    ) : kind === 'pluginPage' ? (
+      <Puzzle size={size} />
+    ) : kind === 'user' ? (
+      <UserRound size={size} />
+    ) : kind === 'terminal' ? (
+      <Terminal size={size} />
     ) : kind === 'usage' ? (
       <ChartColumn size={size} />
     ) : kind === 'schedule' ? (
       <CalendarClock size={size} />
     ) : kind === 'mind' ? (
       <Brain size={size} />
-    ) : kind === 'agentSettings' ? (
-      <Bot size={size} />) : kind === 'blank' ? (
+    ) : kind === 'agentProfile' ? (
+      <Bot size={size} />
+    ) : kind === 'prompt' ? (
+      <FileText size={size} />
+    ) : kind === 'agentTeam' ? (
+      <Users size={size} />
+    ) : kind === 'blank' ? (
       <BlankPageGlyph size={size} />
     ) : kind === 'draft' ? (
       <FilePlus size={size} />

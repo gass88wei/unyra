@@ -1,22 +1,40 @@
 /**
- * 这个文件负责什么：真实文件系统的受控 api 装配（files.*）——读写编辑、列举、建删与
+ * 这个文件负责什么：真实文件系统的 api 装配（files.*）——读写编辑、列举、建删与
  * 移动复制，全部经宿主原生桥（见 api/native.ts 的 getNativeFiles）。
- * **敏感区（口径一行不能动）**：
- * - resolveSandboxedPath 的路径映射（用户作用域根、笔记/ notes/ 快捷形式、绝对路径放行、
- *   skills/ 到数据根的映射、users/ 前缀识别）；
- * - filesAccessError 的放行校验先于一切 IO；
- * - chat.json 是系统核心会话状态，写 / 改 / 列 / 删都有硬挡；
- * - files.write/edit 落盘成功后的 syncFileToStore 双写（根治正文被空 Store 覆盖的 A2）
- *   与 vfsBus 外部变更通知、skills 目录变动触发 loadSkillsFromDisk。
+ *
+ * **权限面已整体拆掉（用户 2026-12-02）**：原先 dataPaths 的 classifyDataPath /
+ * filesAccessError 会把「应用数据」拦下、只放行 workspace/static 与用户放行的外部目录，
+ * 主进程侧还有 checkPathPermission 复核。现在读写彻底放开：路径解析完直接 IO。
+ * 要读要写应用数据，自己用对应组的 api（节点数据走 node、临时变量走 tmp……），
+ * 但 files.* 不再拦你——拦了也只是逼模型绕路，白白多一轮。
+ *
+ * 还留下的两条是**数据完整性**，不是权限：chat.json 这类系统核心状态不许由脚本
+ * 直接写（宿主自己管）；files.write/edit 落盘成功后的 syncFileToStore 双写
+ * （根治正文被空 Store 覆盖的 A2）与 vfsBus 外部变更通知。
  */
 import { asRecord, asText } from '../refs'
 import { wrapApi } from '../wrap'
-import { filesAccessError } from '../dataPaths'
 import { vfsBus } from '../../../vfs'
-import { userAbsPath, userAbsPrefix, storageAbsPath } from '../../../lib/storage'
-import { loadSkillsFromDisk } from '../../skill/fs'
+import { userAbsPath, userAbsPrefix } from '../../../lib/storage'
 import { getNativeFiles } from './native'
+import { updateNode } from '../../../learn/v4/ops'
 import type { SandboxCall, SandboxOptions } from '../types'
+
+/** v2 时代的「笔记/」「notes/」快捷路径已在 Phase 2 退役（正文只走 api.node.*） */
+const legacyNotePrefix = (raw: string): boolean => /^(?:笔记|notes)\//.test(raw.trim().replace(/\\/g, '/'))
+
+/** 字节转 base64（分块拼，避免大文件把 String.fromCharCode 的参数表撑爆） */
+function toBase64(bytes: Uint8Array): string {
+  let out = ''
+  const chunk = 0x8000
+  for (let i = 0; i < bytes.length; i += chunk) {
+    out += String.fromCharCode(...bytes.subarray(i, i + chunk))
+  }
+  return btoa(out)
+}
+
+const LEGACY_NOTE_HINT =
+  '「笔记/…」「notes/…」快捷路径已废弃：正文改用 api.node.get(笔记 id) 读、api.node.update 写；文件读写请给 docs/… 或绝对路径'
 
 /** 真实文件系统域：files.read/write/edit/list/stat/mkdir/copy/move/delete（+ files.download 在 workspace 组） */
 export function installFiles(api: Record<string, unknown>, opts: SandboxOptions, log: SandboxCall[]): void {
@@ -32,16 +50,6 @@ export function installFiles(api: Record<string, unknown>, opts: SandboxOptions,
       return userAbsPrefix()?.replace(/\\/g, '/') ?? p
     }
 
-    // 快捷形式支持：若以 笔记/ 或 notes/ 开头，自动解析至当前打开节点的笔记目录
-    if (p.startsWith('笔记/') || p.startsWith('notes/')) {
-      const noteName = p.replace(/^(?:笔记|notes)\//, '').replace(/\.md$/, '')
-      const curDoc = opts.resolveDoc('')
-      if (curDoc.ok) {
-        const label = curDoc.ref.label.replace(/\\/g, '/')
-        p = `docs/${label}.notes/${noteName}.md`
-      }
-    }
-
     // 绝对路径（Windows 盘符如 C:/ 或 POSIX 绝对路径）原样放行，供白名单校验
     if (/^[A-Za-z]:\//.test(p) || p.startsWith('/')) {
       return p
@@ -50,19 +58,17 @@ export function installFiles(api: Record<string, unknown>, opts: SandboxOptions,
     if (p.startsWith('users/')) {
       return p
     }
-    // 技能目录：skills/... 位于数据根目录（与 users/ 平级），直接映射到 {root}/skills/...
-    if (p === 'skills' || p.startsWith('skills/')) {
-      const absSkills = storageAbsPath(p)
-      if (absSkills) return absSkills.replace(/\\/g, '/')
-    }
+    // 技能目录已随能力面裁剪下线；skills/ 不再享有 files 的特殊映射
     // 相对路径（docs/...、workflows/...、stats/...、tmp/...）一律解析为当前用户目录下的绝对路径
     const abs = userAbsPath(p)
     return abs ? abs.replace(/\\/g, '/') : p
   }
 
   /**
-   * 将写入磁盘的教学正文或大纲双向同步至当前内存 Store 及快照。
-   * 彻底根治 A2（正文写入被 UI 空 Store 覆盖清空为 0 字节的问题）。
+   * 落盘成功后把正文同步回内存 store（根治 A2：正文被 UI 空 Store 覆盖清空）。
+   *
+   * Phase 2 起不再有 docOps：正文写回一律落 `learn/v4` 的节点算子——
+   * 教学文档 / 笔记走 `nodes.writeDoc`，大纲走 `updateNode('o:{文档 id}')`。
    */
   const syncFileToStore = (filePath: string, content?: string) => {
     if (typeof content !== 'string') return
@@ -70,38 +76,37 @@ export function installFiles(api: Record<string, unknown>, opts: SandboxOptions,
       const norm = filePath.replace(/\\/g, '/')
       const matchDoc = norm.match(/(?:^|\/)docs\/(.+)$/)
       if (!matchDoc) return
-      const relDoc = matchDoc[1] // 例如 '微积分/极限/极限.md' 或 '微积分/极限/极限.outline.json' 或 '微积分/极限.notes/错题本.md'
+      const relDoc = matchDoc[1]
       const isOutline = relDoc.endsWith('.outline.json')
       const isMd = relDoc.endsWith('.md')
       if (!isOutline && !isMd) return
 
-      // 处理笔记模式: *.notes/*.md
       const noteMatch = relDoc.match(/(?:^|\/)([^/]+)\.notes\/([^/]+)\.md$/)
       if (noteMatch) {
         const nodeTarget = noteMatch[1]
         const noteName = noteMatch[2]
         const resolved = opts.resolveDoc(nodeTarget)
-        if (resolved.ok && opts.docOps?.write) {
-          opts.docOps.write(resolved.ref.id, 'note', noteName, content)
-        }
+        if (resolved.ok) opts.nodes?.writeDoc(resolved.ref.id, 'note', noteName, content)
         return
       }
 
-      const cleanTarget = relDoc
-        .replace(/\.outline\.json$/, '')
-        .replace(/\.md$/, '')
+      const cleanTarget = relDoc.replace(/\.outline\.json$/, '').replace(/\.md$/, '')
       const resolved = opts.resolveDoc(cleanTarget)
       if (!resolved.ok) return
       const nodeId = resolved.ref.id
 
-      if (isMd && opts.docOps?.write) {
+      if (isMd) {
         const kind = resolved.ref.kind === 'note' ? 'note' : 'teaching'
-        opts.docOps.write(nodeId, kind, resolved.ref.note, content)
-      } else if (isOutline) {
-        // 大纲镜像：解析成对象交给大纲节点的 editContent（节点宇宙的正规写入口）
+        opts.nodes?.writeDoc(nodeId, kind, resolved.ref.note, content)
+      } else if (isOutline && opts.nodes) {
         try {
-          const parsed = JSON.parse(content)
-          opts.nodes?.service()?.get('o:' + nodeId)?.editContent(parsed)
+          const parsed = JSON.parse(content) as Record<string, unknown>
+          const outlineId = 'o:' + nodeId
+          const slice = opts.nodes.slice()
+          if (slice.nodes[outlineId]) {
+            const r = updateNode(slice, outlineId, { data: parsed })
+            if (r.ok) opts.nodes.commit(r.state)
+          }
         } catch {
           // 忽略非标准 json
         }
@@ -136,11 +141,10 @@ export function installFiles(api: Record<string, unknown>, opts: SandboxOptions,
 
   wrapApi(api, 'files.read', async (args) => {
     const rawP = asText(args[0])
+    if (legacyNotePrefix(rawP)) return { ok: false, error: LEGACY_NOTE_HINT }
     const resolved = resolveSandboxedDocPath(rawP)
     if (!resolved.ok) return { ok: false, error: resolved.error }
     const p = resolved.path
-    const denied = filesAccessError(rawP || p, 'read')
-    if (denied) return denied
     const optArg = args[1]
     const opt = typeof optArg === 'string' ? { encoding: optArg } : asRecord(optArg)
     const nf = getNativeFiles()
@@ -154,11 +158,10 @@ export function installFiles(api: Record<string, unknown>, opts: SandboxOptions,
 
   wrapApi(api, 'files.write', async (args) => {
     const rawP = asText(args[0])
+    if (legacyNotePrefix(rawP)) return { ok: false, error: LEGACY_NOTE_HINT }
     const resolved = resolveSandboxedDocPath(rawP)
     if (!resolved.ok) return { ok: false, error: resolved.error }
     const p = resolved.path
-    const denied = filesAccessError(rawP || p, 'write')
-    if (denied) return denied
     if (isProtectedChatFile(p)) {
       return { ok: false, error: 'chat.json 属于系统核心会话状态，禁止由脚本直接写入或修改' }
     }
@@ -185,20 +188,16 @@ export function installFiles(api: Record<string, unknown>, opts: SandboxOptions,
     if (res.ok) {
       syncFileToStore(rawP, content)
       vfsBus.notifyExternalChange({ path: p, action: 'write', content, source: 'agent' })
-      if (p.includes('/skills/') || p.endsWith('/skills') || p.includes('\\skills\\') || p.endsWith('\\skills')) {
-        void loadSkillsFromDisk()
-      }
     }
     return res
   }, log)
 
   wrapApi(api, 'files.edit', async (args) => {
     const rawP = asText(args[0])
+    if (legacyNotePrefix(rawP)) return { ok: false, error: LEGACY_NOTE_HINT }
     const resolved = resolveSandboxedDocPath(rawP)
     if (!resolved.ok) return { ok: false, error: resolved.error }
     const p = resolved.path
-    const denied = filesAccessError(rawP || p, 'edit')
-    if (denied) return denied
     if (isProtectedChatFile(p)) {
       return { ok: false, error: 'chat.json 属于系统核心会话状态，禁止由脚本直接修改' }
     }
@@ -246,17 +245,12 @@ export function installFiles(api: Record<string, unknown>, opts: SandboxOptions,
         // ignore
       }
       vfsBus.notifyExternalChange({ path: p, action: 'edit', content: latestContent, source: 'agent' })
-      if (p.includes('/skills/') || p.endsWith('/skills') || p.includes('\\skills\\') || p.endsWith('\\skills')) {
-        void loadSkillsFromDisk()
-      }
     }
     return res
   }, log)
 
   wrapApi(api, 'files.list', async (args) => {
     const rawP = args.length ? asText(args[0]) : '.'
-    const denied = filesAccessError(rawP, 'list')
-    if (denied) return denied
     const p = resolveSandboxedPath(rawP)
     const nf = getNativeFiles()
     if (!nf) return { ok: true, path: p, entries: [] }
@@ -272,8 +266,6 @@ export function installFiles(api: Record<string, unknown>, opts: SandboxOptions,
 
   wrapApi(api, 'files.stat', async (args) => {
     const rawP = asText(args[0])
-    const denied = filesAccessError(rawP, 'stat')
-    if (denied) return denied
     const p = resolveSandboxedPath(rawP)
     const nf = getNativeFiles()
     if (!nf) return { ok: true, stat: { exists: true, isDirectory: false, isFile: true, size: 0, mtimeMs: 0, ctimeMs: 0 } }
@@ -282,8 +274,6 @@ export function installFiles(api: Record<string, unknown>, opts: SandboxOptions,
 
   wrapApi(api, 'files.mkdir', async (args) => {
     const rawP = asText(args[0])
-    const denied = filesAccessError(rawP, 'mkdir')
-    if (denied) return denied
     const p = resolveSandboxedPath(rawP)
     const nf = getNativeFiles()
     if (!nf) return { ok: true }
@@ -294,8 +284,6 @@ export function installFiles(api: Record<string, unknown>, opts: SandboxOptions,
     const from = resolveSandboxedPath(asText(args[0]))
     const to = resolveSandboxedPath(asText(args[1]))
     const opt = asRecord(args[2])
-    const denied = filesAccessError(asText(args[0]) || from, 'copy') ?? filesAccessError(asText(args[1]) || to, 'copy')
-    if (denied) return denied
     const nf = getNativeFiles()
     if (!nf) return { ok: true }
     return await nf.copy(from, to, { overwrite: opt.overwrite !== false })
@@ -304,17 +292,39 @@ export function installFiles(api: Record<string, unknown>, opts: SandboxOptions,
   wrapApi(api, 'files.move', async (args) => {
     const from = resolveSandboxedPath(asText(args[0]))
     const to = resolveSandboxedPath(asText(args[1]))
-    const denied = filesAccessError(asText(args[0]) || from, 'move') ?? filesAccessError(asText(args[1]) || to, 'move')
-    if (denied) return denied
     const nf = getNativeFiles()
     if (!nf) return { ok: true }
     return await nf.move(from, to)
   }, log)
 
+  /**
+   * 下载远程文件到磁盘。workspace.download 随 workspace 组一起退役（用户 2026-12-02 要求
+   * 删掉那一组），落盘能力收归 files：URL 交给 fetch 取字节，再走同一条原生写通道。
+   * 目标路径按 files 的口径解析（绝对原样，相对落当前用户目录）；path 省略时取 URL 末段。
+   */
+  wrapApi(api, 'files.download', async (args) => {
+    const rawUrl = asText(args[0]).trim()
+    if (!rawUrl) return { ok: false, error: 'files.download 需要一个 url' }
+    const fallback = rawUrl.split('/').pop()?.split('?')[0] || 'download.bin'
+    const p = resolveSandboxedPath(asText(args[1]).trim() || fallback)
+    if (isProtectedChatFile(p)) {
+      return { ok: false, error: 'chat.json 属于系统核心会话状态，不允许被下载覆盖' }
+    }
+    const nf = getNativeFiles()
+    if (!nf) return { ok: false, error: '当前没有原生文件通道，下载无处落盘' }
+    try {
+      const res = await fetch(rawUrl)
+      if (!res.ok) return { ok: false, error: '下载失败：HTTP ' + res.status }
+      const buf = new Uint8Array(await res.arrayBuffer())
+      const write = await nf.write(p, toBase64(buf), { encoding: 'base64', overwrite: true })
+      return { ...write, bytes: buf.length, url: rawUrl }
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  }, log)
+
   wrapApi(api, 'files.delete', async (args) => {
     const rawP = asText(args[0])
-    const denied = filesAccessError(rawP, 'delete')
-    if (denied) return denied
     const p = resolveSandboxedPath(rawP)
     if (isProtectedChatFile(p)) {
       return { ok: false, error: 'chat.json 属于系统核心会话状态，禁止由脚本删除' }
@@ -324,9 +334,6 @@ export function installFiles(api: Record<string, unknown>, opts: SandboxOptions,
     const res = await nf.delete(p)
     if (res.ok) {
       vfsBus.notifyExternalChange({ path: p, action: 'delete', source: 'agent' })
-      if (p.includes('/skills/') || p.endsWith('/skills') || p.includes('\\skills\\') || p.endsWith('\\skills')) {
-        void loadSkillsFromDisk()
-      }
     }
     return res
   }, log)

@@ -1,7 +1,7 @@
 /*
  * 这个文件负责：一切「把一件事交给导师的工作流去跑」的启动按钮——
  * 出卷、补判分、超级实验室、浏览器操作、大纲，以及设置里工作流列表的
- * 直接运行 / 删除、代码块菜单的「伪编译」登记。外加学习状态里两个纯本地的小动作
+ * 直接运行 / 删除。外加学习状态里两个纯本地的小动作
  * （改自评、删错误记忆），它们与工作流共享「作用于哪个节点」的同一套收参口径：
  * 可省的 nodeId 一律「省 = 当前节点，指名 = 右键的那一个」。
  *
@@ -9,12 +9,11 @@
  * 迟早有一处忘了。
  */
 
-import { useCallback, useEffect, useMemo, useRef } from 'react'
+import { useCallback, useMemo } from 'react'
 import type { KnowledgeNode, LearnStore } from '../../../learn/types'
-import { nodeById } from '../../../learn/graph'
-import { outlineByMember } from '../../../learn/outline'
+import { nodeById, outlineByMember } from '../../../learn/v4/view'
+import { getNodeOfKind, getNodesByGoal, getSuperdocsOfDoc, findUpstreamDoc } from '../../../learn/v4/selectors'
 import { listWorkflowRows, removeWorkflow, type WorkflowRow } from '../../../learn/workflows'
-import { setCodeHost, type CodeCompileRequest } from '../../../lib/docHost'
 import { examNeedingWork } from './examTools'
 import type { useAgent } from '../../../learn/useAgent'
 import { t } from '../../../i18n'
@@ -100,9 +99,11 @@ export function useWorkflowStarters(deps: WorkflowStartersDeps) {
 
   /**
    * 手动重跑「判分 + 讲解」：导师中途断了、或当时没配 Key，都靠它补。
-   * 收 nodeId：入口在资源管理器的试卷行右键菜单里，那里说的可能是**任意一个**节点。
+   * 收 nodeId 与 examId：入口在资源管理器的试卷行右键菜单里，那里说的是**某一份**卷子——
+   * examId 随工作流实参带出去，钉住这一轮的阅卷对象（同一节点多份卷子等着收尾时，
+   * 不带它就会全落到「最新」那份上，右键 A 判了 B）。
    */
-  const requestGrading = (nodeId?: string) => {
+  const requestGrading = (nodeId?: string, examId?: string) => {
     const target = nodeId ? nodeById(getLatest(), nodeId) : activeNode
     if (!target) return
     if (!hasKey) {
@@ -114,7 +115,10 @@ export function useWorkflowStarters(deps: WorkflowStartersDeps) {
       onToast(t('这个节点没有等着判分或讲解的考试'))
       return
     }
-    agent.runWorkflow('exam-grade', { nodeId: target.id, params: { target: target.id } })
+    agent.runWorkflow('exam-grade', {
+      nodeId: target.id,
+      params: { target: target.id, ...(examId ? { examId } : {}) },
+    })
   }
 
   /**
@@ -137,15 +141,15 @@ export function useWorkflowStarters(deps: WorkflowStartersDeps) {
     // 指令从节点派生就要带上节点信息：填内容是**在这份超级文档上填**，不是再建一份。
     // 壳的来源两条：画布空壳卡指名道姓（shellName）；文档菜单没指名时，目标下已有的
     // 那份空壳自动顶上（有内容的绝不顶——那是要覆盖交付物的意思）。
-    const superdocs = nodeById(getLatest(), target.id)?.superdocs ?? []
+    const superdocs = getSuperdocsOfDoc(getLatest(), target.id)
     const shellUuid = shellName
-      ? superdocs.find((d) => d.name === shellName)?.id
-      : (superdocs.find((d) => !d.html.trim())?.id ?? undefined)
+      ? superdocs.find((d) => d.title === shellName)?.id
+      : (superdocs.find((d) => !d.data.html.trim())?.id ?? undefined)
     agent.runWorkflow('superlab', {
       nodeId: target.id,
       params: { target: target.id, ...(shellUuid ? { shell: shellUuid } : {}) },
     })
-    onToast(t('已启动超级实验室，导师马上会问你想做什么'))
+    onToast(t('已启动超级实验室：分发器会按认领关系派给承接 Agent，确认表单在角色阵容里'))
   }
 
   /**
@@ -183,22 +187,25 @@ export function useWorkflowStarters(deps: WorkflowStartersDeps) {
     let targetDocId: string | undefined
     let targetGoalId: string | undefined
 
-    if (outlineTarget && outlineTarget.startsWith('o:')) {
+    if (outlineTarget) {
+      // 卡片传的是 V4 节点 id（大纲卡 = outline 节点、文档卡 = doc）：
+      // 先按成员解析，天然覆盖 `o:{docId}` 的附身大纲与独立大纲
       const found = outlineByMember(currentStore, outlineTarget)
       if (found?.kind === 'free') {
         targetGoalId = found.entity.goalId
         const goal = currentStore.goals.find((g) => g.id === targetGoalId)
-        targetDocId = goal?.rootNodeId || currentStore.nodes.find((n) => n.goalId === targetGoalId)?.id || activeNode?.id
+        targetDocId = goal?.rootNodeId || getNodesByGoal(currentStore, targetGoalId)[0]?.id || activeNode?.id
       } else if (found?.kind === 'attached') {
         targetDocId = found.docId
         targetGoalId = found.doc.goalId
-      }
-    } else if (outlineTarget) {
-      const doc = nodeById(currentStore, outlineTarget)
-      if (doc) {
-        targetDocId = doc.id
-        targetGoalId = doc.goalId
-        outlineTarget = 'o:' + doc.id
+        outlineTarget = found.uuid
+      } else {
+        const doc = nodeById(currentStore, outlineTarget)
+        if (doc) {
+          targetDocId = doc.id
+          targetGoalId = doc.goalId
+          outlineTarget = 'o:' + doc.id
+        }
       }
     } else if (activeNode) {
       targetDocId = activeNode.id
@@ -224,7 +231,7 @@ export function useWorkflowStarters(deps: WorkflowStartersDeps) {
     const finalNodeId =
       targetDocId ||
       currentStore.goals.find((g) => g.id === targetGoalId)?.rootNodeId ||
-      currentStore.nodes.find((n) => n.goalId === targetGoalId)?.id ||
+      getNodesByGoal(currentStore, targetGoalId)[0]?.id ||
       activeNodeId ||
       undefined
 
@@ -241,7 +248,7 @@ export function useWorkflowStarters(deps: WorkflowStartersDeps) {
     let hint: string | undefined
     if (finalOutlineTarget) {
       const rawTarget = finalOutlineTarget.startsWith('o:') ? finalOutlineTarget.slice(2) : finalOutlineTarget
-      const claimEdge = currentStore.edges.find((e) => (e.to === finalOutlineTarget || e.to === rawTarget || e.to === 'o:' + rawTarget) && e.portKey)
+      const claimEdge = currentStore.edges.find((e) => (e.to === finalOutlineTarget || e.to === rawTarget || e.to === 'o:' + rawTarget) && e.slot)
       if (claimEdge) {
         const upOutline = outlineByMember(currentStore, claimEdge.from.startsWith('o:') ? claimEdge.from : 'o:' + claimEdge.from)
         const entries =
@@ -250,7 +257,7 @@ export function useWorkflowStarters(deps: WorkflowStartersDeps) {
             : upOutline?.kind === 'free'
             ? upOutline.entity.children
             : []
-        const slot = entries.find((c) => c.key === claimEdge.portKey)
+        const slot = entries.find((c) => c.key === claimEdge.slot)
         const parentTitle =
           upOutline?.kind === 'free'
             ? upOutline.entity.title
@@ -273,76 +280,37 @@ export function useWorkflowStarters(deps: WorkflowStartersDeps) {
   const startPrereqOutline = startGenerateOutline
 
   /**
-   * 视频总览：为绑定的视频规划语义分类结构并生成总览文档（挂在视频节点子级）。
+   * 生成课堂：为课堂节点生成 16:9 连续播放课件（画面 + DOM 动作流 + 讲解语音）。
    */
-  const startVideoOverview = (videoNodeUuid: string) => {
+  const startGenerateClassroom = (classroomNodeUuid: string) => {
     if (!hasKey) {
-      onToast(t('生成总览文档需要 AI，请先在设置中填写「{0}」的 API Key', providerName))
+      onToast(t('生成课堂需要 AI，请先在设置中填写「{0}」的 API Key', providerName))
       onOpenSettings()
       return
     }
     const store = getLatest()
-    const videoNode = (store.videoNodes ?? []).find((v) => v.id === videoNodeUuid)
-    if (!videoNode || !videoNode.videoId) {
-      onToast(t('该视频节点尚未绑定视频，无法生成总览文档'))
+    const classroom = getNodeOfKind(store, classroomNodeUuid, 'classroom')
+    if (!classroom) {
+      onToast(t('未找到关联节点，无法生成课堂'))
       return
     }
-    const goal = store.goals.find((g) => g.id === videoNode.goalId)
-    const rootId = goal?.rootNodeId ?? activeNode?.id
+    // 宿主优先按边追溯最近的真文档（支持 doc → outline → classroom 两跳）；
+    // 没有边才退回目标根 / 当前节点。classroom 自己的 uuid 不能当文档上下文。
+    const goal = store.goals.find((g) => g.id === classroom.goalId)
+    const rootId =
+      findUpstreamDoc(store, classroom.id)?.id ||
+      goal?.rootNodeId ||
+      activeNode?.id
     if (!rootId) {
-      onToast(t('未找到绑定的学习目标根节点'))
+      onToast(t('未找到关联节点，无法生成课堂'))
       return
     }
-    agent.runWorkflow('video-overview', {
+    agent.runWorkflow('classroom', {
       nodeId: rootId,
-      params: { target: videoNodeUuid, videoId: videoNode.videoId },
+      params: { target: classroomNodeUuid },
     })
-    onToast(t('已为视频启动总览文档生成工作流，导师正在分析选集语义…'))
+    onToast(t('已为课堂启动课件生成工作流，设计师正在规划连续播放的画面与讲解…'))
   }
-
-  /**
-   * 把「谁来跑伪编译工作流」交给代码块菜单（见 lib/docHost）。
-   *
-   * 为什么由学习区注册：跑工作流要用 useAgent 的 runWorkflow，还要知道有没有配 Key、
-   * 当前是哪个节点——这些只有这一层有。菜单是渲染期命令式挂进 DOM 的，不在组件树里，
-   * props 传不到它手上，于是用一根模块级的线牵起来（与 lib/quoteFocus 同一种做法）。
-   *
-   * 卸载时注销：没有学习区的地方（AI 对话里的代码块、试卷副本、超级文档 iframe）
-   * 就拿不到 host，菜单据此把「编译」按住不点——而不是点了没反应。
-   *
-   * 注册只做一次，回调本体每次渲染后刷进 ref（与 useAgent 里 uiRef / onNoticeRef 同一路数）：
-   * agent / activeNode / hasKey 每个渲染都是新值，直接进依赖数组会让「注册」跟着每次渲染重来，
-   * 而每次注册都会叫醒所有菜单重画一遍——AI 流式输出时那是每秒好几次的无谓开销。
-   */
-  const compileRef = useRef<(req: CodeCompileRequest) => void>(() => {})
-  useEffect(() => {
-    compileRef.current = (req) => {
-      if (!hasKey) {
-        onToast(t('伪编译需要超级导师，请先在设置中填写「{0}」的 API Key', providerName))
-        onOpenSettings()
-        return
-      }
-      const target = activeNode
-      if (!target) {
-        onToast(t('先选一个知识点：伪编译要在这篇文档的上下文里做'))
-        return
-      }
-      const sent = agent.runWorkflow('code-compile', {
-        nodeId: target.id,
-        params: { target: target.id, language: req.languageId ?? '未标注', key: req.key, code: req.code },
-      })
-      if (!sent) {
-        // 对话还没就绪（没有会话/目标）：这一轮根本发不出去，菜单不该空转
-        onToast(t('现在发不出编译请求：先打开一个知识点，等对话框就绪再点'))
-        return
-      }
-      onToast(t('已把这段代码交给导师伪编译，结果与说明见右侧对话'))
-    }
-  })
-  useEffect(() => {
-    setCodeHost({ compile: (req) => compileRef.current(req) })
-    return () => setCodeHost(null)
-  }, [])
 
   /**
    * 工作流列表（超级导师设置 → 工作流）：三级并成一张，当前目标裁剪。
@@ -359,6 +327,7 @@ export function useWorkflowStarters(deps: WorkflowStartersDeps) {
       onToast(t('先选一个知识点：工作流要在它的上下文里跑'))
       return
     }
+    // 外部触发统一交给 runWorkflow 里的工作流分发器，按全局注册表的认领关系分派。
     agent.runWorkflow(row.id, { nodeId: activeNode.id })
     onToast(t('已启动「{0}」', t(row.name)))
   }
@@ -376,7 +345,7 @@ export function useWorkflowStarters(deps: WorkflowStartersDeps) {
     startOutline,
     startGenerateOutline,
     startPrereqOutline,
-    startVideoOverview,
+    startGenerateClassroom,
     workflowRows,
     runWorkflowRow,
     removeWorkflowRow,

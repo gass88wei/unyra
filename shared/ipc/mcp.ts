@@ -1,48 +1,133 @@
 /**
- * 这个文件负责什么：IPC 契约的**外部 MCP 服务的本地进程会话（stdio 传输）**通道组——
- * 服务配置载荷、工具形状与 discover / tools/call 结果（见 electron/mcp/stdio）。
- * 原先与其它组同写在 shared/ipc.ts，按通道组拆到这里；形状逐字未动，
- * 对外一律经门面 shared/ipc.ts 原样转出，调用方 import 路径不变。
+ * MCP（Model Context Protocol）的跨进程契约：配置形状、可调用的方法、回执形状。
+ *
+ * 两侧共用这一份：
+ * - 主进程（electron/base/mcp.ts）按 `config` 起进程 / 建 HTTP 会话，真正说 JSON-RPC；
+ * - 渲染进程（src/agent/sandbox/api/mcp.ts）只把 config 与意图经 IPC 递过去。
+ *
+ * `config` 里可能带密钥（env / headers），所以**不要**把它原样回给模型：
+ * 沙箱侧只暴露 id / name / transport（见 api.mcp.servers）。
  */
 
-/* ---------- 外部 MCP 服务的本地进程会话（stdio 传输，见 electron/mcp） ---------- */
+/** MCP 传输方式：本地子进程（stdio）或远端 HTTP（Streamable HTTP） */
+export type McpTransportKind = 'stdio' | 'http'
 
-/**
- * 把一个 stdio MCP 服务交给主进程时携带的配置：命令、参数与环境变量都来自
- * 用户设置（超级导师设置 → MCP）。会话按这份配置的指纹复用（见 electron/mcp/stdio）。
- * 谁在用：preload 的 mcp.discover / mcp.call ↔ 主进程 mcp:discover / mcp:call，
- * 渲染层 src/agent/mcp/client.ts 的 stdio 分支。
- */
-export interface McpStdioServerPayload {
+/** 一台 MCP 服务器的配置（挂在 Agent 实体上，随 profile 落盘） */
+export interface McpServerConfig {
+  /** 稳定 id：沙箱里 api.mcp.* 用它指服务器 */
   id: string
-  name: string
-  command: string
+  /** 展示名（缺省 = id） */
+  name?: string
+  /** 缺省视为启用；false 时不进沙箱配置 */
+  enabled?: boolean
+  transport: McpTransportKind
+  /** stdio：可执行文件 / 命令（Windows 下经 shell 解析 npx.cmd 这类） */
+  command?: string
+  /** stdio：参数 */
   args?: string[]
+  /** stdio：追加环境变量（会与当前进程环境合并） */
   env?: Record<string, string>
+  /** http：服务器地址（Streamable HTTP） */
+  url?: string
+  /** http：附加请求头（如 Authorization） */
+  headers?: Record<string, string>
 }
 
-/** MCP 工具在桥上的形状（名字 + 说明 + 入参 schema，原样来自服务端 tools/list） */
-export interface McpStdioTool {
+/** 服务器提供的工具（tools/list 的条目） */
+export interface McpToolInfo {
   name: string
   description?: string
+  /** JSON Schema（原样透传，模型自己看得懂） */
   inputSchema?: unknown
 }
 
-/** discover 的结果：initialize + tools/list 之后的工具清单，或一句人话错误。谁在用：同下。 */
-export type McpStdioToolsResult = { ok: true; tools: McpStdioTool[] } | { ok: false; error: string }
-
-/** tools/call 回执里的一条内容（沿用 MCP 协议自己的形状） */
-export interface McpStdioContentItem {
-  type: 'text' | 'image' | 'resource'
-  text?: string
-  data?: string
+/** 服务器暴露的资源（resources/list 的条目） */
+export interface McpResourceInfo {
+  uri: string
+  name?: string
+  description?: string
   mimeType?: string
 }
 
-/** call 的结果：服务端的 tools/call result（isError 是服务端自己标的），或一句人话错误。
- *  谁在用：preload 的 mcp.call（通道 mcp:call，主进程 electron/mcp/stdio.ts），
- *  渲染层 src/agent/mcp/client.ts 的 stdio 分支。 */
-export type McpStdioCallResult =
-  | { ok: true; isError: boolean; content: McpStdioContentItem[] }
-  | { ok: false; error: string }
+/** 服务器提供的提示词（prompts/list 的条目） */
+export interface McpPromptInfo {
+  name: string
+  description?: string
+  arguments?: Array<{ name: string; description?: string; required?: boolean }>
+}
 
+/** 主进程侧支持的方法（一次调用只做一件事，连接在进程内按 config 复用） */
+export type McpMethod =
+  | 'ping'
+  | 'tools'
+  | 'callTool'
+  | 'resources'
+  | 'readResource'
+  | 'prompts'
+  | 'getPrompt'
+  | 'close'
+  /** 逃生口：按 JSON-RPC 原样递 { method, params }（见 api.mcp.raw） */
+  | 'raw'
+
+/** IPC 请求：config + 方法 + 参数（params 的形状由 McpMethod 决定） */
+export interface McpCallRequest {
+  config: McpServerConfig
+  method: McpMethod
+  params?: unknown
+}
+
+/** IPC 回执：成功带 result，失败带 error（错误文案里不含密钥） */
+export interface McpCallResult {
+  ok: boolean
+  result?: unknown
+  error?: string
+}
+
+/** 只留字符串键值对（env / headers 用；非字符串值整条丢弃，不猜类型） */
+function stringPairsOf(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const out: Record<string, string> = {}
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!key.trim() || typeof value !== 'string') continue
+    out[key.trim()] = value
+  }
+  return Object.keys(out).length ? out : undefined
+}
+
+/**
+ * 落盘前的规范化：id 去重、传输方式合法、stdio 必须有命令、http 必须有 URL，
+ * 其余字段只收正确类型。**空壳整条丢掉**——宁可少一台，也不要留一条跑不起来的。
+ *
+ * 设置页编辑完就调它，反序列化（src/agent/settings.ts）也调它，两处同一套判据。
+ */
+export function normalizeMcpServers(raw: unknown): McpServerConfig[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const out: McpServerConfig[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Partial<McpServerConfig>
+    const id = typeof rec.id === 'string' ? rec.id.trim() : ''
+    if (!id || seen.has(id)) continue
+    const transport: McpTransportKind = rec.transport === 'http' ? 'http' : 'stdio'
+    const command = typeof rec.command === 'string' ? rec.command.trim() : ''
+    const url = typeof rec.url === 'string' ? rec.url.trim() : ''
+    if (transport === 'stdio' ? !command : !url) continue
+    seen.add(id)
+    const server: McpServerConfig = { id, transport }
+    if (typeof rec.name === 'string' && rec.name.trim()) server.name = rec.name.trim()
+    if (rec.enabled === false) server.enabled = false
+    if (command) server.command = command
+    if (Array.isArray(rec.args)) {
+      const args = rec.args.filter((arg): arg is string => typeof arg === 'string' && arg.trim() !== '')
+      if (args.length) server.args = args
+    }
+    if (url) server.url = url
+    const env = stringPairsOf(rec.env)
+    if (env) server.env = env
+    const headers = stringPairsOf(rec.headers)
+    if (headers) server.headers = headers
+    out.push(server)
+  }
+  return out
+}

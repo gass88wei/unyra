@@ -6,7 +6,7 @@
  * 机制块已按职责拆进本目录，这里只留 hook 的装配与「一轮怎么排」的编排：
  * - slots.ts      会话分槽状态（streaming / running / pendingAsk / tps / liveUsage / 子代理实时槽）
  * - session.ts    会话级副作用（落库 / 起名 / 子代理管理器）
- * - agentPrompt.ts 一轮的入口组装（用户消息 + 人格 / 格式 / 画像 / 技能 / MCP 补发）
+ * - agentPrompt.ts 一轮的入口组装（用户消息 + 人格 / 格式 / 画像 补发）
  * - toolRig.ts    工具装配（沙箱基座、wf.invoke 排队、子代理、MCP、ask、交付登记……）
  * - streamLoop.ts 流式循环（runAgent 调用、token 账、缓存哨兵、流式槽更新）
  * - turnClose.ts  轮次收口（落库、清槽、工作流出队、压缩应用）
@@ -18,6 +18,7 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react'
 import {
   type AgentPart,
+  type ChannelStamp,
   type Conversation,
   type ConversationMessage,
   type MessageFile,
@@ -28,23 +29,34 @@ import {
 } from '../../agent/types'
 import type { AskAnswers, ExamToolDeps } from '../../agent/tools'
 import { hasApiKey, loadAiSettings } from '../../ai/settings'
-import { freeConversationById, getFreeConversations } from '../freeChat'
+import { type AgentVoice } from '../../agent/agentProfile'
 import { setEffortContextProbe } from '../effortGuard'
 import type { LearnStore } from '../types'
-import { conversationById, nodeById } from '../graph'
+import { conversationById, nodeById } from '../v4/view'
 import type { BrowserDeps } from '../web/browserOps'
 import { TURN_FLUSH_MS, upsertAssistantInFlight } from '../agent/inflight'
 import { transferPendingFiles, transferPendingImages } from '../agent/transfer'
 import type { AgentRunTarget, AgentUiDeps } from '../agent/sandboxOps'
 import { activeMessages } from '../compact'
-import { type PromptModule } from '../ai/promptModules'
+import { missingPromptModules, promptModuleMessage, type PromptModule } from '../ai/promptModules'
+import type { AgentProfileId } from '../../agent/agentProfile'
+import type { RoleWorkDispatcher } from '../roleWork/dispatch'
+import { roleOfConversation } from '../roleWork/roles'
+import {
+  flushChannelInbox,
+  setRoleWorkDispatcher,
+  takeChannelInjection,
+} from '../roleWork/dispatch'
+import { inboundMessage, withUserEnvelopeAttachments } from '../roleWork/channels'
+import { linkOfStamp, setConversationLink } from '../roleWork/binding'
+import { pauseAskTimer, resumeAskTimer } from '../roleWork/askTimers'
 import { useAgentSlots } from './slots'
 import { useAgentSession } from './session'
 import { assembleTurnEntry } from './agentPrompt'
 import { rigTurnTools } from './toolRig'
 import { runTurnLoop } from './streamLoop'
 import { settleTurn } from './turnClose'
-import { runFreeTurn } from './freeTurn'
+import { trailingTextOf } from './turnText'
 import { useAgentQueue } from './queue'
 import { useAgentActions } from './actions'
 
@@ -65,7 +77,7 @@ export function useAgent(opts: {
   /** 说一句话（目前只有「附件没能转存」这类） */
   onNotice?: (message: string) => void
   /** 考试工具依赖；由工作区注入，按节点与阶段动态提供 */
-  examDeps?: (nodeId: string) => ExamToolDeps | undefined
+  examDeps?: (nodeId: string, wfParams?: Record<string, string | number>) => ExamToolDeps | undefined
   /** ui.* 与截图需要的能力（见 AgentUiDeps） */
   ui?: AgentUiDeps
   /**
@@ -108,20 +120,21 @@ export function useAgent(opts: {
     pendingAsk,
     setPendingAsk,
     askWaitersRef,
+    askExpandedRef,
     tps,
     setTps,
     liveUsage,
     setLiveUsage,
-    subRuns,
-    setSubRuns,
-    subManagersRef,
+    workRuns,
+    setWorkRuns,
+    workManagersRef,
   } = useAgentSlots()
   const onNeedKeyRef = useRef(onNeedKey)
   /** 转存失败之类的话要能说出来，但不该进 runTurn 的依赖（回调每次渲染都是新的） */
   const onNoticeRef = useRef(opts.onNotice)
   /**
    * 队列往前走一步（把队首发出去）。挂在 ref 上是因为它要被**收口点**调用，而那两个
-   * 收口点（runTurn / sendFree 的 finally）定义在它前面、又在依赖上追不到它——
+   * 收口点（runTurn 的 finally）定义在它前面、又在依赖上追不到它——
    * 每次渲染刷新一份（与 autoCompactRef 同一个套路）。
    */
   const drainQueueRef = useRef<(convId: string) => void>(() => {})
@@ -134,7 +147,7 @@ export function useAgent(opts: {
    * 压缩轮自己不会再触发（它一定产生了 applied.label），所以不会自激。
    * （本体在这里声明、早于 runTurnUnchecked；装填在 useAgent/actions 的每次渲染里。）
    */
-  const autoCompactRef = useRef<((ratio: number) => void) | null>(null)
+  const autoCompactRef = useRef<((ratio: number, target?: AgentRunTarget) => void) | null>(null)
   /**
    * wf.invoke 的出队口：一轮收口时把导师交出去的活起起来（见 pendingWfRef 与 runTurn 的 finally）。
    *
@@ -153,10 +166,9 @@ export function useAgent(opts: {
   useEffect(
     () => () => {
       for (const c of abortMapRef.current.values()) c.abort()
-      for (const m of subManagersRef.current.values()) m.abortAll()
+      for (const m of workManagersRef.current.values()) m.abortAll()
     },
-    // 两个都是跨渲染稳定的 ref：列进依赖不改变「只在卸载时清理」的行为
-    [abortMapRef, subManagersRef],
+    [abortMapRef, workManagersRef],
   )
 
   const conversation = useMemo<Conversation | null>(
@@ -164,8 +176,13 @@ export function useAgent(opts: {
     [store, conversationId],
   )
 
-  // 会话级副作用（落库 / 起名 / 子代理管理器）整段在 useAgent/session；namingRef 由自由聊天共用
-  const { persist, namingRef, nameConversation, getOrCreateSubManager } = useAgentSession({ getLatest, set, subManagersRef, setSubRuns })
+  // 会话级副作用（落库 / 起名 / 子代理管理器）整段在 useAgent/session
+  const { persist, nameConversation, getOrCreateWorkManager } = useAgentSession({
+    getLatest,
+    set,
+    workManagersRef,
+    setWorkRuns,
+  })
 
   /** 用户在表单卡里点了「提交」：把答案交回给阻塞中的沙箱（缺省 = 当前会话挂着的那一张） */
   const submitAsk = useCallback(
@@ -191,6 +208,55 @@ export function useAgent(opts: {
     },
     // askWaitersRef 是跨渲染稳定的 ref：列进依赖不改变记忆化行为
     [pendingAsk, conversationId, askWaitersRef],
+  )
+
+  /** 气泡里的 ask 不依赖 pendingAsk（work 发起的问询不在 role 的表单槽里） */
+  const submitAskById = useCallback(
+    (askId: string, answers: AskAnswers) => {
+      askWaitersRef.current.get(askId)?.({ ok: true, cancelled: false, answers })
+    },
+    [askWaitersRef],
+  )
+
+  const cancelAskById = useCallback(
+    (askId: string) => {
+      askWaitersRef.current.get(askId)?.({
+        ok: true,
+        cancelled: true,
+        answers: [],
+        note: '用户取消了表单，没有给出任何回答。不要假设他的偏好或答案。',
+      })
+    },
+    [askWaitersRef],
+  )
+
+  /** UI 倒计时走到 0 时先收口；宿主定时器随后会撞上同一个 waiter，不会重复。 */
+  const expireAskById = useCallback(
+    (askId: string) => {
+      askWaitersRef.current.get(askId)?.({
+        ok: false,
+        timedOut: true,
+        content: '表单已到时自动失效。不要假设用户的回答。',
+      })
+    },
+    [askWaitersRef],
+  )
+
+  /**
+   * 气泡悬停：暂停 / 恢复宿主侧的 ask 到期定时器。
+   * 只控制计时，不改变 ask 状态；真正的到期仍由 toolRig 的 settle 收口。
+   */
+  const setAskHover = useCallback(
+    (askId: string, hovering: boolean) => {
+      if (hovering) {
+        // 悬停看题 = 这张表被打开过；取消回执里要带上这个事实
+        askExpandedRef.current.add(askId)
+        pauseAskTimer(askId)
+      } else {
+        resumeAskTimer(askId)
+      }
+    },
+    [askExpandedRef],
   )
 
   /**
@@ -221,23 +287,32 @@ export function useAgent(opts: {
        */
       isCompactTurn = false,
       /**
-       * 这一轮触发前要注入的提示词模块（动态提示词注入，见 learn/ai/promptModules）。
-       * 由 runWorkflow 算好带来（内置 promptModule / 登记的 prompt）。注入点与人格补发
-       * 同一处——排在用户消息之前、只在队尾追加（前缀缓存安全）；活着的消息里已有
-       * 标记的自动跳过，同一上下文绝不重复注入。
+       * 这一轮触发前要注入的提示词模块（见 learn/ai/promptModules）。由 runWorkflow
+       * 算好带来（登记工作流的 prompt 字段；内置规程已随全量静态提示词进
+       * WORKFLOWS_GUIDE）。注入点与人格补发同一处——排在当轮指令之前、只在队尾追加
+       * （前缀缓存安全）；活着的消息里已有标记的自动跳过，同一上下文绝不重复注入。
        */
-      _modules?: PromptModule[],
+      modules?: PromptModule[],
       /** 工作流启动实参（runWorkflow 的 params）：随隐藏指令落库，分界条展开时展示 */
       wfParams?: Record<string, string | number>,
+      /** 这条用户消息的来源通道（用户 / agent / work），写进消息后由 history 补时间戳 */
+      channel?: ChannelStamp,
+      /**
+       * 已经落过盘、只带引用的附件（群聊 / 渠道入站走这里）：
+       * 不再转存，直接把引用并进这一轮的用户消息。字节留在资源库，role 的历史里
+       * 只留元信息，work 拿 messageId 时才读内容。
+       */
+      known?: { images?: MessageImage[]; files?: MessageFile[] },
+      /** 手动「压缩」轮：不给任何工具，只让模型输出纯正文快照（见 compact 的 CONTEXT_COMPRESSION_COMMAND） */
+      compressionMode = false,
     ) => {
       const trimmed = text.trim()
       // 与 runTurn 同一道门：纯图片/纯文件（无字）放行——图片转存与消息组装都在后面
-      if (!trimmed && !(pending?.length || files?.length)) return
+      if (!trimmed && !(pending?.length || files?.length || known?.images?.length || known?.files?.length)) return
       const settings = loadAiSettings()
       const before = getLatest()
       if (!before.goals.some((g) => g.id === target.goalId)) return
       if (target.nodeId && !nodeById(before, target.nodeId)) return
-
       /**
        * 这一轮回复的固定身份：轮次内增量落库按它整条替换（见 flushTurn 的说明），
        * 也随 inflight 标记写进会话——进程被杀后，载入恢复靠它找到那条没收口的回复
@@ -256,24 +331,63 @@ export function useAgent(opts: {
       const allImages = [...(pending ?? []), ...imageFiles]
       const attached = allImages.length
         ? await transferPendingImages(getLatest, set, target.goalId, allImages)
-        : { images: [] as MessageImage[], error: undefined }
+        : { images: known?.images ?? ([] as MessageImage[]), error: undefined }
       const docFiles = (files ?? []).filter((x) => !x.image)
       const attachedFiles = docFiles.length
         ? await transferPendingFiles(getLatest, set, target.goalId, docFiles)
-        : { files: [] as MessageFile[], error: undefined }
+        : { files: known?.files ?? ([] as MessageFile[]), error: undefined }
       if (attachedFiles.error) onNoticeRef.current?.(attachedFiles.error)
 
-      let conv = conversationById(before, target.conversationId) ?? {
+      /**
+       * 声部以**会话**为最终事实源：会话已存在（哪怕 voice 字段漏标——voiceOfConversation
+       * 会从确定性 id 愈合）就按它的声部走，否则才信 target（承接声部的首轮）。
+       * 漏标的承接会话在这里就地补标（幂等；导师对话不写 voice，与老数据同形）。
+       */
+      const existing = conversationById(before, target.conversationId)
+      const voice: AgentVoice = existing
+        ? (roleOfConversation(existing) as AgentVoice)
+        : (target.voice ?? 'tutor')
+      /**
+       * 通道强关联：从哪条通道启动这一轮，就把这条通道绑到本会话。
+       * 生命周期到**下一轮 loop 开始**才换（不随本轮收口清除），所以 work 收尾后
+       * 由程序补发的消息、work 状态面板仍落在同一条通道上。
+       */
+      setConversationLink(target.conversationId, linkOfStamp(channel))
+      let conv = existing ?? {
         id: target.conversationId,
         goalId: target.goalId,
         messages: [] as ConversationMessage[],
         createdAt: Date.now(),
         updatedAt: Date.now(),
+        // 承接声部的第一轮就在这里把会话落库并标上声部（导师对话不写 voice，与老数据同形）
+        ...(voice !== 'tutor' ? { voice } : {}),
       }
-      // 入口组装（当轮用户消息 + 人格 / 格式 / 画像 / 技能 / MCP 各路补发，以及系统提示词
+      if (voice !== 'tutor' && !conv.voice) conv = { ...conv, voice }
+      // 入口组装（当轮用户消息 + 人格 / 格式 / 画像 各路补发，以及系统提示词
       // 的固化与 inflight 标记）整段在 assembleTurnEntry；这里只接回组装好的会话并落库。
-      const entry = assembleTurnEntry({ trimmed, hidden, mark, wfParams, context, quote, attached, attachedFiles, assistantId, conv })
+      const entry = assembleTurnEntry({ trimmed, hidden, mark, wfParams, context, quote, attached, attachedFiles, assistantId, voice, conv, ...(channel ? { channel } : {}) })
       conv = entry.conv
+      /**
+       * 私聊页只读 channels，不读 messages：用户自己发的图片/文件在进入这一轮前只是
+       * PendingImage / PendingFile（还没有资源库引用），所以 AgentSlot 建 user 信封时
+       * 只能先写文字。转存完成后把同一枚信封补上 attachments，气泡才会画出宫格；
+       * 纯附件消息也靠这一步从「空信封」变成可见消息。
+       */
+      conv = withUserEnvelopeAttachments(conv, channel, attached.images, attachedFiles.files)
+      // 工作流触发时随指令注入的规程模块（登记工作流的 prompt 字段）：作为隐藏
+      // assistant 声明插在当轮指令之前——声明归 assistant 边、指令归 user（见
+      // promptModuleMessage 的分工说明）。同一上下文同 key 只注一次，压缩折掉后自动补回。
+      if (modules?.length) {
+        const missing = missingPromptModules(conv.messages, modules.map((m) => m.key))
+        const injects = modules
+          .filter((m) => missing.includes(m.key))
+          .map((m) => promptModuleMessage(m, crypto.randomUUID(), Date.now()))
+        if (injects.length) {
+          const messages = [...conv.messages]
+          messages.splice(messages.length - 1, 0, ...injects)
+          conv = { ...conv, messages }
+        }
+      }
       persist(conv)
       // 这一段对话还没有标题就顺手起一个（不阻塞这一轮，见 nameConversation）
       nameConversation(conv)
@@ -284,8 +398,11 @@ export function useAgent(opts: {
         getLatest,
         set,
         target,
+        channel,
         settings,
         agentSettings: entry.agentSettings,
+        wfParams,
+        voice,
         examDeps,
         afterNodeEdit: afterNodeEditRef.current,
         uiRef,
@@ -293,9 +410,10 @@ export function useAgent(opts: {
         wfChainRef,
         pendingWfRef,
         askWaitersRef,
+        askExpandedRef,
         setPendingAsk,
         onNoticeRef,
-        getOrCreateSubManager,
+        workManager: getOrCreateWorkManager(target.conversationId),
       })
       const ctrl = rig.ctrl
       const parts: AgentPart[] = []
@@ -357,14 +475,18 @@ export function useAgent(opts: {
       })
       // ctrl 在上面的工具装配处创建（ask / wait 的中止语义需要它），这里只挂到 ref 上
       abortMapRef.current.set(convKey, ctrl)
+      /** 正常跑完（不是被停止 / 报错）才允许漏发兜底；abort 与 error 的正文不补发 */
+      let completed = false
       try {
         // 模型循环（runAgent + 前缀对账 + usage 记账 + 流式槽更新）整段在 runTurnLoop
+        // 手动压缩轮不给任何工具：命令要求「严禁调用任何工具」，只让模型输出正文快照。
+        // 装配仍照常做（中止器 / 窗口 / 账目都从 rig 来），只把工具面清空。
         await runTurnLoop({
           global: rig.global,
           window: rig.window,
           teacherSystem: entry.teacherSystem,
           history,
-          tools: rig.tools,
+          tools: compressionMode ? [] : rig.tools,
           ctrl,
           parts,
           tally,
@@ -375,13 +497,59 @@ export function useAgent(opts: {
           setTps,
           setLiveUsage,
           scheduleFlush,
+          /**
+           * 跳边界注入：通道交付回传（work host.send / Agent 来信 → role 运行中 →
+           * 单次 loop 结束后插入，见 learn/roleWork/dispatch 与 agent/history）。
+           * 镜像纪律：交付全文记成 channel-message 片段挂在当前回复的跳边界上、随增量
+           * 落库——toChatHistory 会在同一位置重放同一条 user 消息，下一轮前缀逐字节对得上。
+           */
+          injections: async () => {
+            const delivery = takeChannelInjection(target.conversationId)
+            if (!delivery) return null
+            parts.push({ type: 'channel-message', channelId: delivery.envelopeId, text: delivery.text })
+            const storedConv = conversationById(getLatest(), target.conversationId)
+            if (storedConv) {
+              persist(
+                upsertAssistantInFlight(storedConv, {
+                  id: assistantId,
+                  role: 'assistant',
+                  parts: [...parts],
+                  ts: Date.now(),
+                }),
+              )
+            }
+            scheduleFlush(true)
+            return { role: 'user', content: delivery.text }
+          },
         })
+        completed = true
       } finally {
         // 只摘自己的中止器：并发时后启动的轮次可能已经换了这一格
         if (abortMapRef.current.get(convKey) === ctrl) abortMapRef.current.delete(convKey)
         if (flushTimer) {
           clearTimeout(flushTimer)
           flushTimer = null
+        }
+        /*
+         * 漏发兜底要在 settleTurn 之前：settleTurn 可能顺手触发自动压缩 / 工作流出队，
+         * 那会把来源通道改成下一条消息的通道，补发就会走错地方。
+         *
+         * 正常收口、但整轮没有一次 chat.send({ channel: 'user' }) 成功回执时，
+         * 把最后一跳末尾的正文补进用户私聊并标 auto。群聊 / agent / internal_assist
+         * 的来源由 rig 的 appendAutoReply 自己挡掉；压缩轮、隐藏指令轮不补。
+         * 模型显式给 chat.send 加了 final:true 时，说明它已经发过本轮最终回复，
+         * 即使末尾正文与发送内容不完全一致，也不能再补一遍。
+         */
+        if (
+          completed &&
+          !ctrl.signal.aborted &&
+          !hidden &&
+          !compressionMode &&
+          !isCompactTurn &&
+          !rig.hasSentFinalReply()
+        ) {
+          const reply = trailingTextOf(parts)
+          if (reply && !rig.sentUserTexts.includes(reply)) rig.appendAutoReply(reply)
         }
         // 收口落库、清各槽、wf.invoke 出口与压缩的应用整段在 settleTurn
         settleTurn({
@@ -392,7 +560,9 @@ export function useAgent(opts: {
           tally,
           window: rig.window,
           turnDelivery: rig.turnDelivery,
+          lastUserMessageId: rig.lastUserMessageId,
           isCompactTurn,
+          compressionMode,
           persist,
           getLatest,
           setRunning,
@@ -404,16 +574,18 @@ export function useAgent(opts: {
           autoCompactRef,
           onNoticeRef,
         })
+        // 通道收口：本轮若还有排着的通道消息，接着起下一轮（见 learn/roleWork/dispatch）
+        flushChannelInbox(target.conversationId)
       }
     },
     // 后面追加的全是跨渲染稳定的 ref / setState：列进依赖不改变记忆化行为（与拆分前一致）
-    [examDeps, getLatest, getOrCreateSubManager, nameConversation, persist, set, setStreaming, setRunning, setTps, setLiveUsage, setPendingAsk, abortMapRef, askWaitersRef, pendingWfRef, wfChainRef],
+    [examDeps, getLatest, getOrCreateWorkManager, nameConversation, persist, set, setStreaming, setRunning, setTps, setLiveUsage, setPendingAsk, abortMapRef, askWaitersRef, pendingWfRef, wfChainRef],
   )
 
   /**
    * 跑一轮对话。同一会话的轮次在这里**串行化**：并发跑两轮时，后发那条的用户消息会落库在
    * 先发那一轮的回复**之前**，下一轮还原出的历史与任何一次实发都对不上——前缀缓存整段作废，
-   * 前缀门禁也会把它拦下来（见 agent/prefixGate）。排队等上一轮跑完再开始，两轮的上下文都完整。
+   * 缓存也会整段失效。排队等上一轮跑完再开始，两轮的上下文都完整。
    * 守卫放在进队列之前：空文本、没配 Key 用不着排队。
    */
   const runTurn = useCallback(
@@ -431,17 +603,24 @@ export function useAgent(opts: {
       modules?: PromptModule[],
       /** 工作流启动实参（见 runTurnUnchecked 同名参数） */
       wfParams?: Record<string, string | number>,
+      /** 用户消息的来源通道（见 runTurnUnchecked 同名参数） */
+      channel?: ChannelStamp,
+      /** 已经落过盘的附件引用（群聊 / 渠道入站；见 runTurnUnchecked 同名参数） */
+      known?: { images?: MessageImage[]; files?: MessageFile[] },
+      /** 手动「压缩」轮：不给工具（见 runTurnUnchecked 同名参数） */
+      compressionMode = false,
     ) => {
       /*
        * 空文本 + 带附件（纯图片 / 纯文件）也是合法消息：气泡（MessageBubble 只在
        * 有字时才画文字泡）与历史组装（agent/history 只在 context 有值时才带）都为
        * 「只发图」留好了位置——门只拦「什么都没有」的那条。
        */
-      if (!text.trim() && !(pending?.length || files?.length)) return
+      if (!text.trim() && !(pending?.length || files?.length || known?.images?.length || known?.files?.length)) return
       if (!hasApiKey(loadAiSettings())) {
         if (!hidden) onNeedKeyRef.current()
         return
       }
+      // 任何一轮真正开始，该会话积压的通道消息不再触发自启动
       const chain = turnChainRef.current
       const prev = chain.get(target.conversationId)
       let release!: () => void
@@ -451,7 +630,7 @@ export function useAgent(opts: {
       chain.set(target.conversationId, ticket)
       try {
         if (prev) await prev
-        await runTurnUnchecked(target, text, hidden, context, quote, pending, files, mark, isCompactTurn, modules, wfParams)
+        await runTurnUnchecked(target, text, hidden, context, quote, pending, files, mark, isCompactTurn, modules, wfParams, channel, known, compressionMode)
       } finally {
         release()
         if (chain.get(target.conversationId) === ticket) chain.delete(target.conversationId)
@@ -466,71 +645,6 @@ export function useAgent(opts: {
     },
     // turnChainRef 是跨渲染稳定的 ref：列进依赖不改变记忆化行为
     [runTurnUnchecked, turnChainRef],
-  )
-
-  /**
-   * 自由聊天的一轮（agent 栏最左那枚固定页签）：**没有系统提示词、没有工具、
-   * 没有人格与提示词模块**——就是一段裸对话。流式骨架（streaming/running/tps 的
-   * 分槽记账、中止器、串行化）与 runTurn 共用同一套，所以页签的运行点、停止键、
-   * 状态条都不必知道「这是不是自由聊天」。
-   *
-   * 会话存 learn/freeChat（users/{uid}/free-chat.json），不在 store.conversations 里——
-   * 那里的每一段都挂在目标上、写进 {目标}/chat.json，自由聊天没有目标可挂。
-   */
-  const sendFree = useCallback(
-    (conversationId: string, text: string, opts?: { files?: PendingFile[]; images?: PendingImage[] }) => {
-      const trimmed = text.trim()
-      const docFiles = (opts?.files ?? []).filter((x) => !x.image)
-      const imageFiles: PendingImage[] = [
-        ...(opts?.images ?? []),
-        ...(opts?.files ?? [])
-          .filter((x) => x.image)
-          .map((x) => ({ id: x.id, name: x.name, bytes: x.bytes, file: x.image as File, previewUrl: '' })),
-      ]
-      // 允许纯图片或纯文件发送（无字放行）
-      if (!trimmed && !docFiles.length && !imageFiles.length) return
-      if (!freeConversationById(conversationId)) return
-      if (!hasApiKey(loadAiSettings())) {
-        onNeedKeyRef.current()
-        return
-      }
-      const chain = turnChainRef.current
-      const prev = chain.get(conversationId)
-      let release!: () => void
-      const ticket = new Promise<void>((resolve) => {
-        release = resolve
-      })
-      chain.set(conversationId, ticket)
-      void (async () => {
-        try {
-          if (prev) await prev
-          // 轮次主体（转存附件、固化系统提示词、受限沙箱、流式循环与起名）整段在 runFreeTurn
-          await runFreeTurn({
-            conversationId,
-            trimmed,
-            docFiles,
-            imageFiles,
-            onNoticeRef,
-            namingRef,
-            getLatest,
-            set,
-            setStreaming,
-            setRunning,
-            setTps,
-            setLiveUsage,
-            abortMapRef,
-          })
-        } finally {
-          release()
-          if (chain.get(conversationId) === ticket) chain.delete(conversationId)
-          // 同 runTurn 的收口：这一轮结束，排队等着的下一条往下走
-          drainQueueRef.current(conversationId)
-        }
-      })()
-    },
-    // 后面列的全是跨渲染稳定的 ref / setState：列进依赖不改变记忆化行为
-    // （getLatest / set 维持不列——原实现如此，见 lint 的既有告警）
-    [setStreaming, setRunning, setTps, setLiveUsage, turnChainRef, abortMapRef, namingRef],
   )
 
   // 动作入口（send / runWorkflow / compactNow / autoTeach / runHidden / resumeInterrupted，
@@ -555,11 +669,82 @@ export function useAgent(opts: {
       const id = convId ?? conversationId
       if (!id) return
       abortMapRef.current.get(id)?.abort()
-      // 子代理在后台跑：停止这一轮时把当前对话所有在跑的一并中断（级联）
-      subManagersRef.current.get(id)?.abortAll()
+      // work 在后台跑：停止这一轮时把当前对话所有在跑的一并中断（级联）
+      workManagersRef.current.get(id)?.abortAll()
     },
     // 两个都是跨渲染稳定的 ref：列进依赖不改变记忆化行为
-    [conversationId, abortMapRef, subManagersRef],
+    [conversationId, abortMapRef, workManagersRef],
+  )
+
+  /**
+   * 停止某个 work 正在跑的那一轮：只认这一个 work，不碰 role 的对话，
+   * 也不连坐同目录下别的 work。work 已经空闲时是 no-op。
+   */
+  const stopWork = useCallback(
+    (workId: string, convId?: string) => {
+      const id = convId ?? conversationId
+      if (!id) return
+      const work = getLatest()
+        .conversations.find((c) => c.id === id)
+        ?.works?.sessions.find((w) => w.id === workId)
+      if (!work) return
+      workManagersRef.current.get(id)?.api.stop(work.id)
+    },
+    [conversationId, getLatest, workManagersRef],
+  )
+
+  /**
+   * 暂停某个 work 的当前轮：保留 work、task 与历史，状态记 paused。
+   * 与 stop 的区别只在收口状态，用户仍可点「启动」继续。
+   */
+  const pauseWork = useCallback(
+    (workId: string, convId?: string) => {
+      const id = convId ?? conversationId
+      if (!id) return
+      workManagersRef.current.get(id)?.pause(workId)
+    },
+    [conversationId, workManagersRef],
+  )
+
+  /** 对暂停 / 停止 / 空闲的 work 继续下一轮（由 work 管理器补一条继续指令）。 */
+  const startWork = useCallback(
+    (workId: string, convId?: string) => {
+      const id = convId ?? conversationId
+      if (!id) return
+      workManagersRef.current.get(id)?.start(workId)
+    },
+    [conversationId, workManagersRef],
+  )
+
+  /**
+   * UI 的「终止并通知 role」：关闭 loop，同时把用户写的终止声明发到 role 的
+   * Work 通道并唤醒 role。强制终止仍走 stopWork，不碰 role 的上下文。
+   */
+  const stopWorkWithStatement = useCallback(
+    (workId: string, statement: string, convId?: string) => {
+      const id = convId ?? conversationId
+      if (!id) return
+      const work = getLatest()
+        .conversations.find((c) => c.id === id)
+        ?.works?.sessions.find((w) => w.id === workId)
+      if (!work) return
+      workManagersRef.current.get(id)?.stopWithStatement(work.id, statement)
+    },
+    [conversationId, getLatest, workManagersRef],
+  )
+
+  /** 删除 work 会话：管理器会先停 loop，再把它从账本里摘掉。 */
+  const deleteWork = useCallback(
+    (workId: string, convId?: string) => {
+      const id = convId ?? conversationId
+      if (!id) return
+      const work = getLatest()
+        .conversations.find((c) => c.id === id)
+        ?.works?.sessions.find((w) => w.id === workId)
+      if (!work) return
+      workManagersRef.current.get(id)?.api.kill(work.id)
+    },
+    [conversationId, getLatest, workManagersRef],
   )
 
   /* ---------- 等待队列：导师在跑时用户发出去的消息排在这里（见 learn/agentQueue） ---------- */
@@ -572,22 +757,103 @@ export function useAgent(opts: {
     onNeedKeyRef,
     drainQueueRef,
     runTurn,
-    sendFree,
     stop,
   })
 
+  /* ---------- role/work 三通道（user / agent / work）的宿主派发器 ---------- */
+
   /**
-   * 当前会话的实时槽。分槽之后同一时刻可能有几位导师都在跑，这里只交出
+   * 通道注册表（learn/roleWork/dispatch）只管落账、排队与唤醒，**启动一轮**永远是宿主的事：
+   * 目标 role 的会话走 runTurn（target.voice 按 role 装配提示词与能力面）。
+   * 目标会话解析：同一目标下该 role 最新的一段会话；导师没给目标时退回界面当前会话。
+   * 经 getter 取用——dispatcherRef 每次渲染刷新一份，注册表每次都拿到最新闭包。
+   */
+  const dispatcherRef = useRef<RoleWorkDispatcher | null>(null)
+  /**
+   * 运行态从 true → false 时补一次通道收口：`settleTurn` 里立即 flush 读到的还是旧
+   * running 状态；等 React 提交后再扫一遍，保证运行中排队的 Work 交付一定起下一轮。
+   */
+  const prevRunningRef = useRef<Record<string, boolean>>({})
+  useEffect(() => {
+    const prev = prevRunningRef.current
+    for (const id of Object.keys(prev)) {
+      if (prev[id] && !running[id]) flushChannelInbox(id)
+    }
+    prevRunningRef.current = running
+  }, [running])
+  useEffect(() => {
+    dispatcherRef.current = {
+      isConversationRunning: (convId) => Boolean(running[convId]),
+      resolveRoleConversation: (role, gid) => findRoleConversation(getLatest(), role, gid),
+      startRoleTurn: (req) => {
+        if (!hasApiKey(loadAiSettings())) return
+        const conv = conversationById(getLatest(), req.conversationId)
+        const goal = req.goalId ?? conv?.goalId
+        if (!goal) return
+        const voice: AgentVoice = req.role
+        void runTurn(
+          {
+            goalId: goal,
+            nodeId: null,
+            conversationId: req.conversationId,
+            voice,
+          },
+          req.text,
+          false,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          req.mark,
+          false,
+          undefined,
+          undefined,
+          req.stamp,
+          req.images?.length || req.files?.length
+            ? { ...(req.images?.length ? { images: req.images } : {}), ...(req.files?.length ? { files: req.files } : {}) }
+            : undefined,
+        )
+      },
+      appendChannel: (convId, envelope) => {
+        const cur = conversationById(getLatest(), convId)
+        if (cur) {
+          persist({ ...cur, channels: [...(cur.channels ?? []), envelope].slice(-200), updatedAt: Date.now() })
+        }
+      },
+      /**
+       * 静默汇报：只把消息写进目标会话的上下文与通道流水，不启动一轮、不进排队。
+       * 通道流水由 deliverInbound 先落过，这里只补 `messages` 里的那一条 user 侧消息；
+       * 下一轮组历史时它带 channel stamp 出现，模型能看到这段进度。
+       */
+      appendSilentInbound: (req, _envelope) => {
+        const message = inboundMessage(req.text, req.stamp, {
+          ...(req.images ? { images: req.images } : {}),
+          ...(req.files ? { files: req.files } : {}),
+          ...(req.hidden ? { hidden: true } : {}),
+          ...(req.mark ? { mark: req.mark } : {}),
+          ...(req.delivery ? { delivery: req.delivery } : {}),
+        })
+        const cur = conversationById(getLatest(), req.conversationId)
+        if (cur) {
+          persist({ ...cur, messages: [...cur.messages, message], updatedAt: Date.now() })
+        }
+      },
+    }
+  })
+  useEffect(() => {
+    setRoleWorkDispatcher(() => dispatcherRef.current)
+    return () => setRoleWorkDispatcher(null)
+  }, [])
+
+  /**
+   * 当前会话的实时槽。分槽之后同一时刻可能有几位 role 都在跑，这里只交出
    * **眼前这一位**的那一份——面板渲染的是激活页签；页签守卫读的是整张表（见下）。
    */
   const streamingLive = conversationId ? (streaming[conversationId] ?? null) : null
   const streamingParts = streamingLive?.parts ?? null
 
-  /**
-   * 子代理视图数据：当前对话的会话列表 + 正在跑的那场的实时输出。
-   * 面板据此画入口按钮（会话数）、弹出列表与子会话视图（实时流式与导师视图同一套渲染）。
-   */
-  const subBucket = conversation?.subagents
+  /** 当前 role 对话下的 work 账本与实时流 */
+  const workBucket = conversation?.works
 
   /**
    * 思考档位唯一性守卫的探针（见 learn/effortGuard）：档位全应用只有全局滑条一份，
@@ -597,10 +863,7 @@ export function useAgent(opts: {
   useEffect(() => {
     setEffortContextProbe(() => {
       const s = getLatest()
-      return (
-        s.conversations.some((c) => activeMessages(c.messages).length > 0) ||
-        getFreeConversations().some((c) => activeMessages(c.messages).length > 0)
-      )
+      return s.conversations.some((c) => activeMessages(c.messages).length > 0)
     })
     return () => setEffortContextProbe(null)
   }, [getLatest])
@@ -624,8 +887,8 @@ export function useAgent(opts: {
     pendingAskByConv: pendingAsk,
     tpsByConv: tps,
     liveUsageByConv: liveUsage,
-    /** 全部在跑的子代理实时槽（带 conversationId）：每枚页签的 sub 数据各筛各的 */
-    subRunsAll: subRuns,
+    /** 全部在跑的 work 实时槽（带 conversationId）：每枚页签的 work 数据各筛各的 */
+    workRunsAll: workRuns,
     compactingConvId: compactingConv,
     compacting: !!compactingConv,
     /**
@@ -638,7 +901,6 @@ export function useAgent(opts: {
     dropQueuedMessage,
     sendQueuedNow,
     send,
-    sendFree,
     autoTeach,
     runHidden,
     /** 继续被中断的一轮（消息列表中断说明旁的「继续」按钮），见上方说明 */
@@ -647,23 +909,43 @@ export function useAgent(opts: {
     runWorkflow,
     compactNow,
     stop,
+    stopWork,
+    pauseWork,
+    startWork,
+    stopWorkWithStatement,
+    deleteWork,
     /** api.ask 的表单状态与两条出口（由 AgentPanel 渲染成输入框上方的卡片） */
     pendingAsk: conversationId ? (pendingAsk[conversationId] ?? null) : null,
     submitAsk,
     cancelAsk,
+    submitAskById,
+    cancelAskById,
+    expireAskById,
+    setAskHover,
     /** 最近一跳实测的输出速度（tok/s）；没在跑、或服务端没流式回包时为 null */
     tps: conversationId ? (tps[conversationId] ?? null) : null,
     /** 正在跑的这一轮到目前为止的账（每跳 usage 重算）：上下文占用圆环的实时数据源 */
     liveUsage: conversationId ? (liveUsage[conversationId] ?? null) : null,
-    /** 子代理：当前对话的会话与各场在跑任务的实时流（见 docs/subagent-architecture.md） */
-    sub: {
-      sessions: subBucket?.sessions ?? [],
-      // 定义只来自本对话（subagent.create 登记的；面板的会话列表按 defKey 认名字）
-      defs: subBucket?.defs ?? [],
-      running: subRuns.some((r) => r.conversationId === conversationId),
-      live: subRuns
+    /** work：当前 role 对话下的会话与各场在跑任务的实时流 */
+    work: {
+      sessions: workBucket?.sessions ?? [],
+      running: workRuns.some((r) => r.conversationId === conversationId),
+      live: workRuns
         .filter((r) => r.conversationId === conversationId)
-        .map(({ sessionId, runId, parts }) => ({ sessionId, runId, parts })),
+        .map(({ workId, runId, parts }) => ({ workId, runId, parts })),
     },
   }
+}
+
+/** 同一目标下某 role 最新的一段会话；没有就 null（通道投递不自动建会话） */
+function findRoleConversation(
+  store: LearnStore,
+  role: AgentProfileId,
+  goalId?: string | null,
+): string | null {
+  const matches = store.conversations.filter(
+    (c) => roleOfConversation(c) === role && (goalId == null || c.goalId === goalId),
+  )
+  matches.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+  return matches[0]?.id ?? null
 }

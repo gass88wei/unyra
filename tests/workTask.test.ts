@@ -1,0 +1,367 @@
+/**
+ * task 生命周期与工作流投递的回归测试。
+ *
+ * 这里钉住三件事：
+ * 1. task API 的 create/list/add/update/delete/submit 语义（含未完成拒提交、force）；
+ * 2. work.send({ workflow }) 用参数拼模板，且未提交 task 时提前阻断；
+ * 3. work 带着未提交 task 收口时强制唤醒，最多 5 次。
+ */
+import { describe, expect, it } from 'vitest'
+import { createWorkManager, type WorkManagerDeps } from '../src/agent/work/manager'
+import { createTaskOps, normalizeWorkTask, taskFromWorkflow } from '../src/agent/work/task'
+import { workflowsOfAgent, findWorkflowOfAgent } from '../src/agent/workflow/registry'
+import { normalizeAgentSettings } from '../src/agent/settings'
+import type { SandboxOptions, SandboxReply, SandboxRequest } from '../src/agent/sandbox/types'
+import type { WorkSession, WorkTask } from '../src/agent/types'
+import type { WorkflowDefinition } from '../src/agent/workflow/types'
+import type { ResolvedProvider } from '../src/ai/client'
+import type { ChatMessage, StreamChatOptions, StreamChatResult } from '../src/ai/types'
+
+const provider = { id: 't', label: 'T', baseUrl: 'http://localhost', apiKey: 'k' } as ResolvedProvider
+
+const outline: WorkflowDefinition = {
+  id: 'outline',
+  name: '大纲生成',
+  description: '按文档生成大纲',
+  params: [{ name: 'docId', description: '文档 id' }],
+  todoList: ['读取 {{docId}}', '为 {{docId}} 写大纲'],
+}
+
+function taskSandbox(): SandboxOptions {
+  return {
+    nodeId: () => null,
+    resolveNode: () => ({ ok: false, message: '没有节点' }),
+    resolveDoc: () => ({ ok: false, message: '没有文档' }),
+    docOps: {} as never,
+    nodeOps: {} as never,
+    runSandbox: async (req: SandboxRequest): Promise<SandboxReply> => {
+      try {
+        if (req.body.includes('TASK_CREATE')) {
+          return { ok: true, value: await req.callApi('task.create', [{ title: '整理', todos: ['读文档'] }]), ms: 1 }
+        }
+        if (req.body.includes('TASK_DONE')) {
+          return { ok: true, value: await req.callApi('task.update', [{ index: 0, flag: true, comment: '完成' }]), ms: 1 }
+        }
+        if (req.body.includes('TASK_SUBMIT')) {
+          return { ok: true, value: await req.callApi('task.submit', [{}]), ms: 1 }
+        }
+        return { ok: true, value: null, ms: 1 }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    },
+  } as SandboxOptions
+}
+
+interface Hop {
+  content: string
+  toolCalls?: Array<{ id: string; name: string; arguments: string }>
+}
+
+function scriptedStream(routes: Array<{ match: string; hops: Hop[] }>) {
+  const requests: ChatMessage[][] = []
+  const stream = async (opts: StreamChatOptions): Promise<StreamChatResult> => {
+    requests.push(JSON.parse(JSON.stringify(opts.messages)))
+    const lastUser = [...opts.messages].reverse().find((m) => m.role === 'user')
+    const text = typeof lastUser?.content === 'string' ? lastUser.content : JSON.stringify(lastUser?.content ?? '')
+    const route = routes.find((h) => text.includes(h.match))
+    if (!route) throw new Error('没有匹配的剧本：' + text.slice(0, 80))
+    const hop = route.hops.shift()
+    if (!hop) throw new Error('剧本用完了：' + text.slice(0, 80))
+    if (hop.content) opts.onDelta?.({ content: hop.content })
+    return { content: hop.content, reasoning: '', toolCalls: hop.toolCalls ?? [], finishReason: 'stop' }
+  }
+  return { requests, stream }
+}
+
+function makeManager(stream: WorkManagerDeps['stream'], resolveWorkflow?: WorkManagerDeps['resolveWorkflow']) {
+  let works: WorkSession[] = []
+  const deliveries: string[] = []
+  const manager = createWorkManager({
+    roleId: 'tutor',
+    roleConversationId: 'c1',
+    getWorks: () => works,
+    setWorks: (update) => {
+      works = update(works)
+    },
+    buildSystem: () => 'WORK SYSTEM',
+    roleMessage: () => null,
+    appendOutbound: () => {},
+    deliverToRole: (_w, text) => deliveries.push(text),
+    stream,
+    onEvent: () => {},
+    onRunEnd: () => {},
+    ...(resolveWorkflow ? { resolveWorkflow } : {}),
+  })
+  manager.setTurn({ sandbox: taskSandbox(), provider, model: 'test-model', contextWindow: 100_000 })
+  return { manager, works: () => works, deliveries }
+}
+
+const tick = () => new Promise<void>((r) => setTimeout(r, 0))
+
+describe('task API', () => {
+  it('create/list/add/update/delete/submit 与未提交阻塞', () => {
+    let current: WorkTask | undefined
+    const ops = createTaskOps(
+      () => current,
+      (task) => {
+        current = task
+      },
+      () => 'task-1',
+    )
+    const created = ops.create({ title: '整理', todos: ['读文档', { title: '写大纲', description: '按结构写' }] })
+    expect(created.ok).toBe(true)
+    expect(current?.todos.map((t) => [t.index, t.title, t.flag])).toEqual([
+      [0, '读文档', false],
+      [1, '写大纲', false],
+    ])
+    expect(ops.create({ title: '另一个' })).toMatchObject({ ok: false })
+    expect(ops.add({ title: '自检' }).ok).toBe(true)
+    expect(ops.delete(1).ok).toBe(true)
+    expect(current?.todos.map((t) => [t.index, t.title])).toEqual([
+      [0, '读文档'],
+      [1, '自检'],
+    ])
+    expect(ops.update({ index: 0, flag: true, comment: '核对过' }).ok).toBe(true)
+    expect(ops.submit()).toMatchObject({ ok: false, pending: [1] })
+    expect(ops.submit({ force: true }).ok).toBe(true)
+    expect(current?.status).toBe('submitted')
+    expect(current?.forced).toBe(true)
+    // 已提交后允许建新 task
+    expect(ops.create({ todos: ['新任务'] }).ok).toBe(true)
+    expect(current?.todos.map((t) => t.title)).toEqual(['新任务'])
+  })
+
+  it('工作流模板按参数拼接，缺参数直接失败', () => {
+    const built = taskFromWorkflow(outline, { docId: 'doc-9' }, 'wf-task')
+    expect(built.ok).toBe(true)
+    if (!built.ok) return
+    expect(built.task.workflowId).toBe('outline')
+    expect(built.task.todos.map((t) => t.title)).toEqual(['读取 doc-9', '为 doc-9 写大纲'])
+    expect(taskFromWorkflow(outline, {}, 'wf-task')).toMatchObject({ ok: false })
+  })
+
+  it('载入归一化只保留合法 todo 并重排 index', () => {
+    const task = normalizeWorkTask({
+      id: 't1',
+      title: '整理',
+      status: 'open',
+      todos: [
+        { index: 9, title: 'A', flag: true },
+        { index: 7, title: '', flag: false },
+        { index: 3, title: 'B', flag: false, description: 42 },
+      ],
+      forceWakes: 7.2,
+    })
+    expect(task?.todos.map((t) => [t.index, t.title, t.flag])).toEqual([
+      [0, 'A', true],
+      [1, 'B', false],
+    ])
+    expect(task?.forceWakes).toBe(7)
+  })
+})
+
+describe('workflow 注册表', () => {
+  it('按 agent 隔离，profile 自定义只进自己', () => {
+    const s = normalizeAgentSettings({})
+    expect(workflowsOfAgent(s, 'tutor').some((w) => w.id === 'learning-path')).toBe(true)
+    expect(workflowsOfAgent(s, 'examiner').some((w) => w.id === 'learning-path')).toBe(false)
+    const custom: WorkflowDefinition = {
+      id: 'tutor-only',
+      name: '导师专属',
+      description: '',
+      params: [],
+      todoList: ['只做一步'],
+    }
+    const customSettings = normalizeAgentSettings({ profiles: { tutor: { workflowDefs: [custom] } } })
+    expect(workflowsOfAgent(customSettings, 'tutor').some((w) => w.id === 'tutor-only')).toBe(true)
+    expect(findWorkflowOfAgent(customSettings, 'examiner', 'tutor-only')).toBeNull()
+    expect(findWorkflowOfAgent(s, 'tutor', 'learning-path')?.todoList.length).toBeGreaterThan(0)
+  })
+
+  it('导师的学习路线规划带使用前提、默认参数与 5 条精简 todo', () => {
+    const s = normalizeAgentSettings({})
+    const def = findWorkflowOfAgent(s, 'tutor', 'learning-path')!
+    expect(def.name).toBe('学习路线规划')
+    expect(def.description).toContain('具体知识点')
+    expect(def.description).toContain('系统学')
+    expect(def.description).toContain('单题问答')
+    expect(def.params).toHaveLength(5)
+    expect(def.params[0]).toEqual({ name: 'topic', description: expect.stringContaining('具体知识点') })
+    expect(def.params.find((p) => p.name === 'language')).toMatchObject({ default: '中文（zh-CN）' })
+    expect(def.params.find((p) => p.name === 'dailyMinutes')).toMatchObject({ default: 30 })
+    expect(def.todoList).toHaveLength(5)
+    expect(def.todoList[0]).toContain('一次装载')
+    expect(def.todoList[1]).toContain('摸底与调研')
+    expect(def.todoList[2]).toContain('一次提交')
+    expect(def.todoList[3]).toContain('data.slots')
+    expect(def.todoList[4]).toContain('收口与交付')
+
+    const built = taskFromWorkflow(def, { topic: '英语语法' }, 'task-1')
+    expect(built.ok).toBe(true)
+    if (!built.ok) throw new Error(built.error)
+    expect(built.task.params).toMatchObject({
+      topic: '英语语法',
+      language: '中文（zh-CN）',
+      dailyMinutes: 30,
+      deliverableScope: expect.stringContaining('outline-only'),
+    })
+    expect(built.task.todos[2]?.title).toContain('英语语法')
+
+    const customized = taskFromWorkflow(def, { topic: '英语语法', dailyMinutes: 45 }, 'task-2')
+    expect(customized.ok).toBe(true)
+    if (!customized.ok) throw new Error(customized.error)
+    expect(customized.task.params?.dailyMinutes).toBe(45)
+  })
+})
+
+describe('work.send workflow', () => {
+  it('发送时构建 task；已有未提交 task 时提前失败且不启动新轮', async () => {
+    const { stream } = scriptedStream([{ match: '执行工作流', hops: [{ content: '先做' }] }])
+    const { manager, works } = makeManager(stream, () => outline)
+    const created = manager.api.create({ name: '大纲' }) as { id?: string }
+    const first = await manager.api.send({ id: created.id!, workflow: { id: 'outline', params: { docId: 'doc-1' } } })
+    expect(first).toMatchObject({ ok: true, mode: 'started' })
+    const task = works()[0]?.task
+    expect(task?.status).toBe('open')
+    expect(task?.todos.map((t) => t.title)).toEqual(['读取 doc-1', '为 doc-1 写大纲'])
+    const status = manager.api.status(created.id!) as { task?: WorkTask }
+    expect(status.task?.id).toBe(task?.id)
+    expect(status.task?.status).toBe('open')
+    expect(status.task?.todos.map((t) => t.title)).toEqual(['读取 doc-1', '为 doc-1 写大纲'])
+    const second = await manager.api.send({ id: created.id!, workflow: { id: 'outline', params: { docId: 'doc-2' } } })
+    expect(second.ok).toBe(false)
+    expect(second.error).toContain('未提交')
+    expect(works()[0]?.task?.params?.docId).toBe('doc-1')
+    await manager.api.stop(created.id!)
+    await tick()
+  })
+
+  it('未注册工作流 / 缺参数时失败，不落 task', async () => {
+    const { manager, works } = makeManager(scriptedStream([]).stream, () => outline)
+    const created = manager.api.create({ name: '大纲' }) as { id?: string }
+    expect((await manager.api.send({ id: created.id!, workflow: { id: 'missing' } })).ok).toBe(false)
+    expect(works()[0]?.task).toBeUndefined()
+    expect((await manager.api.send({ id: created.id!, workflow: { id: 'outline', params: {} } })).ok).toBe(false)
+    expect(works()[0]?.task).toBeUndefined()
+  })
+})
+
+describe('未提交 task 强制唤醒', () => {
+  it('每次提前收口唤醒一次，第五次后停止并上报', async () => {
+    const { requests, stream } = scriptedStream([
+      { match: '执行工作流', hops: [{ content: '还没做完' }] },
+      { match: '强制唤醒', hops: Array.from({ length: 5 }, () => ({ content: '还没做完' })) },
+    ])
+    const { manager, works, deliveries } = makeManager(stream, () => outline)
+    const created = manager.api.create({ name: '唤醒' }) as { id?: string }
+    const sent = await manager.api.send({ id: created.id!, workflow: { id: 'outline', params: { docId: 'doc-1' } } })
+    expect(sent.ok).toBe(true)
+    await new Promise((r) => setTimeout(r, 120))
+    await tick()
+    expect(requests).toHaveLength(6)
+    expect(works()[0]?.task?.forceWakes).toBe(5)
+    expect(works()[0]?.status).toBe('error')
+    expect(deliveries.some((text) => text.includes('连续 5 次强制唤醒'))).toBe(true)
+  })
+})
+
+describe('角色内置工作流', () => {
+  it('导师有单篇教学文档与学习路线，教学文档不建大纲', () => {
+    const s = normalizeAgentSettings({})
+    // 调研与修复的实体工作流也挂在导师名下（2026-12-04 合并）
+    expect(workflowsOfAgent(s, 'tutor').map((w) => w.id)).toEqual([
+      'learning-path',
+      'teach-doc',
+      'research',
+      'fix-render',
+    ])
+    const def = findWorkflowOfAgent(s, 'tutor', 'teach-doc')!
+    expect(def.name).toBe('生成教学文档')
+    expect(def.params.find((p) => p.name === 'topic')).toBeTruthy()
+    expect(def.params.find((p) => p.name === 'docId')).toMatchObject({ default: expect.stringContaining('new') })
+    expect(def.todoList).toHaveLength(5)
+    expect(def.todoList.join('')).toContain('不建 outline')
+    expect(def.todoList.join('')).toContain('data.teaching')
+
+    const built = taskFromWorkflow(def, { topic: '导数' }, 'task-tutor')
+    expect(built.ok).toBe(true)
+    if (!built.ok) throw new Error(built.error)
+    expect(built.task.params?.topic).toBe('导数')
+    expect(built.task.todos).toHaveLength(5)
+  })
+
+  it('设计龟有视频课堂与超级文档，课堂包含契约、体检与导演脚本', () => {
+    const s = normalizeAgentSettings({})
+    expect(workflowsOfAgent(s, 'designer').map((w) => w.id)).toEqual(['classroom', 'superdoc'])
+    const classroom = findWorkflowOfAgent(s, 'designer', 'classroom')!
+    expect(classroom.name).toBe('生成课堂')
+    expect(classroom.todoList.join('')).toContain('classroom.schema()')
+    expect(classroom.todoList.join('')).toContain('classroom.check')
+    expect(classroom.todoList.join('')).toContain('每幕只留 1 个焦点')
+
+    const superdoc = findWorkflowOfAgent(s, 'designer', 'superdoc')!
+    expect(superdoc.name).toBe('生成超级文档')
+    expect(superdoc.todoList.join('')).toContain('120000')
+    expect(superdoc.todoList.join('')).toContain('method.create')
+  })
+
+  it('做题龟有出卷与阅卷，阅卷必须锁 attemptId', () => {
+    const s = normalizeAgentSettings({})
+    expect(workflowsOfAgent(s, 'examiner').map((w) => w.id)).toEqual(['exam-paper', 'exam-grade'])
+    const paper = findWorkflowOfAgent(s, 'examiner', 'exam-paper')!
+    expect(paper.params.find((p) => p.name === 'count')).toMatchObject({ default: 10 })
+    expect(paper.params.find((p) => p.name === 'minutes')).toMatchObject({ default: 'auto' })
+    expect(paper.todoList.join('')).toContain('一次落卷')
+    expect(paper.todoList.join('')).toContain('题量')
+
+    const grade = findWorkflowOfAgent(s, 'examiner', 'exam-grade')!
+    expect(grade.name).toBe('阅卷')
+    expect(grade.params[0]).toMatchObject({ name: 'attemptId' })
+    expect(grade.description).toContain('绝不漂回最新')
+    expect(grade.todoList.join('')).toContain('exam.grade')
+    expect(grade.todoList.join('')).toContain('exam.explain')
+  })
+})
+
+describe('task 完成后不再唤醒', () => {
+  it('task.create → update → submit 后正常收口', async () => {
+    const { requests, stream } = scriptedStream([
+      {
+        match: '做个清单',
+        hops: [
+          {
+            content: '',
+            toolCalls: [
+              { id: 't1', name: 'execute', arguments: JSON.stringify({ description: '建任务', body: 'TASK_CREATE' }) },
+            ],
+          },
+          {
+            content: '',
+            toolCalls: [
+              { id: 't2', name: 'execute', arguments: JSON.stringify({ description: '完成第一项', body: 'TASK_DONE' }) },
+            ],
+          },
+          {
+            content: '',
+            toolCalls: [
+              { id: 't3', name: 'execute', arguments: JSON.stringify({ description: '提交', body: 'TASK_SUBMIT' }) },
+            ],
+          },
+          { content: '任务完成' },
+        ],
+      },
+    ])
+    const { manager, works } = makeManager(stream)
+    const created = manager.api.create({ name: '清单' }) as { id?: string }
+    manager.api.send({ id: created.id!, text: '做个清单' })
+    await new Promise((r) => setTimeout(r, 80))
+    await tick()
+    expect(requests).toHaveLength(4)
+    expect(works()[0]?.task?.status).toBe('submitted')
+    expect(works()[0]?.task?.todos[0]?.flag).toBe(true)
+    expect(works()[0]?.status).toBe('idle')
+  })
+})
+
+

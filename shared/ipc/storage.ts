@@ -28,13 +28,6 @@ export type CloseAction = 'close' | 'tray' | 'cancel'
 /** 数据根目录：当前用的是哪个、默认是哪个、是不是就是默认的。
  *  谁在用：preload 的 storage.info（通道 storage:info，主进程 electron/storage/ipc.ts），
  *  渲染层 src/lib/storage.ts 与 src/components/settings/StoragePanel.tsx。 */
-/** 插件配置（声明式设置面板）的读写结果：values 是解密后的明文键值 */
-export interface PluginSettingsResult {
-  ok: boolean
-  values?: Record<string, string | number | boolean>
-  error?: string
-}
-
 export interface StorageInfo {
   /** 当前生效的用户数据根目录 */
   root: string
@@ -42,6 +35,10 @@ export interface StorageInfo {
   defaultRoot: string
   /** 当前是否用的就是默认根目录 */
   isDefault: boolean
+  /** 当前进程的工作目录 (process.cwd) */
+  cwd?: string
+  /** 操作系统用户主目录 (os.homedir) */
+  homedir?: string
   /**
    * 数据根与**软件安装目录**的包含关系风险。更新走 NSIS 静默安装，会先静默卸载
    * 旧版本——卸载器清整个安装目录，数据根只要与它有包含关系，数据就会在更新时

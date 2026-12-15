@@ -13,7 +13,9 @@ import type {
 import { normalizeDelivery } from '../../../agent/delivery'
 import { applyCompaction } from '../../compact'
 import { recoverInterruptedTurn } from '../../agent/inflight'
-import { normalizeSubBucket } from '../../../agent/subagent/registry'
+import { migrateLegacySubagents, normalizeChannels, normalizeWorks } from '../../../agent/roleWork/registry'
+import { backfillUserEnvelopeAttachments } from '../../roleWork/channels'
+import type { ChannelStamp } from '../../../agent/types'
 
 function normalizeQuote(raw: unknown): MessageQuote | null {
   if (!raw || typeof raw !== 'object') return null
@@ -122,6 +124,32 @@ function normalizeInflight(raw: unknown): Conversation['inflight'] {
   return { messageId: r.messageId, startedAt: typeof r.startedAt === 'number' ? r.startedAt : 0 }
 }
 
+function normalizeStrategyDigests(raw: unknown): Conversation['strategyDigests'] {
+  if (!raw || typeof raw !== 'object') return undefined
+  const r = raw as Record<string, unknown>
+  const role = typeof r.role === 'string' && r.role ? r.role : undefined
+  const work = typeof r.work === 'string' && r.work ? r.work : undefined
+  if (!role && !work) return undefined
+  return { ...(role ? { role } : {}), ...(work ? { work } : {}) }
+}
+
+function normalizeStamp(raw: unknown): ChannelStamp | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const r = raw as Record<string, unknown>
+  if (typeof r.channel !== 'string' || !r.channel) return undefined
+  if (r.channel !== 'user' && r.channel !== 'agent' && r.channel !== 'work' && r.channel !== 'group') return undefined
+  if (!r.from || !r.to || typeof r.from !== 'object' || typeof r.to !== 'object') return undefined
+  if (typeof r.envelopeId !== 'string' || !r.envelopeId) return undefined
+  return {
+    channel: r.channel,
+    from: r.from as ChannelStamp['from'],
+    to: r.to as ChannelStamp['to'],
+    ts: typeof r.ts === 'number' ? r.ts : Date.now(),
+    envelopeId: r.envelopeId,
+    ...(typeof r.goalId === 'string' && r.goalId ? { goalId: r.goalId } : {}),
+  }
+}
+
 function normalizePart(raw: unknown): AgentPart | null {
   if (!raw || typeof raw !== 'object') return null
   const r = raw as Record<string, unknown>
@@ -134,6 +162,9 @@ function normalizePart(raw: unknown): AgentPart | null {
     return { type: 'prompt-module', key: r.key, text: r.text }
   }
   if (r.type === 'thinking' && typeof r.text === 'string') return { type: 'thinking', text: r.text }
+  if (r.type === 'channel-message' && typeof r.channelId === 'string' && typeof r.text === 'string') {
+    return { type: 'channel-message', channelId: r.channelId, text: r.text }
+  }
   if (r.type === 'text' && typeof r.text === 'string') return { type: 'text', text: r.text }
   if (r.type === 'notice' && typeof r.text === 'string') {
     return { type: 'notice', level: r.level === 'info' ? 'info' : 'warn', text: r.text }
@@ -250,6 +281,8 @@ export function normalizeConversation(
         ...(typeof mr.persona === 'string' && mr.persona ? { persona: mr.persona } : {}),
         // 文档格式策略的标记（agent/docFormat）：与 persona 同一条纪律——丢了会每轮重注
         ...(typeof mr.docFormat === 'string' && mr.docFormat ? { docFormat: mr.docFormat } : {}),
+        // Agent 策略的摘要标记（agent/strategy）：切换检测认它，丢了会每轮重注
+        ...(typeof mr.agentStrategy === 'string' && mr.agentStrategy ? { agentStrategy: mr.agentStrategy } : {}),
         ...(mr.userInfo ? { userInfo: true } : {}),
         /*
          * 提示词模块的标记（learn/ai/promptModules）：丢了会让「这个模块注入过没有」
@@ -263,6 +296,7 @@ export function normalizeConversation(
          */
         ...(mr.inject === 'instruction' || mr.inject === 'prompt' ? { inject: mr.inject } : {}),
         ...(typeof mr.context === 'string' && mr.context ? { context: mr.context } : {}),
+        ...(normalizeStamp(mr.channel) ? { channel: normalizeStamp(mr.channel) } : {}),
         ...(quote ? { quote } : {}),
         ...(images.length ? { images } : {}),
         ...(files.length ? { files } : {}),
@@ -277,27 +311,48 @@ export function normalizeConversation(
   const title = typeof r.title === 'string' ? r.title.trim() : ''
   const inflight = normalizeInflight(r.inflight)
   /**
-   * 子代理桶（见 agent/subagent、docs/subagent-architecture.md）：随 chat.json 落盘的
-   * 定义与会话。**这里是它唯一的载入出口**——buildDocs 整份序列化没问题，但这一层是
-   * 逐字段重建的，漏了它子代理就会「重启后凭空消失」（入口按钮直接不见了）。
-   * 归一化里含：形状不对整桶丢弃；进程被杀时残留的「运行中」复位为「被中断」。
+   * work 账本（见 agent/work、docs/role-work-architecture.md）：随 chat.json 落盘的
+   * 工作会话。**这里是它唯一的载入出口**——buildDocs 整份序列化没问题，但这一层是
+   * 逐字段重建的，漏了它 work 就会「重启后凭空消失」（入口按钮直接不见了）。
+   * 归一化里含：形状不对整桶丢弃；进程被杀时残留的「运行中」复位为「被中断」；
+   * 旧 subagent 桶迁到 works（见 roleWork/registry 的 migrateLegacySubagents）。
    */
-  const subagents = normalizeSubBucket(r.subagents)
+  const voice = typeof r.voice === 'string' && r.voice ? r.voice as Conversation['voice'] : 'tutor'
+  const convId = typeof r.id === 'string' ? r.id : crypto.randomUUID()
+  let channels = normalizeChannels(r.channels)
+  channels = backfillUserEnvelopeAttachments(channels, messages)
+  const works =
+    normalizeWorks(r.works, voice ?? 'tutor', convId) ??
+    migrateLegacySubagents(
+      (r as { subagents?: Parameters<typeof migrateLegacySubagents>[0] }).subagents,
+      voice ?? 'tutor',
+      convId,
+    )
   // 固化的系统提示词（见 agent/types 的 Conversation.systemPrompt）：有就带上；
   // 没有的老数据不用在这里补——下一轮请求前会现场抓一份并落盘（见 useAgent 的固化逻辑）
   const systemPrompt = typeof r.systemPrompt === 'string' && r.systemPrompt ? r.systemPrompt : undefined
+  const strategyDigests = normalizeStrategyDigests(r.strategyDigests)
   const conv: Conversation = {
-    id: typeof r.id === 'string' ? r.id : crypto.randomUUID(),
+    id: convId,
     goalId,
     messages,
     createdAt: typeof r.createdAt === 'number' ? r.createdAt : now,
     updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : now,
+    /*
+     * 身份字段必须原样带回来：外部智能体复用 `voice: tutor`，真正区分它的是 agentId。
+     * 之前这里只读了 `voice` 却没有写回 Conversation，重启后所有外部会话都退化成导师，
+     * 名册里点外部智能体自然「选不中」。
+     */
+    ...(voice !== 'tutor' ? { voice } : {}),
+    ...(typeof r.agentId === 'string' && r.agentId.trim() ? { agentId: r.agentId } : {}),
     // 标题：模型起的名字，读回来照旧；没有就不写这个字段（界面退回「对话 N」）
     ...(title ? { title } : {}),
     ...(summary ? { summary } : {}),
     ...(inflight ? { inflight } : {}),
-    ...(subagents ? { subagents } : {}),
+    ...(channels ? { channels } : {}),
+    ...(works ? { works: { sessions: works } } : {}),
     ...(systemPrompt ? { systemPrompt } : {}),
+    ...(strategyDigests ? { strategyDigests } : {}),
   }
   /*
    * 先做中断恢复，再应用挂着的压缩摘要：恢复出来的消息若遇上「没应用完的压缩」
@@ -309,4 +364,81 @@ export function normalizeConversation(
    */
   const recovered = recoverInterruptedTurn(conv)
   return recovered.summary?.pending ? applyCompaction(recovered).conv : recovered
+}
+
+/**
+ * 把一段会话里所有图片引用过一遍改写器（消息、工具附图、通道附件、work 消息）。
+ *
+ * 存在的理由：`chat.send` 曾把 `moji:static/<uuid>` 直接当成 rel 写进消息，
+ * 当轮靠内存缓存还能显示，重启后缓存一空，`readUserImage('<uuid>')` 必然读不到。
+ * 载入时按资源清单把裸 uuid / 过期目标目录改回真实路径，旧消息也能自愈。
+ *
+ * 改写器返回原对象就整条原样返回；只要有一张图变了才复制所在的消息，避免整段重排。
+ */
+export function rewriteConversationImages(
+  conv: Conversation,
+  rewrite: (image: MessageImage) => MessageImage,
+): Conversation {
+  let changed = false
+  const mapImages = (images: MessageImage[] | undefined): MessageImage[] | undefined => {
+    if (!images?.length) return images
+    let touched = false
+    const next = images.map((img) => {
+      const out = rewrite(img)
+      if (out !== img) touched = true
+      return out
+    })
+    if (!touched) return images
+    changed = true
+    return next
+  }
+  const mapParts = (parts: AgentPart[]): AgentPart[] => {
+    let touched = false
+    const next = parts.map((p) => {
+      if (p.type !== 'tool' || !p.images?.length) return p
+      const images = mapImages(p.images)
+      if (images === p.images) return p
+      touched = true
+      return { ...p, images }
+    })
+    return touched ? next : parts
+  }
+  const mapMessages = (messages: ConversationMessage[]): ConversationMessage[] => {
+    let touched = false
+    const next = messages.map((m) => {
+      const images = mapImages(m.images)
+      const parts = mapParts(m.parts)
+      if (images === m.images && parts === m.parts) return m
+      touched = true
+      return { ...m, ...(images ? { images } : {}), parts }
+    })
+    return touched ? next : messages
+  }
+
+  const messages = mapMessages(conv.messages)
+  let channels = conv.channels
+  if (channels?.length) {
+    let touched = false
+    const next = channels.map((c) => {
+      const images = mapImages(c.attachments?.images)
+      if (images === c.attachments?.images) return c
+      touched = true
+      return { ...c, attachments: { ...c.attachments, images } }
+    })
+    if (touched) channels = next
+  }
+  let works = conv.works
+  if (works?.sessions.length) {
+    let touched = false
+    const next = works.sessions.map((w) => {
+      const messages = mapMessages(w.messages)
+      if (messages === w.messages) return w
+      touched = true
+      return { ...w, messages }
+    })
+    if (touched) works = { ...works, sessions: next }
+  }
+
+  if (!changed) return conv
+  return { ...conv, messages, ...(channels ? { channels } : {}), ...(works ? { works } : {}) }
 }

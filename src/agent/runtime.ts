@@ -17,7 +17,6 @@ import {
   type AgentToolResult,
   type MessageImage,
 } from './types'
-import type { ContextSnapshot } from './contextDebug'
 import { MAX_REQUEST_RETRIES, isRetryable, retryDelayMs, sleepMs } from './retry'
 import { t } from '../i18n'
 
@@ -37,7 +36,7 @@ import { t } from '../i18n'
  * 两种情况都会发 notice 事件，让界面能明确告诉用户「为什么停了、怎么继续」。
  *
  * 关于「请求失败」：一次请求失败不再直接结束这一轮，而是按 agent/retry 的判据
- * 退避重发，**最多 5 次**（网络抖动、5xx、限流都值得再试；401 这类与前缀门禁
+ * 退避重发，**最多 5 次**（网络抖动、5xx、限流都值得再试；401 这类
  * 不重试——它们重发几次也不会变绿）。重发之前会发 retry 事件，请界面把那一趟
  * 已经吐出去的字撤掉：重发是从头再生成一遍，留着就会和新回答叠成两段。
  *
@@ -71,7 +70,7 @@ export interface AgentRunOptions {
   /** 思考等级（low / high / max）；不传就不发该字段，由模型自选 */
   reasoningEffort?: ReasoningEffort
   /**
-   * 把工具附带的图片（Agent 用 res.read 看了一张图）读成 base64。
+   * 把工具附带的图片（Agent 用看图 / 截图 api 附带了一张图）读成 base64。
    *
    * 运行时本身不碰文件系统：给什么读什么（与用户消息里的图片同一条路，
    * 见 learn/images 的 loadImagesById）。不注入就退化成「挂不上图」，
@@ -81,17 +80,15 @@ export interface AgentRunOptions {
   /** 流式补全实现；默认用真实的 client，测试时可注入替身 */
   stream?: StreamFn
   /**
+   * 只由 work 运行层传 true：允许声明 DeepSeek 服务端联网工具，并把搜索/读页
+   * 事件落到思维列表。role 与自由对话不传。
+   */
+  enableServerTools?: boolean
+  /**
    * 重试之间的退避等待；默认按 agent/retry 的 sleepMs（可被中止打断）。
    * 做成可注入同样是为了测试：不必真的等满那几档退避。
    */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
-  /**
-   * 上下文过滤器钩子：**每一次**把上下文发往 API 之前调用（此时 system、messages、
-   * 工具声明都已拼装完成，拿到的是与实发完全一致的那一份）。调试器据此记录快照、
-   * 对比调试器在发送前收下这份快照做滚动比对（见 agent/contextDebug）。
-   * 不注入就没有任何开销。
-   */
-  onContext?: (snapshot: ContextSnapshot) => void
   /**
    * 介入通道（消息边界钩子，导师的提示词模块与子代理的介入指令共用）：在「当前这条
    * 消息已经完整」的边界（工具结果之后、或无工具调用的消息完结之后）拉一次；返回要
@@ -120,6 +117,25 @@ function describeReason(reason: string | null): string | null {
   if (!reason || reason === 'stop' || reason === 'tool_calls') return null
   const known = ABNORMAL_REASON[reason]
   return known ? t(known) : t('生成提前结束（finish_reason={0}）', reason)
+}
+
+/**
+ * 介入内容入列。DeepSeek 严格要求「assistant 前一条必须是 user」——介入声明若紧
+ * 跟在 tool 消息或另一条 assistant 之后（工具循环的常态），以 assistant 角色入列
+ * 会被 400（an assistant message must follow a user message）。此时降级为 user：
+ * 「做什么」的指令语义完整保留，损失的只是声明的人设语气。
+ */
+function pushInjection(
+  messages: Array<{ role: string; content: unknown; reasoning_content?: string }>,
+  injected: { role: 'user' | 'assistant'; content: unknown; reasoning_content?: string },
+): void {
+  const prev = messages[messages.length - 1]
+  const role = injected.role === 'assistant' && (!prev || prev.role !== 'user') ? 'user' : injected.role
+  messages.push({
+    role,
+    content: injected.content,
+    ...(injected.reasoning_content !== undefined ? { reasoning_content: injected.reasoning_content } : {}),
+  })
 }
 
 /**
@@ -194,9 +210,6 @@ export async function runAgent(opts: AgentRunOptions): Promise<void> {
         onEvent({ type: 'done' })
         return
       }
-      // 上下文过滤器：此刻的 system / messages 就是即将发出去的那一份；
-      // model / 档位一并递去——它们不在前缀字节里，但翻面可能整体换掉服务商缓存（对比调试器要喊）
-      opts.onContext?.({ system, messages, tools: opts.tools, model, reasoningEffort: opts.reasoningEffort })
       /*
        * 发一次请求（连同它这一趟的掐表）。
        *
@@ -247,7 +260,15 @@ export async function runAgent(opts: AgentRunOptions): Promise<void> {
             maxTokens: provider.maxTokens,
             signal,
             reasoningEffort: opts.reasoningEffort,
+            enableServerTools: opts.enableServerTools,
             onDelta: (d) => {
+              if (d.serverTool) {
+                if (d.serverTool.type === 'call_started') {
+                  onEvent({ type: 'web-tool-start', step: d.serverTool.step, call: d.serverTool.call })
+                } else if (d.serverTool.type === 'call_completed') {
+                  onEvent({ type: 'web-tool-end', step: d.serverTool.step, call: d.serverTool.call })
+                }
+              }
               if (d.reasoning) onEvent({ type: 'thinking', delta: d.reasoning })
               if (d.content) {
                 const now = Date.now()
@@ -279,6 +300,9 @@ export async function runAgent(opts: AgentRunOptions): Promise<void> {
           const shot = await requestOnce()
           result = shot.result
           reportUsage(shot.result, shot.pace)
+          if (shot.result.serverToolCalls?.length) {
+            onEvent({ type: 'web-tools-final', steps: shot.result.serverToolCalls })
+          }
           break
         } catch (err) {
           // 用户点了「停止」：不重试，交给最外层按取消收场
@@ -355,6 +379,7 @@ export async function runAgent(opts: AgentRunOptions): Promise<void> {
           role: 'assistant',
           content: result.content || null,
           ...(result.reasoning ? { reasoning_content: result.reasoning } : {}),
+          ...(result.serverToolCalls?.length ? { server_tool_calls: result.serverToolCalls } : {}),
           tool_calls: toolCalls.map((tc) => ({
             id: tc.id,
             type: 'function' as const,
@@ -419,13 +444,7 @@ export async function runAgent(opts: AgentRunOptions): Promise<void> {
         if (opts.injections) {
           const injected = await opts.injections()
           if (injected !== null) {
-            messages.push({
-              role: injected.role,
-              content: injected.content,
-              ...(injected.reasoning_content !== undefined
-                ? { reasoning_content: injected.reasoning_content }
-                : {}),
-            })
+            pushInjection(messages, injected)
           }
         }
         /*

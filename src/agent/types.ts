@@ -6,8 +6,11 @@
  * - AgentEvent：运行时向前端推送的增量事件（思考 / 工具 / 正文）
  * - AgentTool：可注册的工具；新增能力只需实现一个工具并注册进 ToolRegistry
  */
-import type { ChatUsage } from '../ai/types'
+import type { ChatUsage, ServerToolCall, ServerToolStep } from '../ai/types'
+import type { AgentProfileId, AgentVoice } from './agentProfile'
 import type { DeliveryRecord } from './delivery'
+import type { WorkflowParams } from './workflow/types'
+import type { AskAnswers, AskFormPayload } from './sandbox/types/ask'
 
 /** 会话里一条消息的组成片段：思考过程、正文回复、一次工具调用、一条运行时提示 */
 export type AgentPart =
@@ -35,6 +38,33 @@ export type AgentPart =
       text: string
     }
   | {
+      /**
+       * 通道消息的跳边界注入（role-work 的 Work / Agent 通道，见 learn/roleWork）：
+       * 与 prompt-module 同一条镜像纪律——runtime 在 hop 边界 push 一条 **user** 消息
+       * （pushInjection 对 user 角色恒不降级），宿主把通道消息记成本片段；toChatHistory
+       * 在它所在的位置补发一条 **恒为 user** 的消息（逐字节重放，见 agent/history）。
+       * 界面渲染成与思考/工具同层的折叠块。
+       */
+      type: 'channel-message'
+      /** 通道消息 id */
+      channelId: string
+      text: string
+    }
+  | {
+      /**
+       * DeepSeek 服务端联网工具的一次调用（`deepseek_web_search` / `deepseek_read_url`）。
+       * 只在 work 层开启；界面在思维列表里展开成「搜了什么、看了哪些来源」。
+       */
+      type: 'web'
+      /** 服务端 call id */
+      id: string
+      /** 第几步；同一轮可能有多步 */
+      step: number
+      /** 本步的思考原文，回传历史时按步恢复 */
+      reasoning?: string
+      call: ServerToolCall
+    }
+  | {
       type: 'tool'
       id: string
       name: string
@@ -52,15 +82,190 @@ export type AgentPart =
        */
       soft?: boolean
       /**
-       * 这次调用**附带回的图片**（如 execute 里 res.read 看了一张图）。
+       * 这次调用**附带回的图片**（如 execute 里看图 / 读图 api 附带了一张图）。
        * 字节在磁盘上，这里只有引用（见 MessageImage）。
        */
       images?: MessageImage[]
     }
 
 /**
- * 一条回复的 token 账。
+ * role-work 四通道的公共戳。宿主在消息入站时写入，模型只能读、不能改：
+ * - user：用户通道（界面输入 / 用户附件）；
+ * - agent：角色通道（另一位 role 私聊发来的话）；
+ * - work：工作通道（本 role 的 work 交付或状态）；
+ * - group：群聊通道（多角色共用一条会话，必须 @ 才能点名交付）。
+ */
+export type ChannelKind = 'user' | 'agent' | 'work' | 'group'
+
+ /** 通道里的一端：用户 / 角色 / 工作会话 / 群聊 */
+export interface ChannelPeer {
+  kind: 'user' | 'role' | 'work' | 'group'
+  id: string
+  name: string
+}
+
+/** 工作通道消息的性质：最终交付 / 中间商量 / 能力转交（见 2026-12-02 执行书 1.3） */
+export type WorkMessageKind = 'delivery' | 'discuss' | 'handoff'
+
+/** 协作模式：面向用户的正式任务 / 同行之间的内部能力补齐（RPC，禁止直接发给用户） */
+export type ReplyMode = 'user_facing' | 'internal_assist'
+
+/**
+ * work 回包的**来源上下文**：role 派单那一刻绑定的通道，随回包信封一起回来。
  *
+ * 为什么要它：从前 role 靠「最近一条入站 `channel`」猜该回哪条通道，用户在群里派活、
+ * 中途又有人私聊一句，交付回来就会串到私聊里（2026-12-02 用户报过一次）。通道是
+ * **派单时的事实**，不该在收包时再猜一遍，所以由 Runtime 写进信封，role 只读。
+ */
+export interface WorkOriginContext {
+  /** 这条任务是从哪条通道派出去的（work 回包时 role 按它路由） */
+  channel: ChannelKind
+  /** 来源对端（user 通道 = 用户；group = 群；agent = 委派方 role） */
+  peerId?: string
+  peerName?: string
+  /** 触发本轮的入站信封 id（原话透传 / 引用回指用） */
+  originMessageId?: string
+  /** 若由其他 role 委派，记委派方 */
+  delegatorRoleId?: string
+  /** 完成后直接向用户汇报（user_facing）还是只回传给委派方（internal_assist） */
+  replyMode: ReplyMode
+}
+
+/** 入站消息的来源与时间戳（模型历史里会渲染成一行元信息抬头） */
+export interface ChannelStamp {
+  channel: ChannelKind
+  from: ChannelPeer
+  to: ChannelPeer
+  ts: number
+  envelopeId: string
+  /** 所属学习目标；群聊按目标分开，私聊 / agent / work 可省略 */
+  goalId?: string
+  /** 群聊评论串索引（`通道id>消息id`）；一级主楼也可能带（表示它拥有/继承了一条评论串） */
+  threadId?: string
+  /** 该消息属于哪条一级主楼；只有评论区里的消息才填，一级主楼不填 */
+  threadRootId?: string
+  /** 本条群消息是否把当前 role 作为唯一 mention 激活；缺省 = 只是 @ 抄送，不一定是自己的任务 */
+  mention?: boolean
+  /** 这条入站消息自带的交付账；role mind 里的用户消息据此展示交付组件 */
+  delivery?: DeliveryRecord
+  /** work 回包的来源上下文（只有 channel = work 时才有）；role 按它路由，不靠翻历史猜 */
+  originContext?: WorkOriginContext
+  /** work 回包的性质（delivery / discuss / handoff）；缺省按 delivery */
+  workKind?: WorkMessageKind
+  /** work 给 role 留的第一手内部笔记（不直接给用户看，只沉淀在 role 上下文） */
+  internalNotes?: string
+  /** 同行协作模式（agent / group 入站）；internal_assist 时禁止直接向用户汇报 */
+  replyMode?: ReplyMode
+}
+
+/**
+ * 通道强关联：这一轮 agent loop 是从哪条通道启动的（「从哪启动就关联哪」）。
+ *
+ * 生命周期：本轮 loop 开始时写入，**一直有效到下一轮 loop 开始**（下一轮按新的
+ * 来源覆盖它）。它不是会话的永久属性，只决定「程序自动发的通道消息该落在哪」
+ * 与「work 状态面板该显示在哪条通道」。
+ */
+export interface ChannelLink {
+  channel: ChannelKind
+  /** 群聊按目标分频道；私聊 / agent / work 可省略 */
+  goalId?: string
+  /** 群聊评论串索引（`group:<goalId>><主楼 id>`）；缺省 = 落在整群的一级列表 */
+  threadId?: string
+  threadRootId?: string
+  /** 关联建立时刻（本轮 loop 开始） */
+  since: number
+}
+
+/** 通道消息里的额外数据：正文之外的日志 / 原始结果 / 长文本，界面折叠展示，避免刷屏。 */
+export interface ChannelExtra {
+  /** 折叠条的标题，例如「调研原始结果」「工具输出」 */
+  title?: string
+  /** 放在正文之外的完整数据；支持 Markdown */
+  text: string
+  /** 展示格式；缺省 text */
+  format?: 'text' | 'markdown' | 'json'
+}
+
+/** ask 气泡的生命周期状态：pending 之外一律不可再提交。 */
+export type ChannelAskStatus = 'pending' | 'answered' | 'cancelled' | 'expired'
+
+/**
+ * 通道里的 ask 气泡。表单本身来自 agent/sandbox 的 AskFormPayload；
+ * expiresAt 是宿主写死的截止时间（毫秒时间戳），UI 据此画倒计时进度条。
+ */
+export interface ChannelAsk {
+  id: string
+  form: AskFormPayload
+  expiresAt: number
+  status: ChannelAskStatus
+  /** 气泡挂出的时间；取消时据此算打开时长 */
+  openedAt?: number
+  /** 用户是否展开 / 操作过表单（只悬停看过也算打开） */
+  expanded?: boolean
+  /** 用户提交 / 取消 / 超时的时间 */
+  settledAt?: number
+  /** 提交成功时的答案快照：表单不消失，只读回看就靠它 */
+  answers?: AskAnswers
+}
+
+/** 一条通道流水：role 的外部收发都在这里，聊天层只读它，不碰工具/思考。 */
+export interface ChannelMessage {
+  id: string
+  kind: ChannelKind
+  direction: 'in' | 'out'
+  from: ChannelPeer
+  to: ChannelPeer
+  /**
+   * 消息正文。单独一行 `---` 可分隔简短 / 详细：分隔线前是口语化短汇报，
+   * 后面是详细改动、索引名、标识符与专业说明；聊天层默认只显示短汇报。
+   */
+  text: string
+  /** role 手写的一小段标题（≤10 字），同一 agent 连续消息卡牌堆叠时作卡头；空串/缺省用序号 */
+  title?: string
+  ts: number
+  attachments?: { images?: MessageImage[]; files?: MessageFile[] }
+  /** 正文之外的额外数据（可折叠）；Agent 之间的大段结果优先放这里 */
+  extra?: ChannelExtra
+  /** 结构化问询气泡；有它时正文只是引子，界面画表单与倒计时 */
+  ask?: ChannelAsk
+  /** work.send / chat.send 引用转发的用户消息 id */
+  quoteMessageId?: string
+  /** 抄送对象：只同步上下文，不激活、不跑新一轮（一条消息可抄送多位） */
+  cc?: ChannelPeer[]
+  /**
+   * 本条消息唯一被激活的 mention。一条消息最多一个；只有它会在送达之外启动一轮。
+   * 用户消息的首个 @ 由宿主解析成 mention，agent 侧显式传 `mention`。
+   */
+  mention?: ChannelPeer
+  /** 本轮交付账（work 交付 / role 转发到通道时带上，界面在气泡下方展示） */
+  delivery?: DeliveryRecord
+  /** 所属学习目标（群聊按目标分开；其它通道可省略） */
+  goalId?: string
+  /**
+   * 群聊评论串索引，格式严格为 `通道id>消息id`（通道id = `group:<goalId>`，消息id = 一级主楼 id）。
+   * 一级主楼带它表示「这条消息拥有/继承了这条评论串」；评论区里的评论带它 + threadRootId。
+   */
+  threadId?: string
+  /**
+   * 该消息属于哪条一级主楼（只有评论区里的消息才填）。一级主楼不填，所以群聊一级列表
+   * 用 `!threadRootId` 过滤；ask 这类落在一级但继承任务线程的消息可以只带 threadId。
+   */
+  threadRootId?: string
+  /** 收口兜底自动补发（模型没显式 send） */
+  auto?: boolean
+  /** 静默汇报：只入目标 role 的上下文与通道流水，不启动它一轮（chat.send silent:true） */
+  silent?: boolean
+  /** work 回包的来源上下文（channel = work 时由 Runtime 写入；role 只读，不能改） */
+  originContext?: WorkOriginContext
+  /** work 回包性质：delivery / discuss / handoff（缺省视为 delivery） */
+  workKind?: WorkMessageKind
+  /** work 留给 role 的第一手内部笔记（只在 role 上下文里沉淀，不进用户气泡） */
+  internalNotes?: string
+  /** 同行协作模式：internal_assist 时这条消息只回给委派方，不得直接给用户看 */
+  replyMode?: ReplyMode
+}
+
+/**
  * 一轮 Agent 可能来回好几跳（模型 → 工具 → 模型），每跳都是一次独立请求：
  * - contextTokens：**最后一跳**的输入量，也就是「此刻上下文占了多少」——
  *   圆环的百分比用的是它，因为下一跳要送进去的就是这么多；
@@ -157,7 +362,7 @@ export interface ConversationMessage {
    */
   mark?: string
   /**
-   * 工作流启动时的**实参**（runWorkflow 的 params：如伪编译的 language/key/code）。
+   * 工作流启动时的**实参**（runWorkflow 的 params：如出卷的 examId / attemptId）。
    * 界面的工作流分界条展开时据此画「参数行」，并把指令里对应的实参高亮出来。
    * 只随隐藏指令落库；聊天轮没有它。
    */
@@ -168,12 +373,12 @@ export interface ConversationMessage {
    * - `'instruction'`：**工作流指令**。触发一条工作流时整段进入上下文的那条 user 消息
    *   （开讲 / 出卷 / 阅卷 / 压缩…）。它是一道**轮次边界**：界面上画一条分界条。
    * - `'prompt'`：**提示词注入**。人格 / 文档格式 / 技能库 / 提示词模块这些「补给上下文」
-   *   的隐藏消息。它们不分割轮次，界面上并进那一轮的「思考、工具与提示词」过程组——
-   *   与思考、工具调用是同一层的东西（都是「这一轮它凭什么这么答」）。
+   *   的隐藏消息。它们不分割轮次，界面上与思考、工具调用逐项平铺——
+   *   同一层的东西（都是「这一轮它凭什么这么答」）。
    *
    * 两者从前都塞进同一条分界条里，几条一起注入时那行字被挤得溢出（用户报的 bug）。
    * 这个字段就是那条分界线的判据：**只有 instruction 才画**。
-   * 老数据没有这个字段，由 messageKind 按 persona / docFormat / promptModule / skillsDigest
+   * 老数据没有这个字段，由 messageKind 按 persona / docFormat / promptModule
    * 这些既有标记反推（见 injectKindOf）。
    */
   inject?: InjectKind
@@ -192,6 +397,11 @@ export interface ConversationMessage {
    */
   docFormat?: string
   /**
+   * 这条隐藏消息注入的是哪一层的哪套 Agent 策略（见 agent/strategy）。
+   * 值形如 `role:<策略类=选中项|…>`——去重与「切换过没有」都认它，不认文案。
+   */
+  agentStrategy?: string
+  /**
    * 这是「动态注入的提示词模块」那条隐藏指令，值是模块 key（见 learn/ai/promptModules）。
    *
    * 与 persona 同一条道理：去重判据认字段不认文案。宿主注入前扫一遍活着的消息
@@ -199,17 +409,6 @@ export interface ConversationMessage {
    * 界面上带 mark 渲染成可展开的分界条（见 MessageBubble 的 ModuleDivider）。
    */
   promptModule?: string
-  /**
-   * 这是「可用专业技能库索引」那条隐藏指令的指纹（见 agent/skill/registry）。
-   * 动态按需注入，随技能增删实时重注入，避免修改系统提示词破坏前缀缓存。
-   */
-  skillsDigest?: string
-  /**
-   * 这是「可用外部 MCP 服务」那条隐藏指令的指纹（见 agent/mcp/announce）。
-   * 与 skillsDigest 同一套机制：服务启停 / 工具清单变化时重注入（hosted 会话不落盘，
-   * 重启后自然重注入——那一刻前缀缓存本来就是冷的）。
-   */
-  mcpDigest?: string
   /**
    * 这是「学习者画像」那一条隐藏信息（见 agent/userInfo）。
    * 首轮注入在人格与文档格式之后，提供客观学习者背景供因材施教。
@@ -220,6 +419,11 @@ export interface ConversationMessage {
    * 与 hidden 的区别：hidden 连正文都不显示，context 只补充说明、正文照常显示。
    */
   context?: string
+  /**
+   * 这条消息从哪个通道来（role-work 的三通道）：用户 / Agent / Work。
+   * 只入站消息带；宿主写入，模型不能伪造。toChatHistory 会在正文前补一行来源 + 时间戳。
+   */
+  channel?: ChannelStamp
   /** 「询问」引用的选段：气泡里显示为可点击引文，点击回到笔记高亮对应文字 */
   quote?: MessageQuote
   /** 这条消息带的图（只存引用，字节在磁盘上）；没有图就没有这个字段 */
@@ -233,6 +437,10 @@ export interface ConversationMessage {
    * 判据只此一条——上下文只发没失活的消息。
    */
   retired?: boolean
+  /** 消息引用/回复链路（如 Agent 引用回复的用户消息） */
+  replyToId?: string
+  replyToSender?: string
+  replyToSnippet?: string
 }
 
 /**
@@ -318,7 +526,7 @@ export interface MessageImage {
   bytes: number
   /**
    * 像素尺寸。**可选**：用户贴进来的图在保存时就知道尺寸，而由资源库挂上来的图
-   * （Agent 用 res.read 看的那一张）只从清单里拿到字节数，不必为它多解码一次。
+   * （Agent 看图时附带的那些）只从清单里拿到字节数，不必为它多解码一次。
    */
   width?: number
   height?: number
@@ -342,6 +550,22 @@ export interface MessageQuote {
 export interface Conversation {
   id: string
   goalId: string
+  /**
+   * 这段对话属于哪位声部（agent team 的团队分工，见 agent/agentProfile）：
+   * 调度员 / 出卷师 / 设计师 / 调研员 / 维修员的承接会话在这里标身份；缺省 = 导师（老数据全部是导师对话；
+   * 已退役的判卷官 grader 载入时映射到命题官，见 agentProfile 的 LEGACY_VOICE_ALIAS）。
+   */
+  voice?: AgentVoice
+  /**
+   * 精确到 Agent 实体的 id：外部智能体复用基座 voice（tutor），但会话仍按自己的实体隔离。
+   * 缺省 = 与 voice 同值（内置 role 的会话不写这个字段）。
+   */
+  agentId?: string
+  /**
+   * 上一次真正注入过的 Agent 策略摘要（见 agent/strategy）。
+   * 用来判断用户是不是中途切换了策略；首次对话只写不补消息，避免与系统提示词重复。
+   */
+  strategyDigests?: { role?: string; work?: string }
   messages: ConversationMessage[]
   createdAt: number
   updatedAt: number
@@ -367,17 +591,21 @@ export interface Conversation {
    */
   inflight?: { messageId: string; startedAt: number }
   /**
-   * 子代理（见 docs/subagent-architecture.md）：这段对话里登记过的自定义定义与活着的
-   * 会话（各自的独立上下文）。**生命周期 = 这段对话**：随 chat.json 落盘、随对话删除
-   * 一起消失。没有子代理的对话不写这个字段（空桶存 undefined）。
+   * role 的外部通道流水（user / agent / work）。聊天层只读这一份，
+   * 因此永远不会把工具与思考暴露给外部；思维层另有 messages。
    */
-  subagents?: SubAgentBucket
+  channels?: ChannelMessage[]
+  /**
+   * 本 role 掌握的工作会话（work）：上下文独立、随这段 role 对话落盘、随对话删除消失。
+   * 没有 work 的 role 不写这个字段（空桶存 undefined）。
+   */
+  works?: WorkBucket
   /**
    * **固化的系统提示词**：这段对话的第一次请求抓一份、之后每一轮都用它（不再现拼）。
    *
    * 为什么固化进对话：系统提示词只描述目标一级、本来就不随轮次变——把它钉死在对话
    * 数据上，a) 前缀缓存的「system 段」在对话生命周期内逐字节稳定（设置中途改动不会
-   * 把进行中的对话前缀打断）；b) 轨迹查看器（agent/contextTrace）能展示「当时发出去
+   * 把进行中的对话前缀打断）；b) 排查问题能一眼看出「当时发出去
    * 的到底是哪一份」。兼容老数据：没有这个字段就在下一轮请求前现场抓一份补上并落盘，
    * 之后与新数据完全一致。
    */
@@ -385,59 +613,99 @@ export interface Conversation {
 }
 
 /**
- * 子代理的类型契约（持久化在 Conversation.subagents 上，随 chat.json 落盘）。
- *
- * 子代理是导师派出去干活的「分身」：各有自己独立的上下文，在导师的对话里跑自己的
- * 「思考 → 工具 → 观察」循环，跑完只把**一份交付消息**交回导师（中间过程不进导师上下文）。
- * 没有内置的：导师用 api.subagent.create 先登记定义（系统提示词与可用的 api 组），
- * 再 api.subagent.run 派任务；登记只活在当前这段对话里，不能跨对话复用，
- * 本对话内可反复派活（会话按 key 复用）。
- * 架构与边界见 docs/subagent-architecture.md；实现见 agent/subagent/。
+ * 一个 work 会话（role-work 的工作层）。它不是对外的角色：没有名字、没有人格，
+ * 只接 role 的任务并把结果用 api.host.send 交回去。上下文独立，生命周期 = 所属 role 对话。
  */
+export type WorkStatus = 'idle' | 'running' | 'paused' | 'interrupted' | 'stopped' | 'error'
 
-/** 一个子代理的定义：key 是导师寻址它的唯一凭据 */
-export interface SubAgentDef {
-  /** 稳定标识：agent_run 的 agent 参数写的就是它 */
-  key: string
-  /** 显示名（面板的会话列表用） */
-  name: string
-  /** 子代理自己的系统提示词——它的上下文里唯一的一号消息 */
-  system: string
-  /**
-   * execute 开放的 api 组（SandboxOptions.apiAllow，如 ['web','tmp']）。
-   * 「子代理都有 execute 工具，api 按需开放」就是它：名单外的组在通道口被硬拒。
-   */
-  apiGroups: string[]
+/** work.status 的过程轨迹：只记 execute 的标题（description），不存 body / args */
+export interface WorkExecuteTrace {
+  at: number
+  title: string
 }
 
-export type SubAgentStatus = 'idle' | 'running' | 'interrupted' | 'error'
+/** task 中一条 todo；flag=true 表示已完成，comment 是执行备注。index 从 0 开始。 */
+export interface TodoItem {
+  index: number
+  title: string
+  description: string
+  flag: boolean
+  comment: string
+}
 
-/** 一次生命的实例：一个定义可以对应一个活着的会话（按 defKey 复用） */
-export interface SubAgentSession {
+export type WorkTaskStatus = 'open' | 'submitted'
+
+/**
+ * 绑定在某个 WorkSession 上的任务清单。由 work 自己 task.create 创建，或由 role
+ * 通过 work.send({ workflow }) 用「工作流模板 + 参数」投递。未提交的 task 会阻塞
+ * 新的 task.create / workflow send，并在 work 提前收口时触发强制唤醒。
+ */
+export interface WorkTask {
   id: string
-  defKey: string
-  status: SubAgentStatus
-  /** 已完成的任务次数 */
+  title: string
+  description: string
+  status: WorkTaskStatus
+  todos: TodoItem[]
+  createdAt: number
+  source: 'agent' | 'workflow' | 'external'
+  workflowId?: string
+  params?: WorkflowParams
+  /** 已强制唤醒次数；一个 task 最多 5 次 */
+  forceWakes: number
+  submittedAt?: number
+  /** submit 时仍有未完成 todo（强制提交） */
+  forced?: boolean
+}
+
+export interface WorkSession {
+  id: string
+  /** role 内唯一、可命名的地址 */
+  name: string
+  roleId: AgentProfileId
+  /** 绑定到哪一段 role 会话（work 只对接这一个 role） */
+  roleConversationId: string
+  status: WorkStatus
+  /** 已完成的任务轮次 */
   runs: number
   createdAt: number
   lastActiveAt: number
-  /**
-   * 自己独立的上下文。就是普通的 ConversationMessage[]：导师的任务是一条 user 消息，
-   * 每次任务是一条 assistant 回复（parts 里含工具卡片、思考与通知）。
-   * 界面渲染与模型历史（toChatHistory）共用这一份——与导师同一套镜像纪律。
-   */
+  /** 本轮开始时刻（running 时有） */
+  runningSince?: number
+  /** 累计运行时长（毫秒；running 时由宿主把 runningSince 叠上） */
+  runtimeMs: number
+  /** 创建时固化的系统提示词（无任何人设） */
+  systemPrompt: string
+  /** 自己独立的上下文：role 下发的任务是一条 user 消息，每次任务是 assistant 回复 */
   messages: ConversationMessage[]
-  /** 最近一次交付的预览（会话列表用；完整交付只进导师上下文） */
+  /** 当前 task；submitted 后保留，作为最近一次任务记录 */
+  task?: WorkTask
+  /**
+   * 当前 run 内**已完成请求**的累计账（只在跑动中有值）。
+   * 每次请求完成就更新，右栏不必等整个 loop 收口才能看到上下文占用；
+   * 收口时清空，最终账随 assistant 消息一起落库。
+   */
+  runUsage?: MessageUsage
   lastDelivery?: string
-  /** 最近一次没能交付的原因（中断 / 出错）——列表里要说清为什么没有交付 */
+  /** 最近一次 host.send({ delivery }) 的结构化交付账；role 转发时原样带走 */
+  delivery?: DeliveryRecord
   lastIssue?: string
+  execTrace: WorkExecuteTrace[]
+  /**
+   * 创建这个 work 的那一轮 loop 的通道强关联（快照）。
+   * 消息列表里的 work 状态面板据此只出现在同一条通道；缺省（老数据）不限制。
+   */
+  link?: ChannelLink
+  /**
+   * 最近一次派单绑定的来源通道（Runtime 写入，role 只读）。
+   * work 回包时随信封原样带回，role 据此决定「这句话回哪条通道」，
+   * 不再靠翻最近一条入站 channel 猜（那正是串台的根因）。
+   */
+  origin?: WorkOriginContext
 }
 
-/** 一段对话的子代理桶：自定义定义 + 会话。生命周期 = 这段导师对话（随 chat.json 落盘） */
-export interface SubAgentBucket {
-  /** 导师经 api.subagent.create 登记的定义（只在本对话内有效） */
-  defs: SubAgentDef[]
-  sessions: SubAgentSession[]
+/** 一段 role 对话的 work 桶 */
+export interface WorkBucket {
+  sessions: WorkSession[]
 }
 
 /** 运行时事件流：前端据此增量渲染 */
@@ -461,6 +729,14 @@ export type AgentEvent =
    * 这两种在 parts 里长得一模一样，只有 runtime 自己知道边界在哪。
    */
   | { type: 'hop' }
+  /**
+   * DeepSeek 服务端联网工具的实时进展：call_started 先落一条 running 的 web 片段，
+   * call_completed 再补来源；web-tools-final 是整轮结束后的完整清单（补 signature，
+   * 也兜住开始/结束事件丢失的情况）。
+   */
+  | { type: 'web-tool-start'; step: number; call: ServerToolCall }
+  | { type: 'web-tool-end'; step: number; call: ServerToolCall }
+  | { type: 'web-tools-final'; steps: ServerToolStep[] }
   /** 非错误的运行时提示：输出被截断、步数用尽、正在重试等 */
   | { type: 'notice'; level: 'warn' | 'info'; message: string }
   /**

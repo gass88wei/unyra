@@ -1,0 +1,387 @@
+/**
+ * 工作流注册表：**Agent 实体自有，载入后自动登记到内容分发器**。
+ *
+ * - 内置工作流由基座 role 决定，只读；
+ * - 用户新增 / 修改的工作流直接落在 `AgentProfile.workflowDefs`，跟着实体走；
+ * - 不再有全局定义表与 `workflowRefs` 认领关系；`workflowDispatcherIndex`
+ *   把每个实体持有的定义登记成「工作流 id → 持有 Agent」的查找表。
+ *
+ * `BUILTIN_WORKFLOWS` 只是各内置 role 的默认规程面，不是全局注册表。
+ */
+import { AGENT_ROLE_IDS, baseVoiceOfAgent, isBuiltinAgentId, type AgentProfile, type AgentProfileId } from '../agentProfile'
+import {
+  normalizeWorkflowDefinition,
+  normalizeWorkflowDefinitions,
+  type WorkflowDefinition,
+} from './types'
+
+const TUTOR_WORKFLOWS: WorkflowDefinition[] = [
+  {
+    id: 'learning-path',
+    name: '学习路线规划',
+    description:
+      '仅当用户明确提出某个具体知识点 / 主题，并表达“想系统学、系统性学习、从头学、规划学习路线、带我入门”等长期学习意图时使用；闲聊、单题问答、临时解释或只要一段资料时不要触发。默认交付一份教学文档 + 一个大纲（总纲），章节文档按需展开。',
+    params: [
+      {
+        name: 'topic',
+        description: '学习目标：用户提出的具体知识点或主题（不要写成泛泛的“学习”）',
+      },
+      {
+        name: 'language',
+        description: '讲解语言；可省略',
+        default: '中文（zh-CN）',
+      },
+      {
+        name: 'goal',
+        description: '学习目标 / 用途（如应试、工作、兴趣入门）；可省略',
+        default: '建立可执行的学习路线',
+      },
+      {
+        name: 'dailyMinutes',
+        description: '每天可投入的分钟数；可省略',
+        default: 30,
+      },
+      {
+        name: 'deliverableScope',
+        description: '交付范围：outline-only 只建总纲；outline+chapters 才展开章节；可省略',
+        default: 'outline-only（只建总纲，不批量建章节文档）',
+      },
+    ],
+    todoList: [
+      '一次装载：同轮并发 task.list / node.list / design.component.list() / node.help() / node.help("doc") / node.help("outline") / userInfo.get；全部 await，读回 doc/outline 的 createFields/updateFields 与可用排版组件，只记录本次要用的组件签名（不凑数全取），拓扑、组件与字段规范写入 api.tmp，后续只读 tmp，禁止重复装载',
+      '摸底与调研：先按 {{language}}、目标「{{goal}}」、每日 {{dailyMinutes}} 分钟、范围「{{deliverableScope}}」核对画像；用 web.search({ need_content: true }) 取材，fetch 只抓选定 URL 并读 content 字段，调研摘要落 api.tmp；再只对真正缺失且影响结果的项发一次 ask，已有默认值不要重问',
+      '一次提交：同一段代码先 node.create doc（title、data.teaching 写正文、data.description）拿 id，再 node.create outline（parentId=docId、data.intro、data.children=按「{{topic}}」的学习路线逐条列出）；标题避开空格与特殊字符；create 返回的 id/kind 就是断言依据，禁止建完再回读核对',
+      '轻量校验与修正：只读一次创建结果；doc 正文在 data.teaching，outline 目标项在 data.slots（不是 data.children），链接文案用返回的 key；只修必要字段，不重复回读同一节点',
+      '收口与交付：默认只交付「教学文档*1 + 大纲*1」；task.list 确认全部 todo 已 flag 后 task.submit，再用 host.send 交文档 id、大纲 id 与参考来源；只有 {{deliverableScope}} 含 chapters 时才按总纲逐章展开',
+    ],
+  },
+  {
+    id: 'teach-doc',
+    name: '生成教学文档',
+    description:
+      '为一个具体知识点写或重写一篇教学文档（讲义），不生成大纲、不建章节树；用户说“开讲、写讲义、生成教学文档、系统讲讲这个知识点”时使用。若用户要的是长期学习路线 / 大纲，改用 learning-path。',
+    params: [
+      {
+        name: 'topic',
+        description: '教学主题：具体知识点或章节名（不要写成泛泛的“学习”）',
+      },
+      {
+        name: 'docId',
+        description: '目标文档节点 id；没有现成节点时省略，work 新建',
+        default: 'new（没有现成节点时新建一篇教学文档）',
+      },
+      {
+        name: 'language',
+        description: '讲解语言；可省略',
+        default: '中文（zh-CN）',
+      },
+      {
+        name: 'goal',
+        description: '学完要达到的效果；可省略',
+        default: '能独立理解并运用这个知识点',
+      },
+      {
+        name: 'depth',
+        description: '讲解深度；可省略',
+        default: '入门到能上手（先直觉与例子，再定义与推导）',
+      },
+    ],
+    todoList: [
+      '一次装载：同轮并发 task.list / node.list / design.component.list() / node.help() / node.help("doc") / userInfo.get；全部 await，读回 doc 的 createFields/updateFields 与可用排版组件，只留本次要用的组件；结论写 api.tmp，禁止重复装载',
+      '定位与调研：docId={{docId}}；有现成节点就 node.get 一次看 data.teaching 与上级目标，没有就准备新建；用 web.search({ need_content: true }) 查权威来源，fetch 只抓选定 URL 并读 content 字段；按 {{language}}、目标「{{goal}}」、深度「{{depth}}」确定详略',
+      '一次写透：新建走 node.create doc（title、data.description 150~300 字、data.teaching 正文），已有节点直接 node.update 同一篇；正文按“直觉/例子引入 → 定义与推导 → 例题 → 常见误区 → 小结”展开，**不建 outline、不建章节节点**；标题避开空格与特殊字符，返回的 id/kind 就是断言',
+      '轻量校验：只读一次成稿；doc 正文在 data.teaching，核对是否覆盖主题、有例子与来源、没有空段或占位符；只补必要缺口，不重复回读同一节点',
+      '收口与交付：task.list 确认全部 todo 已 flag 后 task.submit，再用 host.send 交文档 id、标题与参考来源；明确说明这是单篇教学文档，没有生成大纲，需要路线再单独规划',
+    ],
+  },
+  {
+    id: 'research',
+    name: '联网调研',
+    description: '围绕一个主题查证来源并产出可引用的结论。',
+    params: [{ name: 'topic', description: '调研主题' }],
+    todoList: [
+      '拆解调研主题：{{topic}}',
+      '检索并筛选权威来源',
+      '逐篇读取原文、核对关键事实',
+      '汇总结论、分歧与可引用来源',
+    ],
+  },
+  {
+    id: 'fix-render',
+    name: '修复内容渲染',
+    description: '定位指定文档的解析 / 渲染失败并修到可正常显示。',
+    params: [{ name: 'docId', description: '需要修复的文档节点 id' }],
+    todoList: [
+      '读取文档 {{docId}} 并复现渲染失败',
+      '定位失败内容的最小片段与语法原因',
+      '修复 {{docId}} 的正文并重新渲染',
+      '回归检查其它图表与公式没有被改坏',
+    ],
+  },
+]
+
+const DISPATCHER_WORKFLOWS: WorkflowDefinition[] = [
+  {
+    id: 'dispatch',
+    name: '任务分派',
+    description: '把一个目标拆成可执行步骤并派给合适的 role / work。',
+    params: [{ name: 'goal', description: '要完成的目标描述' }],
+    todoList: [
+      '拆解目标：{{goal}}',
+      '确认需要哪些 role / work 承接',
+      '逐项派活并记录承接者',
+      '汇总各承接者回传并核对交付',
+    ],
+  },
+]
+
+const EXAMINER_WORKFLOWS: WorkflowDefinition[] = [
+  {
+    id: 'exam-paper',
+    name: '生成试卷',
+    description:
+      '按一份教学文档出卷：先读文档与题型契约，再检索权威题型，最后一次性落卷并自检。文档空着时优先出导学卷；补讲、写文档不是出卷轮的事。',
+    params: [
+      { name: 'docId', description: '出卷依据的文档节点 id' },
+      {
+        name: 'count',
+        description: '题目数量；可省略',
+        default: 10,
+      },
+      {
+        name: 'examKind',
+        description: '试卷类型：quiz 随堂小测 / test 小考 / exam 大考；可省略',
+        default: 'test',
+      },
+      {
+        name: 'level',
+        description: '难度：easy / medium / hard / extreme；可省略',
+        default: 'medium',
+      },
+      {
+        name: 'focus',
+        description: '重点覆盖的知识点或章节；可省略',
+        default: '覆盖文档核心知识点与易错点',
+      },
+      {
+        name: 'language',
+        description: '题目语言；可省略',
+        default: '中文（zh-CN）',
+      },
+      {
+        name: 'minutes',
+        description: '时限；可省略，auto 表示按题量与难度估算（quiz 恒为 0）',
+        default: 'auto',
+      },
+      {
+        name: 'examId',
+        description: '已有空白试卷节点 id；没有现成节点时省略',
+        default: 'new（没有空白试卷壳时新建并挂到 docId 下）',
+      },
+    ],
+    todoList: [
+      '一次装载：同轮并发 task.list / node.list / node.get({{docId}}) / node.help("exam") / userInfo.get；全部 await，读文档 data.teaching 的分段结构、children 与 slots，读回 exam 的 createFields/updateFields 与题目 JSON 契约；只把可考知识点、题型契约写入 api.tmp，禁止重复读文档',
+      '命题方案与查证：按「{{focus}}」、{{count}} 题、{{examKind}}、{{level}}、{{language}} 定题型/分值/覆盖；文档空着时优先出导学卷，只有无法判断范围才发一次 ask；用 web.search({ need_content: true }) 查权威真题与规范题型，fetch 只抓 1~2 份选定 URL 并读 content，题目与答案先写进 api.tmp',
+      '一次落卷：同一段代码算好 minutes（auto 按题量与难度估，quiz 恒 0，非 quiz 不低于 count×2），examId 为 new 时 node.create exam（title、parentId={{docId}}、data.examKind/level/minutes/questions），已有壳直接 node.update；创建返回的 id/kind 即断言，禁止 create 后再 update 两步走',
+      '本地自检：不靠回读节点；核对题目数正好 {{count}}、每题有题干/答案/解析/分值、无重复题、重点覆盖「{{focus}}」、数学公式用 LaTeX、需图形题给完整 SVG；只修失败项，最多一次修正后收口',
+      '收口与交付：task.list 确认全部 todo 已 flag 后 task.submit，再用 host.send 交试卷 id、卷名、题型、题量、难度与时限；提醒学习者开始作答，不在对话里抄整份题目',
+    ],
+  },
+  {
+    id: 'exam-grade',
+    name: '阅卷',
+    description:
+      '对一次已提交的作答判分并写错题讲解。判分始终认指令给定的 attemptId，绝不漂回最新一次作答；只改评价层，不碰用户作答事实。',
+    params: [
+      { name: 'attemptId', description: '要判分的作答记录 id；必须精确传入' },
+      {
+        name: 'standard',
+        description: '判分尺度；可省略',
+        default: '按点给分：关键步骤对就得分，不因努力放水，也不为显严格挑刺',
+      },
+      {
+        name: 'language',
+        description: '评语与讲解语言；可省略',
+        default: '中文（zh-CN）',
+      },
+    ],
+    todoList: [
+      '一次装载：同轮并发 task.list / exam.__help() / exam.read({{attemptId}}) / node.list；全部 await，读清题目、用户作答、attempt 状态与历次记录；把 answers / inputs / dwell / blurs 当只读事实，严禁改写任何字符',
+      '手写答卷转正与裁切：只有 attempt 带手写图时才做——先 rotateSheet 转正，再 previewCrop 红框预检（不漏题干、不截公式、不带邻题），确认后 cropAnswer 贴题；没有手写图就跳过，禁止机械判分',
+      '判分落账：逐题按「{{standard}}」给 correct/score/maxScore/comment/userAnswer，一条 exam.grade({ attemptId: {{attemptId}}, passed, summary, results }) 落账；每项 comment 写清得分或失分依据，by 用 agent，不要手写数据文件',
+      '错题讲解：exam.explain({ attemptId: {{attemptId}}, content }) 写 Markdown 讲解，按题号讲“错在哪一步 → 正确思路 → 下次怎么避免”，语言用 {{language}}；只解释，不替用户改答案',
+      '收口与交付：task.list 确认全部 todo 已 flag 后 task.submit，再用 host.send 交总分、通过与否、最需巩固的 2~3 个知识点与讲解落点；明确说明判分对象是 {{attemptId}}',
+    ],
+  },
+]
+
+const DESIGNER_WORKFLOWS: WorkflowDefinition[] = [
+  {
+    id: 'classroom',
+    name: '生成课堂',
+    description:
+      '把一篇教学文档设计成 16:9 视频化课堂：先读文档与课堂契约，再按一幕一焦点的导演脚本落盘，最后用 classroom.check 收口。课堂是连续类视频播放，没有检查点或需要点击才能继续的互动。用户要“生成课堂 / 课堂视频 / 把这节做成能播放的课”时使用。',
+    params: [
+      { name: 'docId', description: '课堂依据的文档节点 id' },
+      {
+        name: 'classroomId',
+        description: '已有课堂节点 id；没有现成课堂时省略，work 新建并挂到 docId 下',
+        default: 'new（没有现成课堂节点时新建并挂到源文档下）',
+      },
+      {
+        name: 'goal',
+        description: '课堂要解决的学习难点；可省略',
+        default: '让学习者完整看懂一个知识点',
+      },
+      {
+        name: 'sceneCount',
+        description: '画面数；可省略',
+        default: 6,
+      },
+      {
+        name: 'language',
+        description: '字幕与讲解语言；可省略',
+        default: '中文（zh-CN）',
+      },
+    ],
+    todoList: [
+      '一次装载：同轮并发 task.list / node.get({{docId}}) / node.help("classroom") / classroom.schema() / classroom.components() / classroom.verbs() / classroom.animations() / classroom.sounds() / userInfo.get；全部 await，读清 course.scenes / actions 契约、可用组件/动词/动效/音效与文档核心概念；只记录本次要用的资产，契约与文档摘要写 api.tmp，禁止重复装载',
+      '导演脚本：按「{{goal}}」、{{sceneCount}} 幕、{{language}} 设计 5~7 幕——第一幕必须先介绍本次课堂的主题、目的与路线，最后一幕必须总结并明确说「本次课堂到这里」，不能直接开讲或突然结束；每幕只留 1 个焦点、留白≥30%、相邻幕版式不重复；每幕 1~3 个主组件，每句 speak 前先用 visual 显现/展开/高亮它要讲的内容（必要时 blocking:true 或 wait 300~600ms 等画面落定），严禁先说话再弹出内容；speak 短句无句号，visual 动作只从 verbs 选，data-anim 只用于换幕入场，音效全片 3~8 个即可；课堂连续播放，禁止 checkpoint、答题、点击继续或任何会卡进度的互动；脚本先写 api.tmp，不落盘',
+      '一次落盘：同一段代码构建完整 course，classroomId 为 new 时 node.create classroom（title、parentId={{docId}}、data.course），已有节点直接 node.update；写入后立即 classroom.check({ target: 课堂id })；create 返回的 id/kind 即断言，禁止建完再 node.get 回读',
+      '按体检回执修：只针对 check 的 errors / warnings 修必要字段（动词白名单、元素 id、data-hidden 死锁、字幕句号、超长句、未知音效名、无动效画面），最多一次 update + 一次 check；不要整份重写，也不要回读整篇文档',
+      '收口与交付：task.list 确认全部 todo 已 flag 后 task.submit，再用 host.send 交课堂 id、标题、幕数、开场/收束说法与来源；说明这是连续播放的视频化课堂，不判分、没有点击继续，可导出 MP4',
+    ],
+  },
+  {
+    id: 'superdoc',
+    name: '生成超级文档',
+    description:
+      '把知识点、实验或可视化想法做成一份自包含、可交互的 HTML 超级文档；用户要“超级实验室 / 可操作演示 / 互动模拟 / 生成超级文档”时使用。不是普通讲义，产物必须能点、能改、能看反馈。',
+    params: [
+      {
+        name: 'topic',
+        description: '超级文档要演示 / 验证的主题',
+      },
+      {
+        name: 'docId',
+        description: '挂载目标节点 id；没有挂载目标时省略',
+        default: 'new（没有挂载目标时单独建，仍要能打开）',
+      },
+      {
+        name: 'superdocId',
+        description: '已有超级文档节点 id；没有现成壳时省略',
+        default: 'new（没有现成超级文档壳时新建）',
+      },
+      {
+        name: 'goal',
+        description: '用户玩完要观察到 / 学会什么；可省略',
+        default: '让学习者亲手操作并观察规律',
+      },
+      {
+        name: 'language',
+        description: '界面文案语言；可省略',
+        default: '中文（zh-CN）',
+      },
+    ],
+    todoList: [
+      '一次装载：同轮并发 task.list / node.list / node.help("superdoc") / method.list() / design.component.list() / userInfo.get；docId 不是 new 时再 node.get({{docId}}) 读一次上下文；全部 await，读清 superdoc 的 HTML 契约、主题变量、字符上限与已有函数/组件，只记录本次要用的部分，结论写 api.tmp',
+      '交互设计与查证：围绕「{{topic}}」定“用户按什么、改什么、看到什么反馈、验证什么规律”；需要真实数据或科学规律时先用 web.search({ need_content: true }) 查证，fetch 1~2 篇并读 content；界面按操作顺序排，状态变化要可见，不堆装饰；脚本与数据先写 api.tmp',
+      '一次落盘：先 method.create 保存复杂计算函数，再拼完整自包含 HTML（≤120000 字符，禁止引用外部 http/https 资源，html/body/主容器用 var(--color-bg)/var(--color-sunken)/var(--color-surface) 跟随主题）；superdocId 为 new 时 node.create superdoc（title、parentId={{docId}}、data.html），已有壳直接 node.update；create 回执的 id/kind 与字符数即断言，禁止回读',
+      '本地自检：不靠 node.get 回读；核对 html 非空、长度≤120000、无外链、主题变量齐全、按钮只调 api.method.call / api.node 且函数已存在、初始状态可交互；只修失败项，最多一次修正后收口',
+      '收口与交付：task.list 确认全部 todo 已 flag 后 task.submit，再用 host.send 交超级文档 id、标题、怎么玩（2~3 步）与参考来源；说明它是可交互 HTML，不是静态讲义',
+    ],
+  },
+]
+
+const BUILTIN_WORKFLOWS: Partial<Record<AgentProfileId, WorkflowDefinition[]>> = {
+  tutor: TUTOR_WORKFLOWS,
+  dispatcher: DISPATCHER_WORKFLOWS,
+  examiner: EXAMINER_WORKFLOWS,
+  designer: DESIGNER_WORKFLOWS,
+}
+
+/* ---------- Agent 实体自有工作流 ---------- */
+
+/** registry 只依赖 profile 表，避免把整个 AgentSettings 拖进来形成环 */
+export interface WorkflowSettingsLike {
+  profiles?: Record<string, AgentProfile | undefined>
+}
+
+/**
+ * 一位 Agent 的内置工作流面：由它的基座 role 决定（外部智能体也复用同一份）。
+ * 内置定义只读，不再进全局表、也不需要认领。
+ */
+export function builtinWorkflowsOfVoice(voice: AgentProfileId): WorkflowDefinition[] {
+  return (BUILTIN_WORKFLOWS[voice] ?? [])
+    .map((w) => normalizeWorkflowDefinition(w))
+    .filter((w): w is WorkflowDefinition => !!w)
+}
+
+/** 某位 Agent 当前持有（并且可以被分发器索引）的全部工作流：内置 + 实体自有 */
+export function workflowsOfAgent(settings: WorkflowSettingsLike, agentId: string): WorkflowDefinition[] {
+  const profile = settings.profiles?.[agentId]
+  const voice = baseVoiceOfAgent(agentId, profile)
+  // 外部 Agent 创建即空白：不继承 tutor 等基座 role 的内置工作流，只保留自己新建的
+  const builtin = !isBuiltinAgentId(agentId) ? [] : builtinWorkflowsOfVoice(voice)
+  const own = normalizeWorkflowDefinitions(profile?.workflowDefs)
+  const byId = new Map(builtin.map((w) => [w.id, w]))
+  for (const def of own) byId.set(def.id, def)
+  return [...byId.values()]
+}
+
+export function findWorkflowOfAgent(
+  settings: WorkflowSettingsLike,
+  agentId: string,
+  id: string,
+): WorkflowDefinition | null {
+  const wanted = id.trim()
+  if (!wanted) return null
+  return workflowsOfAgent(settings, agentId).find((w) => w.id === wanted) ?? null
+}
+
+/** 实体自有的工作流（不含内置面），供设置页编辑 / 删除 */
+export function ownWorkflowsOfAgent(settings: WorkflowSettingsLike, agentId: string): WorkflowDefinition[] {
+  return normalizeWorkflowDefinitions(settings.profiles?.[agentId]?.workflowDefs)
+}
+
+/** 参与索引的 Agent id：内置 role 在前，外部实体按 profile 键在后 */
+export function registeredAgentIds(settings: WorkflowSettingsLike): string[] {
+  const out: string[] = [...AGENT_ROLE_IDS]
+  for (const id of Object.keys(settings.profiles ?? {})) {
+    if (!out.includes(id)) out.push(id)
+  }
+  return out
+}
+
+export interface WorkflowIndexEntry {
+  definition: WorkflowDefinition
+  /** 持有这条工作流的 Agent 实体 */
+  agentId: string
+}
+
+/**
+ * 内容分发器的工作流索引：工作流挂在 Agent 实体上，载入设置后按实体逐个登记，
+ * 用 id 建「工作流 → 持有者」的查找表。没有认领、没有全局归属：同一 id 由先登记的
+ * Agent 持有（内置 role 顺序在前），后登记的不会覆盖已索引项。
+ */
+const dispatcherIndexes = new WeakMap<object, Map<string, WorkflowIndexEntry>>()
+
+export function workflowDispatcherIndex(settings: WorkflowSettingsLike): Map<string, WorkflowIndexEntry> {
+  const cached = dispatcherIndexes.get(settings as object)
+  if (cached) return cached
+  const index = new Map<string, WorkflowIndexEntry>()
+  for (const agentId of registeredAgentIds(settings)) {
+    for (const definition of workflowsOfAgent(settings, agentId)) {
+      if (!index.has(definition.id)) index.set(definition.id, { definition, agentId })
+    }
+  }
+  dispatcherIndexes.set(settings as object, index)
+  return index
+}
+
+/** 外部触发按索引找承接 Agent；未注册时返回 null */
+export function agentOwningWorkflow(settings: WorkflowSettingsLike, workflowId: string): string | null {
+  const wanted = workflowId.trim()
+  if (!wanted) return null
+  return workflowDispatcherIndex(settings).get(wanted)?.agentId ?? null
+}

@@ -10,9 +10,8 @@ README 只负责介绍项目（它是什么、能做什么、怎么装）。**�
 | --- | --- |
 | [learning.md](learning.md) | 学习是怎么组织的：目标 / 节点 / 大纲、选词菜单、注解、目标级对话 |
 | [agent.md](agent.md) | 超级导师：人格、上下文压缩、工具气泡、Agent 设置、用户画像 |
-| [subagent-architecture.md](subagent-architecture.md) | 子代理：内置与导师自定义、独立的上下文、只交付最终消息、内置的网络检索 |
+| [role-work-architecture.md](role-work-architecture.md) | 角色层与工作层：七 role、独立上下文的 work、三通道、交付与迁移 |
 | [sandbox-api.md](sandbox-api.md) | 导师唯一那只手：`execute` 工具、path 寻址、全部 api 一览 |
-| [mcp.md](mcp.md) | 外部 MCP 服务：api.mcp 三个入口、SSE 与 stdio 两条传输、预设与对账 |
 | [data-and-privacy.md](data-and-privacy.md) | 数据存在哪、长什么样、哪些请求会离开这台机器 |
 
 ## 界面与文档能力
@@ -20,7 +19,8 @@ README 只负责介绍项目（它是什么、能做什么、怎么装）。**�
 | 文档 | 讲什么 |
 | --- | --- |
 | [workspace.md](workspace.md) | 文档区：自由页签、分割、源码 / 预览、暂存区、查找替换、导出、大纲 |
-| [rendering.md](rendering.md) | 文档渲染插件：接口与边界、正文文字规则、代码块高亮 |
+| [rendering.md](rendering.md) | 文档内置围栏：七个围栏与统一水合、设计资源组件、代码块高亮 |
+| [plugins.md](plugins.md) | 本地插件：uuid 目录结构、`unyra` 模块、配置页与音视频来源两个注册 API |
 | [code-run.md](code-run.md) | 代码块的伪编译与运行：工作流、运行沙箱、产物寻址 |
 | [shortcuts-and-voice.md](shortcuts-and-voice.md) | 快捷键改键与语音输入（SenseVoiceSmall，功能性插件） |
 
@@ -46,7 +46,6 @@ README 只负责介绍项目（它是什么、能做什么、怎么装）。**�
 
 | 位置 | 是什么 |
 | --- | --- |
-| [`plugin-examples/`](plugin-examples/) | 可以直接复制到 `{root}/plugins/` 的示例插件 |
 | [`assets/`](assets/) | 上面那些图片素材的存放位置 |
 
 > 这些文档里的行号、文件名与代码片段都对应仓库当前状态。改了行为**请顺手改文档**——

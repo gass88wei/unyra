@@ -11,6 +11,7 @@
  */
 
 import { endpoint, isGoPlanModel } from './providers'
+import { isOpenAiReasoningModel, shouldOmitTemperature } from './modelCompat'
 import { toOpenAiContent } from './content'
 import { commandCodeStream } from './commandcode'
 import { anthropicStream } from './anthropic'
@@ -27,11 +28,21 @@ import {
   type EffortMap,
   type ProviderProtocol,
   type ReasoningEffort,
+  type ServerToolStep,
   type StreamChatResult,
   type StreamChatOptions,
+  type UrlCitation,
   type UsagePurpose,
 } from './types'
 import type { ProviderQuirks } from './providers'
+import type { FilesApiConfig, ServerToolConfig } from './capabilitySettings'
+import {
+  normalizeAnnotations,
+  normalizeServerSteps,
+  normalizeServerToolEvent,
+  serverToolDeclarations,
+  wireServerToolCalls,
+} from './serverTools'
 import { recordUsage } from './usageLog'
 import { num } from '../lib/num'
 import { t } from '../i18n'
@@ -72,6 +83,14 @@ export interface ResolvedProvider {
   goPlanOnly?: boolean
   /** 用户填的 API 版本（预设声明了该字段时才有值） */
   apiVersion?: string
+  /**
+   * 服务端工具开关（联网搜索 / 阅读链接，DeepSeek 服务端执行）。
+   * 已按「用户显式设置 → 预设默认」合成（见 ai/settings 的 resolveProvider）；
+   * 注入发生在 bodyFor——只有 OpenAI 兼容协议会声明这两个工具。
+   */
+  serverTools?: ServerToolConfig
+  /** Files API 开关（云端文件能力；能力接入页的文件管理按它显隐） */
+  files?: FilesApiConfig
 }
 
 /** 把 HTTP 状态码与响应体翻译成用户能看懂的提示，其余原样抛出 */
@@ -157,6 +176,8 @@ export function bodyFor(
     maxTokens?: number
     reasoningEffort?: ReasoningEffort
     json?: boolean
+    /** 只有 work 层会打开：允许服务端联网工具与本地 execute 同时声明 */
+    enableServerTools?: boolean
   },
 ): Record<string, unknown> {
   const isNone = opts.reasoningEffort === 'none'
@@ -249,6 +270,7 @@ export function bodyFor(
         }
       }
       if (m.tool_calls) msg.tool_calls = m.tool_calls
+      if (m.server_tool_calls?.length) msg.server_tool_calls = wireServerToolCalls(m.server_tool_calls)
       if (m.tool_call_id) msg.tool_call_id = m.tool_call_id
       return msg
     }),
@@ -257,7 +279,7 @@ export function bodyFor(
   // 不传 maxTokens 就不发该字段：把单轮输出长度交给服务端默认值。
   // 之前固定发 128K，反而容易被我们这边的上限先截断。
   if (opts.maxTokens !== undefined) body[tokenParam] = opts.maxTokens
-  if (opts.temperature !== undefined && !p.quirks?.omitTemperature) {
+  if (opts.temperature !== undefined && !shouldOmitTemperature(targetModel, p.quirks?.omitTemperature)) {
     body.temperature = opts.temperature
   }
   // 思考等级处理：各家平台线格式各异（DeepSeek thinking.type / 阿里百炼 enable_thinking /
@@ -342,8 +364,24 @@ export function bodyFor(
     body.stream_options = { include_usage: true }
   }
   if (opts.json) body.response_format = { type: 'json_object' }
+  /**
+   * 工具注入：DeepSeek 服务端联网工具（deepseek_web_search / deepseek_read_url）只在 work
+   * 层显式开启时声明，**可以与本地 execute 共存**——服务端跑完搜索，响应里带
+   * server_tool_calls / signature；运行时会把这份完整清单写回 assistant 历史，下一跳
+   * 不会因为缺失回传而 400。role / 自由对话不传 `enableServerTools`，联网仍只走 work。
+   *
+   * 服务端工具只支持 deepseek-flash；其它模型即使提供商开关打开也不声明，避免 400。
+   * tool_choice 保持 auto：官方约定服务端工具不可强制指定。
+   *
+   * json 模式必须排除服务端工具：DeepSeek 只允许 `text` 与这些工具同时使用，
+   * 带上 response_format 会直接 400（群消息调度、标题生成都踩过）。
+   */
+  const serverToolDecls = opts.enableServerTools ? serverToolDeclarations(p, opts.model) : []
   if (opts.tools?.length) {
-    body.tools = opts.tools
+    body.tools = serverToolDecls.length ? [...opts.tools, ...serverToolDecls] : opts.tools
+    body.tool_choice = 'auto'
+  } else if (!opts.json && serverToolDecls.length > 0) {
+    body.tools = serverToolDecls
     body.tool_choice = 'auto'
   }
   return body
@@ -404,6 +442,27 @@ function recordRequest(
 }
 
 /**
+ * 官方 OpenAI 的推理模型在 /chat/completions 上不接受
+ * 「Function Tools + reasoning_effort」同时出现（服务端会直接要求改走 /responses）。
+ * 这里只对官方地址、推理模型、带工具且思考开启的请求自动切协议；
+ * 其它组合仍按用户配置的协议走，避免把不支持 Responses 的中转站带偏。
+ */
+function prefersResponsesForReasoningTools(
+  provider: ResolvedProvider,
+  model: string,
+  opts: StreamChatOptions,
+): boolean {
+  if (!opts.tools?.length) return false
+  if (!opts.reasoningEffort || opts.reasoningEffort === 'none') return false
+  if (!isOpenAiReasoningModel(model)) return false
+  try {
+    return new URL(provider.baseUrl).hostname.toLowerCase() === 'api.openai.com'
+  } catch {
+    return false
+  }
+}
+
+/**
  * 流式 Chat 补全，支持 function calling，供 AI Agent 使用。
  * 通过 onDelta 增量抛出正文与思维链，返回累积后的完整结果。
  *
@@ -428,7 +487,9 @@ export async function streamChatWith(
       case 'responses':
         return responsesStream(provider, model, opts)
       default:
-        return openAiStream(provider, model, opts)
+        return prefersResponsesForReasoningTools(provider, model, opts)
+          ? responsesStream(provider, model, opts)
+          : openAiStream(provider, model, opts)
     }
   }
   const startedAt = Date.now()
@@ -479,6 +540,9 @@ async function openAiStream(
   let tagBuffer = ''
   let finishReason: string | null = null
   const toolCalls = new Map<number, ChatToolCall>()
+  /** 服务端联网工具最终完整清单；只有声明了 enableServerTools 的 work 请求会收到 */
+  let serverToolSteps: ServerToolStep[] | undefined
+  let annotations: UrlCitation[] | undefined
   /** 用量的原始帧：字段名各家不一，收完再统一翻译 */
   let usageFrame: Record<string, unknown> | null = null
   const onAbort = () => void reader.cancel().catch(() => {})
@@ -566,7 +630,13 @@ async function openAiStream(
             id?: string
             function?: { name?: string; arguments?: string }
           }>
+          /** 服务端联网工具在结束 chunk 里一次性下发完整步骤 */
+          server_tool_calls?: unknown
+          /** 最终回答的网页引用锚点 */
+          annotations?: unknown
         }
+        /** 服务端联网工具的流式阶段事件 */
+        server_tool_event?: unknown
         finish_reason?: string | null
       }>
       /** include_usage 声明的用量帧（另有一家把它塞在 choices 里） */
@@ -581,6 +651,16 @@ async function openAiStream(
     const choice = json.choices?.[0]
     if (!choice) return
     const delta = choice.delta ?? {}
+    const serverTool = normalizeServerToolEvent(choice.server_tool_event)
+    if (serverTool) opts.onDelta?.({ serverTool })
+    if (Array.isArray(delta.server_tool_calls)) {
+      const steps = normalizeServerSteps(delta.server_tool_calls)
+      if (steps.length) serverToolSteps = steps
+    }
+    if (Array.isArray(delta.annotations)) {
+      const citations = normalizeAnnotations(delta.annotations)
+      if (citations.length) annotations = citations
+    }
     // 思维链字段各家命名不一（reasoning_content / reasoning）；
     // 严格尊重用户思考等级：当明确为 none（非思考模式）时，绝不抛出 reasoning 事件
     const thinking = delta.reasoning_content ?? delta.reasoning
@@ -660,6 +740,8 @@ async function openAiStream(
     toolCalls: [...toolCalls.values()],
     finishReason,
     usage: usageFrame ? translateUsage(usageFrame) : undefined,
+    ...(serverToolSteps?.length ? { serverToolCalls: serverToolSteps } : {}),
+    ...(annotations?.length ? { annotations } : {}),
   }
 }
 
@@ -680,7 +762,10 @@ export async function chatCompleteWith(
     temperature?: number
     /** 思考等级；不传就不发该字段 */
     reasoningEffort?: ReasoningEffort
-    /** 要求返回严格 JSON（response_format: json_object）；网关不支持时忽略 */
+    /**
+     * 要求返回严格 JSON（response_format: json_object）；网关不支持时忽略。
+     * 与服务端工具互斥，二者同时声明时优先保 JSON、不注入服务端工具。
+     */
     json?: boolean
     signal?: AbortSignal
     /** 这次请求的用途（只进用量台账，不发到服务端） */

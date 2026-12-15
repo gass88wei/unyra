@@ -4,7 +4,6 @@ import type { KnowledgeNode, LearnStore, TabRef, DocView } from '../../../learn/
 import type { ChipPayload } from '../../../lib/docChip'
 import { setChipOpener } from '../../../lib/docChip'
 import { setWebLinkHandler } from '../../../lib/externalLink'
-import { setPluginDocOpener } from '../../../lib/pluginDoc'
 import { setSponsorsOpener } from '../../../lib/sponsorDoc'
 import { setVideoBlockHost, cleanVideoNodeUuid, type VideoBlockData, type VideoEpisodeItem } from '../../../lib/videosBlock'
 import { setQuoteBlockHost } from '../../../lib/quoteBlock'
@@ -20,10 +19,13 @@ import {
 } from '../../../learn/static'
 import { resolveVideoSource } from '../../../lib/videoPlugins'
 import { lineRangeToOffsets, localRevealKey, nodeRevealKey, requestSourceReveal } from '../../../lib/docReveal'
+import { getNode, getNodesByKind, getParents } from '../../../learn/v4/selectors'
+import { updateNodeInStore } from '../../../learn/v4/storeOps'
+import type { NodeRecord } from '../../../learn/v4/types'
 import { wsRelOfTab } from '../../../learn/workspace'
 import { userAbsPath } from '../../../lib/storage'
 import { nodePathOf } from '../../../learn/paths'
-import { resolveDisplayedConversation } from '../../../learn/graph'
+import { resolveDisplayedConversation } from '../../../learn/v4/view'
 import { setEffortNotice } from '../../../learn/effortGuard'
 import type { useAgent } from '../../../learn/useAgent'
 import { resolveQuoteTarget, findPlotFenceRange } from './quoteTarget'
@@ -44,6 +46,26 @@ export interface HostWiringDeps {
   docNode: KnowledgeNode | null
   docSource: DocSource | null
   agent: AgentApi
+}
+
+/**
+ * 视频代码块只拿到一串 uuid：先按节点 id，再按 videoId，最后按当前节点的上游视频边兜底。
+ */
+function findVideoNode(s: LearnStore, raw: string): NodeRecord<'video'> | undefined {
+  const list = getNodesByKind(s, 'video')
+  const byId = list.find((vn) => vn.id === raw)
+  if (byId) return byId
+  const byVideo = list.find((vn) => vn.data.videoId === raw)
+  if (byVideo) return byVideo
+  if (s.activeNodeId) {
+    const up = getParents(s, s.activeNodeId).find((n) => n.kind === 'video')
+    if (up) return up as NodeRecord<'video'>
+  }
+  if (s.activeGoalId) {
+    const inGoal = list.filter((vn) => vn.goalId === s.activeGoalId)
+    if (inGoal.length === 1) return inGoal[0]
+  }
+  return list.length === 1 ? list[0] : undefined
 }
 
 /**
@@ -138,12 +160,6 @@ export function useHostWiring({
     return () => setChipOpener(null)
   }, [openChip])
 
-  // 设置 → 插件里的「插件开发文档」：同一条打开器纪律（见 lib/pluginDoc）
-  useEffect(() => {
-    setPluginDocOpener(() => openTab({ kind: 'pluginDoc' }))
-    return () => setPluginDocOpener(null)
-  }, [openTab])
-
   // 顶栏「赞助」里的「赞助者名单」应用内打开器（见 lib/sponsorDoc）
   useEffect(() => {
     setSponsorsOpener(() => openTab({ kind: 'sponsors' }))
@@ -156,32 +172,8 @@ export function useHostWiring({
       getVideoData: async (videoNodeUuid: string): Promise<VideoBlockData | null> => {
         const s = getLatest()
         const raw = cleanVideoNodeUuid(videoNodeUuid)
-        // 1. 优先按 videoNode.id 查找
-        let vNode = (s.videoNodes ?? []).find((vn) => vn.id === raw)
-        // 2. 次优先按 videoId 查找
-        if (!vNode) vNode = (s.videoNodes ?? []).find((vn) => vn.videoId === raw)
-        // 3. 兜底：从当前激活文档节点的上游连接查找视频节点
-        if (!vNode && s.activeNodeId) {
-          const upEdges = s.edges.filter((e) => e.to === s.activeNodeId)
-          for (const e of upEdges) {
-            const upV = (s.videoNodes ?? []).find((vn) => vn.id === e.from)
-            if (upV) {
-              vNode = upV
-              break
-            }
-          }
-        }
-        // 4. 兜底：若该目标下只有一个视频节点，直接匹配它
-        if (!vNode && s.activeGoalId) {
-          const goalVNodes = (s.videoNodes ?? []).filter((vn) => vn.goalId === s.activeGoalId)
-          if (goalVNodes.length === 1) vNode = goalVNodes[0]
-        }
-        // 5. 兜底：全局若只有一个视频节点
-        if (!vNode && (s.videoNodes ?? []).length === 1) {
-          vNode = s.videoNodes![0]
-        }
-
-        const videoId = vNode?.videoId ?? raw
+        const vNode = findVideoNode(s, raw)
+        const videoId = vNode?.data.videoId ?? raw
         let video = (s.videos ?? []).find((v) => v.id === videoId)
         if (!video && !vNode && (s.videos ?? []).length === 1) {
           video = (s.videos ?? [])[0]
@@ -219,27 +211,8 @@ export function useHostWiring({
       onOpenEpisode: (videoNodeUuid: string, episode: VideoEpisodeItem) => {
         const s = getLatest()
         const raw = cleanVideoNodeUuid(videoNodeUuid)
-        let vNode = (s.videoNodes ?? []).find((vn) => vn.id === raw)
-        if (!vNode) vNode = (s.videoNodes ?? []).find((vn) => vn.videoId === raw)
-        if (!vNode && s.activeNodeId) {
-          const upEdges = s.edges.filter((e) => e.to === s.activeNodeId)
-          for (const e of upEdges) {
-            const upV = (s.videoNodes ?? []).find((vn) => vn.id === e.from)
-            if (upV) {
-              vNode = upV
-              break
-            }
-          }
-        }
-        if (!vNode && s.activeGoalId) {
-          const goalVNodes = (s.videoNodes ?? []).filter((vn) => vn.goalId === s.activeGoalId)
-          if (goalVNodes.length === 1) vNode = goalVNodes[0]
-        }
-        if (!vNode && (s.videoNodes ?? []).length === 1) {
-          vNode = s.videoNodes![0]
-        }
-
-        const videoId = vNode?.videoId ?? raw
+        const vNode = findVideoNode(s, raw)
+        const videoId = vNode?.data.videoId ?? raw
         const video =
           (s.videos ?? []).find((v) => v.id === videoId) ?? ((s.videos ?? []).length === 1 ? s.videos![0] : undefined)
         if (!video) return
@@ -296,7 +269,7 @@ export function useHostWiring({
             const abs = rel ? userAbsPath(rel) : null
             if (abs) revealTargetKey = localRevealKey(abs)
           } else if (resolved.tabRef.kind === 'note') {
-            revealTargetKey = nodeRevealKey(resolved.tabRef.nodeId, 'note', resolved.tabRef.note)
+            revealTargetKey = nodeRevealKey(resolved.tabRef.nodeId, 'note', '')
           }
 
           if (revealTargetKey) {
@@ -319,35 +292,33 @@ export function useHostWiring({
       getNodeAiqaSession: (nodeId, blockId) => {
         const s = getLatest()
         const targetId = nodeId || docNode?.id
-        const target = s.nodes.find((n) => n.id === targetId)
-        return target?.aiqaChats?.[blockId] ?? null
+        const target = getNode(s, targetId ?? '')
+        const chats = (target?.data as { aiqaChats?: Record<string, unknown> }).aiqaChats
+        return (chats?.[blockId] as never) ?? null
       },
       saveNodeAiqaSession: (nodeId, blockId, session) => {
         const s = getLatest()
         const targetId = nodeId || docNode?.id
         if (!targetId) return
-        const nextNodes = s.nodes.map((n) => {
-          if (n.id !== targetId) return n
-          const chats = { ...(n.aiqaChats ?? {}) }
-          if (!session || !session.messages || session.messages.length === 0) {
-            delete chats[blockId]
-          } else {
-            chats[blockId] = session
-          }
-          return {
-            ...n,
+        const target = getNode(s, targetId)
+        if (!target) return
+        const chats = { ...((target.data as { aiqaChats?: Record<string, unknown> }).aiqaChats ?? {}) }
+        if (!session || !session.messages || session.messages.length === 0) delete chats[blockId]
+        else chats[blockId] = session
+        const r = updateNodeInStore(s, targetId, {
+          data: {
+            ...target.data,
             aiqaChats: Object.keys(chats).length > 0 ? chats : undefined,
-            updatedAt: Date.now(),
-          }
+          },
         })
-        set({ ...s, nodes: nextNodes })
+        if (r.ok) set(r.store)
       },
     })
     return () => setAiqaBlockHost(null)
   }, [getLatest, set, docNode])
 
   /*
-    plot 错误卡片上的「让导师修复」：以**工作流**（learn/workflows 的 plot-fix）注入——
+    plot 错误卡片上的「让维修员修复」：以**工作流**（learn/workflows 的 plot-fix）注入——
     隐藏指令、分界条一条，不是一条普通用户消息。报错原因、字符区间与围栏原文都算好
     塞进 {{占位符}}；区间与 doc.replace 的参数同语义，agent 一轮就能改完。
     目标是当前文档的节点——不是界面上此刻激活的那个导师页签（用户可能正看着 A 课的
@@ -370,6 +341,7 @@ export function useHostWiring({
       const range = findPlotFenceRange(content, source)
       agent.runWorkflow('plot-fix', {
         target: { goalId: node.goalId, nodeId: node.id, conversationId: convId },
+        viaGroup: true,
         params: {
           nodeTitle: node.title,
           reason,
@@ -380,7 +352,7 @@ export function useHostWiring({
           source,
         },
       })
-      onToast(t('已把报错发给导师，请看对话栏'))
+      onToast(t('已把报错交给工作流分发器，按认领关系派给维修 Agent，请看角色阵容页签'))
     })
     return () => setPlotFixHandler(null)
   }, [docNode, getLatest, agent, onToast])

@@ -6,21 +6,17 @@
  */
 
 import type { Dispatch, SetStateAction } from 'react'
-import type { FileNodeKind, LearnStore } from '../../../learn/types'
-import { inferPathKind } from '../../../learn/projects'
+import type { FileNodeKind } from '../../../learn/types'
+import { inferPathKind } from '../../../learn/v4/projectView'
 import { native } from '../../../lib/native'
-import { outlineUuid } from '../../../learn/nodeKinds'
 import { t } from '../../../i18n'
 import type { ChannelResult, MenuState } from './canvasTypes'
 import { WheelStop } from './CanvasCardRows'
-import type { CanvasEdge, CardView } from './structureView'
+import type { CardView } from './structureView'
 
 export interface CanvasMenuProps {
   menu: MenuState
   menuCard: CardView
-  store: LearnStore
-  goalId: string
-  edges: CanvasEdge[]
   menuText: string
   setMenuText: Dispatch<SetStateAction<string>>
   menuTitleText: string
@@ -29,18 +25,24 @@ export interface CanvasMenuProps {
   setMenuFileKind: Dispatch<SetStateAction<FileNodeKind>>
   setMenu: Dispatch<SetStateAction<MenuState | null>>
   removeNode: (uuid: string) => void
-  onSetEntry?: (docUuid: string) => ChannelResult
   /** 统一通道的回执 → 吐司（拒绝一定带人话） */
   report: (r: ChannelResult) => boolean
   onGenerateOutline?: (docUuid: string) => void
+  /** 大纲卡右键菜单的「生成大纲导读」：为**这份大纲本体**写导读（只写 guide），页签当场打开 */
+  onGenerateOutlineGuide?: (outlineUuid: string) => void
+  /** 大纲卡右键菜单的「大纲导读」：打开已有的导读页签（没有导读时说明一句） */
+  onOpenOutlineGuide?: (outlineUuid: string) => void
+  /** 笔记卡右键菜单的「生成总结」：一次性补全 ≤200 字，落在笔记卡上 */
+  onGenerateNoteSummary?: (noteId: string) => void
   onOpenVideoNode?: (nodeUuid: string) => void
   onOpenVideo?: (videoId: string) => void
-  onGenerateVideoDoc?: (videoNodeUuid: string) => void
   onOpenFileNode?: (nodeUuid: string) => void
   onBindFile?: (nodeUuid: string, patch: { fileKind?: FileNodeKind; url?: string; title?: string; titleCustomized?: boolean }) => ChannelResult
   onSetProjectPath?: (nodeUuid: string, path: string) => ChannelResult | Promise<ChannelResult>
   /** 换路径 = 旧的目录树缓存整体作废（见 useProjectTrees） */
   clearProjCache: (uuid: string) => void
+  /** 教学文档右键：以这份文档为根打开二级大纲树 */
+  onOpenDocOutlineTree?: (docUuid: string) => void
   saveNote: (uuid: string, card: CardView, text: string) => void
   saveRename: (card: CardView, to: string) => void
   onToast?: (msg: string) => void
@@ -49,9 +51,6 @@ export interface CanvasMenuProps {
 export function CanvasMenu({
   menu,
   menuCard,
-  store,
-  goalId,
-  edges,
   menuText,
   setMenuText,
   menuTitleText,
@@ -60,31 +59,45 @@ export function CanvasMenu({
   setMenuFileKind,
   setMenu,
   removeNode,
-  onSetEntry,
   report,
   onGenerateOutline,
+  onGenerateOutlineGuide,
+  onOpenOutlineGuide,
+  onGenerateNoteSummary,
   onOpenVideoNode,
   onOpenVideo,
-  onGenerateVideoDoc,
   onOpenFileNode,
   onBindFile,
   onSetProjectPath,
   clearProjCache,
   saveNote,
   saveRename,
+  onOpenDocOutlineTree,
   onToast,
 }: CanvasMenuProps) {
+  /*
+   * 落点：`menu.x/y` 已经是**画布容器内部坐标**（调用方用 canvasCoords 换算过：
+   * 去掉容器原点的平移、也除掉祖先缩放）。所以这里就是一条 `absolute`，
+   * 不再拿 clientX/clientY 直接当 fixed 的 left/top——那套坐标会被祖先的
+   * transform/zoom 挪走，表现就是菜单比鼠标低一截、偏一截。
+   *
+   * 画布根是 overflow-hidden，absolute 会被容器裁：靠右收回来（右边界留 8px），
+   * 靠下则把可用高度交给 max-height + 滚动，宁可菜单内滚，也不要伸出去被切掉。
+   */
+  const width = menu.mode === 'projectPath' ? 280 : 168
+  const left = menu.w ? Math.max(0, Math.min(menu.x, menu.w - width - 8)) : menu.x
+  const maxHeight = menu.h ? Math.max(160, menu.h - menu.y - 8) : undefined
   return (
     <WheelStop
       data-menu
-      className={`fixed z-50 ${menu.mode === 'projectPath' ? 'w-[280px]' : 'w-[168px]'} rounded-lg border border-line bg-card/95 p-1 text-[12px] text-ink shadow-lg backdrop-blur`}
-      style={{ left: menu.x, top: menu.y }}
+      className={`topo-menu absolute z-50 ${menu.mode === 'projectPath' ? 'w-[280px]' : 'w-[168px]'} p-1 text-[12px] text-ink`}
+      style={{ left, top: menu.y, maxHeight, overflowY: maxHeight ? 'auto' : undefined }}
     >
       {menu.mode === 'actions' ? (
         <>
           <button
             type="button"
-            className="flex w-full items-center rounded px-2 py-1.5 text-left hover:bg-line/60"
+            className="topo-menu-item is-danger"
             onClick={() => {
               // 删除的收尾（关菜单）都由 removeNode 统一处理
               removeNode(menuCard.uuid)
@@ -92,26 +105,9 @@ export function CanvasMenu({
           >
             {t('删除')}
           </button>
-          {menuCard.kind === 'doc' &&
-            !menuCard.entry &&
-            store.goals.find((g) => g.id === goalId)?.rootNodeId !== menuCard.uuid &&
-            !edges.some((e) => e.to === menuCard.uuid || e.to === outlineUuid(menuCard.uuid)) &&
-            onSetEntry && (
-            <button
-              type="button"
-              title={t('这门课从这份文档开始（原入口文档退位，仍在图上）')}
-              className="flex w-full items-center rounded px-2 py-1.5 text-left hover:bg-line/60"
-              onClick={() => {
-                report(onSetEntry(menuCard.uuid))
-                setMenu(null)
-              }}
-            >
-              {t('设为入口')}
-            </button>
-          )}
           <button
             type="button"
-            className="flex w-full items-center rounded px-2 py-1.5 text-left hover:bg-line/60"
+            className="topo-menu-item"
             onClick={() => {
               setMenuText(menuCard.note ?? '')
               setMenu({ ...menu, mode: 'note' })
@@ -120,47 +116,88 @@ export function CanvasMenu({
             {t('注释')}
           </button>
           {menuCard.kind === 'note' && (
-            <button
-              type="button"
-              className="flex w-full items-center rounded px-2 py-1.5 text-left hover:bg-line/60"
-              onClick={() => {
-                setMenuText(menuCard.title)
-                setMenu({ ...menu, mode: 'rename' })
-              }}
-            >
-              {t('改名')}
-            </button>
+            <>
+              <button
+                type="button"
+                className="topo-menu-item"
+                onClick={() => {
+                  setMenuText(menuCard.title)
+                  setMenu({ ...menu, mode: 'rename' })
+                }}
+              >
+                {t('改名')}
+              </button>
+              <button
+                type="button"
+                className="topo-menu-item"
+                onClick={() => {
+                  // 生成总结：一次请求答得完的活（≤200 字），不走导师对话
+                  onGenerateNoteSummary?.(menuCard.uuid)
+                  setMenu(null)
+                }}
+              >
+                {t('生成总结')}
+              </button>
+            </>
           )}
           {menuCard.kind === 'outline' && (
-            <button
-              type="button"
-              className="flex w-full items-center rounded px-2 py-1.5 text-left hover:bg-line/60"
-              onClick={() => {
-                onGenerateOutline?.(menuCard.uuid)
-                setMenu(null)
-              }}
-            >
-              {t('生成总览')}
-            </button>
+            <>
+              {menuCard.hasGuide && onOpenOutlineGuide && (
+                <button
+                  type="button"
+                  className="topo-menu-item"
+                  onClick={() => {
+                    // 大纲导读：打开已有的只读导读页签（没有导读时这项不出现）
+                    onOpenOutlineGuide(menuCard.uuid)
+                    setMenu(null)
+                  }}
+                >
+                  {t('大纲导读')}
+                </button>
+              )}
+              <button
+                type="button"
+                className="topo-menu-item"
+                onClick={() => {
+                  // 生成大纲导读：导读生在**大纲本体**上（只写 guide、不动 intro/children），页签当场打开
+                  onGenerateOutlineGuide?.(menuCard.uuid)
+                  setMenu(null)
+                }}
+              >
+                {t('生成大纲导读')}
+              </button>
+            </>
           )}
           {menuCard.kind === 'doc' && (
-            <button
-              type="button"
-              className="flex w-full items-center rounded px-2 py-1.5 text-left hover:bg-line/60"
-              onClick={() => {
-                // 生成大纲：读这份文档，规划子层级目标项
-                onGenerateOutline?.(menuCard.uuid)
-                setMenu(null)
-              }}
-            >
-              {t('生成大纲')}
-            </button>
+            <>
+              <button
+                type="button"
+                className="topo-menu-item"
+                onClick={() => {
+                  onOpenDocOutlineTree?.(menuCard.uuid)
+                  setMenu(null)
+                }}
+              >
+                {t('以该文档为根看大纲树')}
+              </button>
+              <button
+                type="button"
+                className="topo-menu-item"
+                onClick={() => {
+                  // 生成大纲：读这份文档，规划子层级目标项
+                  onGenerateOutline?.(menuCard.uuid)
+                  setMenu(null)
+                }}
+              >
+                {t('生成大纲')}
+              </button>
+            </>
           )}
           {menuCard.kind === 'video' && (
             <>
               <button
                 type="button"
-                className="flex w-full items-center rounded px-2 py-1.5 text-left hover:bg-line/60"
+                className="topo-menu-item"
                 onClick={() => {
                   setMenu(null)
                   if (onOpenVideoNode) onOpenVideoNode(menuCard.uuid)
@@ -171,7 +208,7 @@ export function CanvasMenu({
               </button>
               <button
                 type="button"
-                className="flex w-full items-center rounded px-2 py-1.5 text-left hover:bg-line/60"
+                className="topo-menu-item"
                 onClick={() => {
                   setMenuText(menuCard.title)
                   setMenu({ ...menu, mode: 'rename' })
@@ -179,24 +216,12 @@ export function CanvasMenu({
               >
                 {t('重命名')}
               </button>
-              {menuCard.video?.confirmed && onGenerateVideoDoc && (
-                <button
-                  type="button"
-                  className="flex w-full items-center rounded px-2 py-1.5 text-left hover:bg-line/60"
-                  onClick={() => {
-                    setMenu(null)
-                    onGenerateVideoDoc(menuCard.uuid)
-                  }}
-                >
-                  {t('生成总览')}
-                </button>
-              )}
             </>
           )}
           {menuCard.kind === 'file' && (
             <button
               type="button"
-              className="flex w-full items-center rounded px-2 py-1.5 text-left hover:bg-line/60"
+              className="topo-menu-item"
               onClick={() => {
                 setMenu(null)
                 if (onOpenFileNode) onOpenFileNode(menuCard.uuid)
@@ -207,10 +232,22 @@ export function CanvasMenu({
                 : t('打开文件')}
             </button>
           )}
+          {menuCard.kind === 'web' && (
+            <button
+              type="button"
+              className="topo-menu-item"
+              onClick={() => {
+                setMenu(null)
+                if (onOpenFileNode) onOpenFileNode(menuCard.uuid)
+              }}
+            >
+              {t('打开网页')}
+            </button>
+          )}
           {menuCard.kind === 'project' && (
             <button
               type="button"
-              className="flex w-full items-center rounded px-2 py-1.5 text-left hover:bg-line/60"
+              className="topo-menu-item"
               onClick={() => {
                 setMenuText(menuCard.project?.path ?? '')
                 setMenu({ ...menu, mode: 'projectPath' })

@@ -5,6 +5,10 @@
  * 本文件只由「学习区外壳」分片的接入者维护。
  */
 const dict: Record<string, string> = {
+  '资源管理': 'Resources',
+  '拓扑图': 'Topology',
+  '新节点': 'New node',
+  '新节点：选中一次后消失': 'New node: disappears after you select it once',
   '纯净阅读要先打开一份文档': 'Focus reading needs an open document first',
   '纯净阅读：F11 或 Esc 退出': 'Focus reading: press F11 or Esc to exit',
   '这个资源已不在清单里，可能已被删除': 'This resource is no longer in the manifest; it may have been deleted',
@@ -103,9 +107,6 @@ const dict: Record<string, string> = {
   'AI 生成体系化知识树': 'AI generated knowledge tree',
   '创建学习体系与节点宇宙': 'Build a knowledge network & node universe',
   '推荐首选': 'Recommended first',
-  '切换目标页签组': 'Switch goal tab group',
-  '目标页签组（点一行切过去）': 'Goal tab groups (click to switch)',
-  '还没有存活的页签组：切到某个目标，开一份文档就会出现在这里': 'No live tab groups yet — open a document in a goal and it will appear here',
   '新建项目': 'New project',
   '这个节点还没有工作区目录': 'This node has no workspace folder yet',
   '未能创建项目（那里已经有同名目录）': 'Could not create the project (a folder with that name already exists)',
@@ -132,6 +133,84 @@ const dict: Record<string, string> = {
 
   // ---------- 节点宇宙浮层（Tab 键弹出，LearnWorkspace 的入口） ----------
   '先建一个学习目标，才有节点宇宙可看': 'Create a learning goal first — the node universe needs one',
+
+  // ---------- 页签右键「生成节点」与网页缓存兜底 ----------
+  '生成节点': 'Create node',
+  '把这一页放进节点宇宙，并把内容存进这张卡（断网时仍可查看）':
+    'Put this page into the node universe and store its content on the card (still readable offline)',
+  '已把「{0}」放进节点宇宙': 'Added "{0}" to the node universe',
+  '这一页已经是节点「{0}」': 'This page already is the node "{0}"',
+  '这个页签还没有打开网页': 'This tab has no page open yet',
+  '这个页签所属的目标已经不在了': 'The goal this tab belongs to no longer exists',
+  '页面打不开（{0}），先看上次抓取的内容': 'Page failed to load ({0}) — showing the last captured copy',
+  '抓取于 {0}': 'Captured {0}',
+  '抓取时间未知': 'Capture time unknown',
+
+  // ---------- 网页节点（kind:'web'）----------
+  '打开网页': 'Open page',
+  '打开这一页后会留下截图': 'A screenshot appears after you open this page',
+  '网页节点': 'Web page node',
+
+  // ---------- 网页预览出口 ----------
+  '在当前浏览器打开': 'Open in current browser',
+  '外部浏览器打开': 'Open in external browser',
+  '内置网页实例保留在原页签中，可通过下方按钮跳转或外部打开':
+    'Live webview stays anchored in its original tab; jump there or open externally below',
+  '视频播放器保留在原页签中以免重播中断，点击下方可快速切回原页签':
+    'Video player stays anchored in its original tab so playback is never interrupted',
+  '大纲导读': 'Outline Guide',
+  '智能体团队': 'Agent Team',
+  '项目文件': 'Workspace file',
+  '网页': 'Web',
+  '终端': 'Terminal',
+  '设置': 'Settings',
+  '导师设置': 'Tutor Settings',
+  // 单智能体设置页签的标题后缀：页签上显示成「导师龟 · 智能体设置」
+  ' · 智能体设置': ' · Agent settings',
+  '智能体设置': 'Agent settings',
+  '这位智能体的设置': "This agent's settings",
+  '全局智能体设置': 'Global agent settings',
+  '全局智能体': 'Global agent',
+  '只影响这位智能体的身份、模型与能力面；跨智能体的权限与提示词文件库在设置页':
+    'Only this agent: its identity, model and capability surface. Cross-agent permissions and the prompt file library live in Settings.',
+  '已保存这位智能体的设置': "Saved this agent's settings",
+  '已恢复默认，这位智能体跟随全局': 'Reset to defaults; this agent follows the global settings again',
+  '用量': 'Usage',
+  'Vim 速查': 'Vim Reference',
+  '用户中心': 'User Center',
+  '课堂': 'Classroom',
+  '插件文档': 'Plugin Docs',
+  '赞助鸣谢': 'Sponsors',
+  /* ---------- 顶栏赞助浮层（components/sponsor/SponsorButton） ---------- */
+  '赞助支持': 'Support',
+  '赞助': 'Sponsor',
+  '支持「归一 unyra」': 'Support “归一 unyra”',
+  '独立开发 · 一份长期打磨的心意': 'Indie-built · a long, careful craft',
+  '如果你觉得「归一」对你的学习和思考有所帮助，欢迎赞助支持后续的功能研发与维护。':
+    'If 归一 has helped your learning and thinking, your support keeps its development and maintenance going.',
+  '微信扫一扫 · 赞助支持 ☕': 'Scan with WeChat to sponsor ☕',
+  'Maxwell 的赞赏码': "Maxwell's tip QR code",
+  '赞赏时可备注想留在致谢名单上的称呼或联系方式':
+    'Leave the name or contact you want on the honor roll in the tip note',
+  '查看赞助者名单与致谢记录': 'View the sponsor honor roll',
+  '在应用内打开赞助者名单文件': 'Open the sponsor list inside the app',
+  '赞助名单': 'Sponsor list',
+  '从 GitHub 仓库重新获取最新赞助者名单': 'Fetch the latest sponsor list from the GitHub repo',
+  '同步中...': 'Syncing…',
+  '当前：按日期降序（最新在上），点击切换升序': 'Now: newest first — click for oldest first',
+  '当前：按日期升序（最早在上），点击切换降序': 'Now: oldest first — click for newest first',
+  '最新在前': 'Newest first',
+  '最早在前': 'Oldest first',
+  '最近赞助日期': 'Latest sponsorship',
+  '正在从 GitHub 同步最新名单...': 'Syncing the latest list from GitHub…',
+  '暂无赞助记录': 'No sponsors yet',
+  '首位': 'First',
+  '最新': 'Latest',
+  '源自 GitHub 官方仓库': 'From the official GitHub repo',
+  '持续同步更新中': 'Kept in sync',
+  '感谢相遇，愿好运常伴！': 'Thank you for crossing paths — may luck stay with you!',
+  '新建草稿': 'Draft',
+  '页签': 'Tab',
 }
 
 export default dict

@@ -1,15 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { LearnStore, LearnTab, TabRef, WebTabMeta } from '../../learn/types'
-import { isBlankTab, isTabPinned, tabNodeId, type TabCloseMode } from '../../learn/tabs'
+import { isBlankTab, isTabPinned, orderSystemPinnedTabs, tabNodeId, type TabCloseMode } from '../../learn/tabs'
 import type { ChipPayload } from '../../lib/docChip'
 import { TAB_EXIT_MS, useTabPresence } from '../../lib/tabPresence'
 import { useHorizontalScrollEdges, horizontalFadeMask } from '../../lib/scrollFade'
 import { buildDirectedDistanceMaps, computeTabRelationWithMaps, type TabRelation } from './tabbar/tabRelation'
 import { tabIdOf } from './tabbar/barGeometry'
 import { TabStrip } from './tabbar/TabStrip'
+import { useActiveTabGlider } from './tabbar/useActiveTabGlider'
 import { BarMenu, TabMenu } from './tabbar/TabBarMenu'
 import { useTabBarDnd } from './tabbar/useTabBarDnd'
+import { playTabBarMorph, takeTabBarMorph } from './workspace/tabBarMorph'
+import { t } from '../../i18n'
 
 /*
  * 门面（facade）：本文件只留 Props 与 TabBar 本体的组装，成块机制拆在 ./tabbar/ 下——
@@ -32,7 +35,7 @@ export { StackedChevron } from './tabbar/StackedChevron'
  * （见 components/learn/DocFloat）——它们是「对这份文档做的事」，与「开着哪些文档」不是一类；
  * 挤在页签栏里既占地方，又让一条本该只回答「有哪些文档」的栏变得要读两遍。
  *
- * 拖动除了栏内排序，还有**跨格**：拖到别格的边上就是分割（见 onDrop）。
+ * 拖动只有**栏内排序**：分屏（拖到别格边上分割）已彻底下线。
  * 页签还能被**真正拖出来**：出了这条栏，一枚一模一样的影子跟着指针满窗口走，
  * 落在对话输入框上就变成一枚文档引用（见 lib/docChip），落在文档区之外则取消回原位。
  */
@@ -54,29 +57,13 @@ interface Props {
    */
   trailOf?: (ref: TabRef) => string
   onActivate: (id: string) => void
+  /** 双击活动页签（或其标题）：转为普通页签。不给就只靠文档内交互转正 */
+  onPromoteActivity?: (id: string) => void
   onClose: (id: string, mode: TabCloseMode, opts?: { closingIds?: string[] }) => void
   /** 拖动结束后给出的新顺序（页签 id 列表，只在栏内排序时用得上） */
   onReorder: (ids: string[]) => void
   /** 有未保存改动的页签 id（暂存区里有它的正文，见 learn/drafts）：关闭键画成一颗圆点 */
   unsaved: ReadonlySet<string>
-  /**
-   * 拖动中的位置（每次指针移动一次）。上层据此判断「落点在哪一格的哪一条边上」，
-   * 并在那一格上画一块落点高亮——栏内排序不需要它，跨格移动与分割全靠它。
-   */
-  onDragMove: (tabId: string, x: number, y: number) => void
-  /**
-   * 把页签条那个元素交给上层。
-   *
-   * 上层要靠它的实测矩形认「指针是不是落在这一格的页签栏上」——落在别格的页签栏上是
-   * **加入那一格**（按位置插进去），而不是在它的上边或下边拆一格，两件事差得很远。
-   */
-  onStripHost?: (el: HTMLDivElement | null) => void
-  /**
-   * 松手。返回 true = **上层接手了这一下**（拖到别格 / 拖到某格边上分割），
-   * 本栏于是不做栏内重排，也不播归位动画。
-   * commit 为 false（拖动被取消）时也要走一趟：把上层那块高亮收掉。
-   */
-  onDrop: (tabId: string, ids: string[], x: number, y: number, commit: boolean) => boolean
   /**
    * 页签拖进对话输入框时交给它的那份信息（显示名 + 路径信息，见 lib/docChip）。
    * 在上层算——它认得 store 与考试名；不给这条，页签就拖不进输入框。
@@ -109,6 +96,11 @@ interface Props {
   /** 固定/取消固定页签 */
   onTogglePin?: (tab: LearnTab) => void
   /**
+   * 右键菜单的「生成节点」：把右键的这枚网页页签放进节点宇宙（建卡 + 缓存 + 聚焦）。
+   * 不给就没有这一项；非网页项本来也不显示（见 tabbar/TabBarMenu）。
+   */
+  onMakeNode?: (tab: LearnTab) => void
+  /**
    * 右键点在**栏上空白处**（不是任何一枚页签）时的菜单要的两件事：
    * 开一个新的浏览器页签，以及把这一格的页签全部关掉。不给就没有这张菜单。
    */
@@ -124,6 +116,30 @@ interface Props {
   onNewTab?: () => void
   /** 全局 store：用于计算标签页之间的父级/子级/同概念关联 */
   store?: LearnStore
+  /**
+   * 左边缘贴齐（副栏顶部那条用，见 TabStrip 的同名说明）：
+   * 顶栏形态留 8px 纸色内边距，副栏形态贴边——否则页签圆角 + 那条内边距看起来像缺了一角。
+   */
+  flush?: boolean
+  /**
+   * 这条栏现在落在哪：顶栏还是副栏。
+   * 它不参与布局，只给「形态切换时从旧容器平移到新容器」的 FLIP 动画一个可靠的触发点
+   * （见 workspace/tabBarMorph）：portal 换容器时组件可能被复用，单靠 mount effect
+   * 不一定跑得到；形态值一变，layout effect 就能在提交后的第一帧量到新落点。
+   */
+  layout?: 'top' | 'pane'
+  /**
+   * 栏首那颗「切形态」按钮（见 workspace/PaneToggle）：顶栏 / 副栏两态都常驻；
+   * 非智能体页也保留，点下去会先切到当前目标的智能体页再拉开副栏。
+   * 它不跟着页签横向滚动，固定贴在栏的最左边。
+   */
+  leading?: ReactNode
+  /**
+   * 栏首第二枚按钮：**收起副栏**（只有副栏形态给，见 workspace/PaneToggle 的 renderPaneClose）。
+   * 紧跟在形态切换按钮右边、同一组里——两者职责不同（一个收栏并跳到页签，一个收栏后
+   * 仍停在智能体页），但同属「这条栏放哪儿」，排在一起才好认（用户 2026-12-04）。
+   */
+  afterLeading?: ReactNode
 }
 
 export default function TabBar({
@@ -133,22 +149,25 @@ export default function TabBar({
   titleOf,
   trailOf,
   onActivate,
+  onPromoteActivity,
   onClose,
   onReorder,
   unsaved,
-  onDragMove,
-  onStripHost,
-  onDrop,
   docPayloadOf,
   webMetaOf,
   onDropChip,
   favoriteOf,
   onToggleFavorite,
   onTogglePin,
+  onMakeNode,
   onOpenWebTab,
   onNewTab,
   focused: _focused = false,
   store,
+  flush,
+  layout = 'top',
+  leading,
+  afterLeading,
 }: Props) {
   const activeTab = useMemo(
     () => (activeId ? tabs.find((t) => t.id === activeId) ?? null : null),
@@ -160,7 +179,11 @@ export default function TabBar({
    * 别的逻辑（菜单、拖动落点）仍旧只认活的 `tabs`。
    */
   const presence = useTabPresence(tabs, tabIdOf, TAB_EXIT_MS)
-  const pinnedPresence = useMemo(() => presence.filter((p) => isTabPinned(p.item)), [presence])
+  /** 固定区（含设置）：设置页按系统顺序排在智能体左边，两者都在左侧常驻 */
+  const pinnedPresence = useMemo(
+    () => orderSystemPinnedTabs(presence.filter((p) => isTabPinned(p.item)), (p) => p.item.ref.kind),
+    [presence],
+  )
   const normalPresence = useMemo(() => presence.filter((p) => !isTabPinned(p.item)), [presence])
   const pinnedStripRef = useRef<HTMLDivElement | null>(null)
   const activeBaseNodeId = activeTab ? tabNodeId(activeTab.ref) : null
@@ -186,12 +209,34 @@ export default function TabBar({
   const rootRef = useRef<HTMLDivElement | null>(null)
   const stripRef = useRef<HTMLDivElement | null>(null)
   /**
-   * 把滚动那条页签条的元素登记进来：本栏的滚动 effect 要用，上层（onStripHost）
-   * 也要靠它认「指针是不是落在这一格的页签栏上」。
+   * 顶栏 ⇄ 副栏：新落点挂上的第一帧，把栏从旧矩形平移到它现在的位置。
+   *
+   * 必须在 layout effect 里做：此时新的 `.topbar-tabs` / 副栏容器已经排好版，
+   * `getBoundingClientRect()` 量到的是真实目标位置；放到普通 effect 会先闪一帧目标态。
+   * `layout` 是依赖：跨 portal 换容器时组件可能复用，mount effect 不一定触发。
+   */
+  useLayoutEffect(() => {
+    const el = rootRef.current
+    const from = takeTabBarMorph()
+    if (!el || !from) return
+    el.style.zIndex = '40'
+    const animation = playTabBarMorph(el, from)
+    if (!animation) {
+      el.style.zIndex = ''
+      return
+    }
+    const clear = () => {
+      el.style.zIndex = ''
+    }
+    animation.finished.then(clear, clear)
+  }, [layout])
+  /** 整条栏共用一条底部高亮，跟着当前页签滑动并补间宽度；滚动溢出时同页签一起裁剪（见 tabbar/useActiveTabGlider 与 tabGliderClip） */
+  const gliderRef = useActiveTabGlider(rootRef, activeId, presence)
+  /**
+   * 把滚动那条页签条的元素登记进来：本栏的滚动 effect 要用。
    */
   const registerStrip = (el: HTMLDivElement | null) => {
     stripRef.current = el
-    onStripHost?.(el)
   }
   const tabEdges = useHorizontalScrollEdges(stripRef)
   const tabMask = horizontalFadeMask(tabEdges, 28)
@@ -212,8 +257,6 @@ export default function TabBar({
     rootRef,
     stripRef,
     pinnedStripRef,
-    onDragMove,
-    onDrop,
     onReorder,
     docPayloadOf,
   })
@@ -282,12 +325,25 @@ export default function TabBar({
   return (
     <div
       ref={rootRef}
+      data-tab-bar-root=""
+      data-tab-bar-layout={layout}
       className={
-        'no-print relative flex shrink-0 items-stretch gap-2 pt-1.5 pb-0 ' +
-        (presence.length ? 'bg-paper/40' : '') +
+        // 不能在顶栏里 shrink-0：页签一多会把整条撑出中段，压到右侧插件 / 工具按钮下面。
+        // 让它在可用宽度内收缩，内部 TabStrip 自己横向滚动。
+        'no-print relative flex h-full min-w-0 max-w-full shrink items-stretch gap-2 py-0 ' +
         (snap ? ' moji-tab-snap' : '')
       }
     >
+      {/* 当前页签的顶部高亮：单个元素横滑，宽度跟着目标页签补间 */}
+      <span ref={gliderRef} aria-hidden="true" className="moji-tab-glider" />
+      {/* 栏首按钮组：「形态切换」+（副栏形态才有的）「收起副栏」，定在栏的最左边，
+          不跟着页签横向滚动。两颗并进一个 gap-1 的组里，与页签条之间仍留 gap-2 */}
+      {(leading || afterLeading) && (
+        <div className="flex shrink-0 items-center gap-1">
+          {leading}
+          {afterLeading}
+        </div>
+      )}
       {/* 固定页签区 + 轻质分隔线 + 横向滚动的页签条（见 tabbar/TabStrip） */}
       <TabStrip
         pinnedPresence={pinnedPresence}
@@ -299,6 +355,7 @@ export default function TabBar({
         pinnedStripRef={pinnedStripRef}
         registerStrip={registerStrip}
         tabMask={tabMask}
+        flush={flush}
         onBarMenu={(x, y) => setBarMenu({ x, y })}
         activeId={activeId}
         activeTab={activeTab}
@@ -312,6 +369,7 @@ export default function TabBar({
         webMetaOf={webMetaOf}
         justDragged={justDragged}
         onActivate={onActivate}
+        onPromoteActivity={onPromoteActivity}
         onClose={onClose}
         onMenuOpen={(id, x, y) => setMenu({ x, y, id })}
         onTabDown={onTabDown}
@@ -319,10 +377,18 @@ export default function TabBar({
         onEndDrag={endDrag}
       />
 
-      {!!tabs.length && (
-        <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 h-px bg-line-strong" />
+      {/* 标签过多时的健康提示胶囊 */}
+      {tabs.length >= 25 && (
+        <div
+          className="flex items-center gap-1.5 px-2 py-0.5 mr-2 rounded-full text-[10.5px] font-medium bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20 select-none shrink-0"
+          title={t('当前打开了 {0} 个标签页。为了流畅体验，后台冷标签已自动休眠，点击即可唤醒', tabs.length)}
+        >
+          <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
+          <span>{tabs.length} {t('标签 (休眠保活)')}</span>
+        </div>
       )}
 
+      {/* 栏底不再画分隔线：顶栏里这条栏是悬空的，任何底边都会变成一条亮线 */}
       {barMenu && onOpenWebTab && typeof document !== 'undefined' &&
         createPortal(
           <BarMenu
@@ -356,6 +422,14 @@ export default function TabBar({
               setMenu(null)
             }}
             onTogglePin={onTogglePin}
+            onMakeNode={
+              onMakeNode
+                ? (tab) => {
+                    onMakeNode(tab)
+                    setMenu(null)
+                  }
+                : undefined
+            }
             onClose={() => setMenu(null)}
             onPick={(mode, closingIds) => {
               onClose(menu.id, mode, { closingIds })

@@ -10,16 +10,15 @@ import type { StructureMap } from '../../../learn/structure'
 import {
   boundsOf,
   clampZoom,
-  CARD_H,
   EDGE_STYLES,
-  GRAPH_KIND_LABEL,
-  cardWidthOf,
   type EdgeStyle,
 } from '../../../learn/structure'
-import type { GNodeKind } from '../../../learn/nodeKinds'
+import type { NodeKind } from '../../../learn/v4/types'
+import { kindLabel } from '../../../learn/v4/registry'
 import { t } from '../../../i18n'
 import { ICON_STROKE, PALETTE } from './canvasTypes'
-import { KIND_BADGE } from './structureView'
+import { toneOf } from './structureView'
+import { ghostSizeOf } from './canvasCoords'
 
 /**
  * palette 行的图标：全部 24×24、描边 2、圆角端点——与 lucide 同一套笔画语言
@@ -27,7 +26,7 @@ import { KIND_BADGE } from './structureView'
  * 文档=带折角与行线的纸、大纲=圆点列表、笔记=折角便签、试卷=带勾的夹板、
  * 超级文档=闪光。
  */
-export function KindIcon({ kind, size = 16 }: { kind: GNodeKind; size?: number }) {
+export function KindIcon({ kind, size = 16 }: { kind: NodeKind; size?: number }) {
   const common = {
     width: size,
     height: size,
@@ -108,6 +107,26 @@ export function KindIcon({ kind, size = 16 }: { kind: GNodeKind; size?: number }
       </svg>
     )
   }
+  if (kind === 'web') {
+    // 地球（lucide globe 同款笔画）：一条赤道 + 一条经线，一眼是「一个页面/一个站点」。
+    // 与 file 的纸不同——文件是「本机的一份」，网页是「网上的一页」。
+    return (
+      <svg {...common}>
+        <circle cx="12" cy="12" r="10" />
+        <path d="M2 12h20" />
+        <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z" />
+      </svg>
+    )
+  }
+  if (kind === 'classroom') {
+    return (
+      <svg {...common}>
+        <path d="M2 3h20" />
+        <path d="M21 3v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V3" />
+        <path d="m7 21 5-5 5 5" />
+      </svg>
+    )
+  }
 
   return (
     <svg {...common}>
@@ -136,16 +155,9 @@ export function ControlButton({
   children: React.ReactNode
 }) {
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      className="group/btn relative flex h-6 w-6 items-center justify-center rounded transition hover:bg-line/60 disabled:pointer-events-none disabled:opacity-40"
-    >
+    <button type="button" onClick={onClick} disabled={disabled} className="topo-ctrl">
       {children}
-      <span className="pointer-events-none absolute right-full top-1/2 z-30 mr-1.5 -translate-y-1/2 whitespace-nowrap rounded-md border border-line bg-card px-1.5 py-0.5 text-[11px] text-ink-soft opacity-0 shadow-sm transition group-hover/btn:opacity-100">
-        {label}
-      </span>
+      <span className="topo-ctrl-tip">{label}</span>
     </button>
   )
 }
@@ -172,8 +184,8 @@ export function CanvasControls({
   camera: { x: number; y: number; zoom: number }
   cameraRef: RefObject<{ x: number; y: number; zoom: number }>
   setCameraSync: (next: { x: number; y: number; zoom: number }) => void
-  cards: Array<{ uuid: string; kind: GNodeKind; x: number; y: number }>
-  height: (c: { uuid: string; kind: GNodeKind }) => number
+  cards: Array<{ uuid: string; kind: NodeKind; x: number; y: number }>
+  height: (c: { uuid: string; kind: NodeKind }) => number
   view: { width: number; height: number }
   edgeStyle: EdgeStyle
   saved: StructureMap | undefined
@@ -189,7 +201,7 @@ export function CanvasControls({
   return (
     <div
       data-tour="controls"
-      className="absolute right-4 bottom-4 z-20 flex items-center gap-0.5 rounded-lg border border-line bg-card/85 px-1.5 py-1 text-[11px] text-ink-soft backdrop-blur"
+      className="topo-panel topo-controls absolute right-4 bottom-4 z-20 flex items-center gap-0.5 px-1.5 py-1 text-[11px] text-ink-soft"
     >
       <ControlButton
         label={t('缩小')}
@@ -205,7 +217,7 @@ export function CanvasControls({
           <path d="M8 11h6" />
         </svg>
       </ControlButton>
-      <span className="w-10 text-center tabular-nums">{zoomPct}%</span>
+      <span className="topo-zoom">{zoomPct}%</span>
       <ControlButton
         label={t('放大')}
         onClick={() => {
@@ -221,7 +233,7 @@ export function CanvasControls({
           <path d="M8 11h6" />
         </svg>
       </ControlButton>
-      <span className="mx-0.5 h-3.5 w-px bg-line" />
+      <span className="topo-sep" />
       <ControlButton
         label={edgeStyle === 'straight' ? t('切换为曲线') : t('切换为直线')}
         onClick={() => {
@@ -258,13 +270,13 @@ export function CanvasControls({
       </ControlButton>
       {onToggleViewMode && (
         <>
-          <span className="mx-0.5 h-3.5 w-px bg-line" />
+          <span className="topo-sep" />
           <ControlButton label={t('切换为大纲树视图')} onClick={onToggleViewMode}>
             <FolderTree size={13} />
           </ControlButton>
         </>
       )}
-      <span className="mx-0.5 h-3.5 w-px bg-line" />
+      <span className="topo-sep" />
       <ControlButton label={t('新手教学')} onClick={onOpenTour}>
         <svg {...ICON_STROKE}>
           <circle cx="12" cy="12" r="10" />
@@ -282,22 +294,24 @@ export function CanvasPalette({ paletteRef }: { paletteRef: RefObject<HTMLDivEle
     <div
       ref={paletteRef}
       data-tour="palette"
-      className="absolute top-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-2xl border border-line bg-card/90 p-2 shadow-sm backdrop-blur-md"
+      className="topo-panel topo-dock absolute top-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 p-2"
     >
-      {PALETTE.map((kind) => (
+      {PALETTE.map((kind, i) => (
         <div
           key={kind}
           data-palette-kind={kind}
-          className="group/palette-item relative flex h-10 w-10 cursor-grab items-center justify-center rounded-xl border border-line/70 bg-paper/70 transition-all hover:scale-105 hover:border-seal/40 hover:bg-seal/[0.06] active:cursor-grabbing shadow-2xs"
+          className={`topo-dock-item group/palette-item ${toneOf(kind)}`}
+          style={{ animationDelay: `${60 + i * 26}ms` }}
         >
           {/* 色签用卡片徽章的同一套配色：只显示图标 */}
-          <span className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${KIND_BADGE[kind]}`}>
+          <span className="topo-badge-chip">
             <KindIcon kind={kind} size={18} />
           </span>
 
-          {/* 仅在鼠标经过节点项时向下弹出 tip 显示节点类型 */}
-          <span className="pointer-events-none absolute left-1/2 top-full z-30 mt-2.5 -translate-x-1/2 whitespace-nowrap rounded-lg border border-line bg-card px-2.5 py-1 text-[11.5px] font-medium text-ink shadow-md opacity-0 transition-opacity duration-150 group-hover/palette-item:opacity-100">
-            {t(GRAPH_KIND_LABEL[kind])}
+          {/* 仅在鼠标经过节点项时向下弹出 tip 显示节点类型；显隐以 topology-chrome.css 为准
+              （未分层的 .topo-tip 规则会压过 utility layer，group-hover 保留作兼容标记） */}
+          <span className="topo-tip top-full pointer-events-none group-hover/palette-item:opacity-100" role="tooltip">
+            {t(kindLabel(kind))}
           </span>
         </div>
       ))}
@@ -314,11 +328,7 @@ export function CanvasTrash({ trashRef, overTrash }: { trashRef: RefObject<HTMLD
   return (
     <div
       ref={trashRef}
-      className={`absolute bottom-6 left-1/2 z-20 flex h-28 w-44 -translate-x-1/2 flex-col items-center justify-center gap-2 rounded-3xl border-2 border-dashed text-[12px] transition-all ${
-        overTrash
-          ? 'scale-105 border-rose-500 bg-rose-500/15 text-rose-600 dark:text-rose-300'
-          : 'border-line bg-card/80 text-ink-faint'
-      }`}
+      className={`topo-trash absolute bottom-6 left-1/2 z-20 -translate-x-1/2 ${overTrash ? 'is-over' : ''}`}
     >
       <Trash2 size={26} />
       {overTrash ? t('松手删除') : t('拖到这里删除')}
@@ -326,17 +336,17 @@ export function CanvasTrash({ trashRef, overTrash }: { trashRef: RefObject<HTMLD
   )
 }
 
-/** 从列表拖出来时跟着指针的那张卡（宽度跟着落地后的种类走：项目卡本来就宽一截） */
-export function CanvasPaletteGhost({ paletteKind, paletteAt }: { paletteKind: GNodeKind; paletteAt: { x: number; y: number } }) {
+/** 从列表拖出来时跟着指针的那张卡（宽度/高度都跟着落地后的种类走：项目卡更宽、网页卡更高） */
+export function CanvasPaletteGhost({ paletteKind, paletteAt }: { paletteKind: NodeKind; paletteAt: { x: number; y: number } }) {
+  const size = ghostSizeOf(paletteKind)
   return (
     <div
-      className="pointer-events-none fixed z-50 flex items-center gap-1.5 rounded-xl border border-seal/40 bg-card/95 px-3 py-2 text-[12px] text-ink shadow-lg"
-      style={{ left: paletteAt.x - cardWidthOf(paletteKind) / 2, top: paletteAt.y - CARD_H / 2, width: cardWidthOf(paletteKind), height: CARD_H }}
+      className={`topo-ghost fixed z-50 ${toneOf(paletteKind)}`}
+      style={{ left: paletteAt.x - size.width / 2, top: paletteAt.y - size.height / 2, width: size.width, height: size.height }}
     >
-      <span className={`rounded px-1.5 py-[1px] text-[10px] font-semibold ${KIND_BADGE[paletteKind]}`}>
-        {t(GRAPH_KIND_LABEL[paletteKind])}
-      </span>
+      <span className={`topo-badge shrink-0 ${toneOf(paletteKind)}`}>{t(kindLabel(paletteKind))}</span>
       <span className="text-ink-soft">{t('松手放下')}</span>
     </div>
   )
 }
+

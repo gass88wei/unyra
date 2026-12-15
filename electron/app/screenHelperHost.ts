@@ -2,12 +2,19 @@ import { spawn, execFile, type ChildProcess } from 'node:child_process'
 import path from 'node:path'
 import fs from 'node:fs'
 import { app } from 'electron'
+import { parseScreenshotHotkey, type ScreenshotHotkey } from './screenshotHotkey'
 
 let hookProcess: ChildProcess | null = null
 let triggerCallback: (() => void) | null = null
 let isStarting = false
+/** 当前生效的全局截图热键。默认 F1，渲染层启动后会用用户改过的绑定覆盖。 */
+let currentHotkey: ScreenshotHotkey = { vk: 0x70, mods: 0 }
 let windowQueryResolvers: Array<(rects: Array<{ x: number; y: number; width: number; height: number; title?: string }>) => void> = []
 let snapResolvers: Array<(res: { imagePath: string; windows: Array<{ x: number; y: number; width: number; height: number; title?: string }> } | null) => void> = []
+/** IME_GET 的应答队列（前台窗口当前键盘布局 HKL；读不到 = null） */
+let imeGetResolvers: Array<(hkl: number | null) => void> = []
+/** IME_SET 的应答队列（投递成功与否；超时/出错 = false） */
+let imeSetResolvers: Array<(ok: boolean) => void> = []
 let activeSnapPath: string | null = null
 
 const CSC_PATH = 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe'
@@ -37,6 +44,28 @@ function getHelperCsPath(): string {
     if (fs.existsSync(p)) return p
   }
   return candidates[0]
+}
+
+function sendHotkeyToHelper(proc: ChildProcess): void {
+  if (!proc.stdin || proc.killed) return
+  try {
+    proc.stdin.write(`SETKEY ${currentHotkey.vk} ${currentHotkey.mods}\n`)
+  } catch {
+    // helper 刚退出时写管道会报错；下次启动会重新下发
+  }
+}
+
+/**
+ * 更新系统级截图热键。渲染层改键后立即调用；helper 还没启动时先记下，
+ * 等 spawn 成功再补发，避免启动早期仍按默认 F1 抢旧键。
+ */
+export function setGlobalScreenshotShortcut(combo: string): { ok: boolean; error?: string } {
+  const parsed = parseScreenshotHotkey(combo)
+  if (!parsed) return { ok: false, error: '无法识别的截图快捷键' }
+  currentHotkey = parsed
+  if (process.platform !== 'win32') return { ok: true }
+  if (hookProcess) sendHotkeyToHelper(hookProcess)
+  return { ok: true }
 }
 
 /**
@@ -70,8 +99,9 @@ function ensureHelperExe(): Promise<boolean> {
 }
 
 /**
- * 启动全局截图快捷键（F1）监听与高速窗口探测助手：
+ * 启动全局截图快捷键监听与高速窗口探测助手：
  * - 纯底层低级键盘钩子，无条件调用 CallNextHookEx，绝不拦截/吃掉按键；
+ * - 热键由 `setGlobalScreenshotShortcut` 动态下发，默认 F1，改键后旧键立即失效；
  * - 最小化、失焦、全屏游戏或任何应用中均能瞬间感应；
  * - 原生 BitBlt 毫秒级全屏高清硬件截屏，彻底杜绝 WebRTC 黑屏；
  * - 内置高性能 DWM 真实视口枚举，天然保持原生 Z-order。
@@ -98,6 +128,10 @@ export async function startGlobalScreenshotShortcut(onTrigger: () => void): Prom
 
     hookProcess = proc
 
+    // 热键可能已经在 helper 启动前由渲染层下发；spawn 后立刻补发，
+    // 否则进程会先按默认 F1 监听一拍。
+    sendHotkeyToHelper(proc)
+
     proc.stdout?.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8')
       const lines = text.split(/\r?\n/)
@@ -106,7 +140,7 @@ export async function startGlobalScreenshotShortcut(onTrigger: () => void): Prom
         const line = rawLine.trim()
         if (!line) continue
 
-        // 1. 全局截图快捷键（F1）触发
+        // 1. 当前全局截图热键触发
         if (line === 'TRIGGER') {
           try {
             triggerCallback?.()
@@ -146,6 +180,23 @@ export async function startGlobalScreenshotShortcut(onTrigger: () => void): Prom
           const resolvers = [...snapResolvers]
           snapResolvers = []
           for (const r of resolvers) r(null)
+        } else if (line.startsWith('IME:')) {
+          // 输入法查询应答（前台窗口当前键盘布局 HKL，十进制）
+          const v = Number(line.slice(4))
+          const resolvers = [...imeGetResolvers]
+          imeGetResolvers = []
+          for (const r of resolvers) r(Number.isFinite(v) && v > 0 ? v : null)
+        } else if (line.startsWith('IME_ERR:')) {
+          const getResolvers = [...imeGetResolvers]
+          imeGetResolvers = []
+          for (const r of getResolvers) r(null)
+          const setResolvers = [...imeSetResolvers]
+          imeSetResolvers = []
+          for (const r of setResolvers) r(false)
+        } else if (line === 'IME_OK') {
+          const setResolvers = [...imeSetResolvers]
+          imeSetResolvers = []
+          for (const r of setResolvers) r(true)
         }
       }
     })
@@ -159,6 +210,12 @@ export async function startGlobalScreenshotShortcut(onTrigger: () => void): Prom
       const sResolvers = [...snapResolvers]
       snapResolvers = []
       for (const r of sResolvers) r(null)
+      const gResolvers = [...imeGetResolvers]
+      imeGetResolvers = []
+      for (const r of gResolvers) r(null)
+      const stResolvers = [...imeSetResolvers]
+      imeSetResolvers = []
+      for (const r of stResolvers) r(false)
     })
 
     proc.on('error', (err) => {
@@ -258,6 +315,83 @@ export function queryWindowsViaHelper(
 }
 
 /**
+ * 读回前台窗口当前键盘布局（HKL，十进制；读不到/助手不在 = null）。
+ * vim 输入法自动切换用它记「进普通模式前用户用的哪套输入法」。
+ */
+export function queryImeViaHelper(timeoutMs = 300): Promise<number | null> {
+  if (!hookProcess || hookProcess.killed || !hookProcess.stdin) {
+    return Promise.resolve(null)
+  }
+
+  return new Promise((resolve) => {
+    let done = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const resolver = (hkl: number | null) => {
+      if (done) return
+      done = true
+      if (timer !== undefined) clearTimeout(timer)
+      resolve(hkl)
+    }
+    timer = setTimeout(() => {
+      if (!done) {
+        done = true
+        imeGetResolvers = imeGetResolvers.filter((r) => r !== resolver)
+        resolve(null)
+      }
+    }, timeoutMs)
+
+    imeGetResolvers.push(resolver)
+    try {
+      hookProcess?.stdin?.write('IME_GET\n')
+    } catch {
+      if (!done) {
+        done = true
+        if (timer !== undefined) clearTimeout(timer)
+        resolve(null)
+      }
+    }
+  })
+}
+
+/**
+ * 给前台窗口换键盘布局（异步投递；true = 助手应答了投递，布局装没装成功另说）。
+ */
+export function setImeViaHelper(hkl: number, timeoutMs = 300): Promise<boolean> {
+  if (!hookProcess || hookProcess.killed || !hookProcess.stdin || !Number.isFinite(hkl) || hkl <= 0) {
+    return Promise.resolve(false)
+  }
+
+  return new Promise((resolve) => {
+    let done = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const resolver = (ok: boolean) => {
+      if (done) return
+      done = true
+      if (timer !== undefined) clearTimeout(timer)
+      resolve(ok)
+    }
+    timer = setTimeout(() => {
+      if (!done) {
+        done = true
+        imeSetResolvers = imeSetResolvers.filter((r) => r !== resolver)
+        resolve(false)
+      }
+    }, timeoutMs)
+
+    imeSetResolvers.push(resolver)
+    try {
+      hookProcess?.stdin?.write(`IME_SET ${Math.round(hkl)}\n`)
+    } catch {
+      if (!done) {
+        done = true
+        if (timer !== undefined) clearTimeout(timer)
+        resolve(false)
+      }
+    }
+  })
+}
+
+/**
  * 停止并释放全局快捷键与原生助手
  */
 export function stopGlobalScreenshotShortcut(): void {
@@ -274,4 +408,6 @@ export function stopGlobalScreenshotShortcut(): void {
   isStarting = false
   windowQueryResolvers = []
   snapResolvers = []
+  imeGetResolvers = []
+  imeSetResolvers = []
 }

@@ -21,16 +21,23 @@
  * 不受影响。本地图片不走这条：它们由 lib/docImages 读字节贴成 data URL（file: 来源连
  * 'self' 都匹配不上，放行 file: 反而等于给文档开一个读任意本地文件的口子）。
  *
- * media-src 放行 media-relay: 是视频学习（实验）加的：`<video>` 的 src 指向本地中转
- * 协议（真实上游由主进程带头转发，见 electron/media-relay），不带它打包版里视频
- * 直接黑屏。API 请求不走这里——它们经 IPC（video:fetch），不进 CSP 的视野。
+ * media-src 放行 media-relay:、data:、blob: 与 http(s)：视频/音频同样是被动媒体资源，
+ * 不执行任何脚本；除了经主进程 media-relay:// 中转的带防盗链流之外，用户文档内嵌媒体、
+ * 在线视频/音频直链、TTS 语音合成与本地 blob: / data: 媒体流都需要被允许播放。
+ *
+ * unyra-plugin: 是插件 assets/ 的只读协议（见 plugin-assets.ts）：配置页里的封面、
+ * 图标与音视频样例从那里取，所以 img-src / media-src / connect-src 各放行一条。
+ *
+ * moji-pdf: 是 PDF 原文与 pdf.js 资源（cmap / 标准字体）的只读协议（见 pdf-protocol.ts）：
+ * pdf.js 在 worker 里按 URL fetch 这两类资源，worker 继承页面的 connect-src，
+ * 不放行就等于「字体资源一律 404」——未内嵌字体的 CJK 文档会缺字。
  */
 export const LOCAL_FILE_CSP =
   "default-src 'self'; " +
   "script-src 'self' 'unsafe-inline' 'unsafe-eval'; " +
   "worker-src 'self' blob:; " +
   "style-src 'self' 'unsafe-inline'; " +
-  "img-src 'self' data: blob: https: http:; " +
-  "media-src 'self' media-relay:; " +
+  "img-src 'self' data: blob: https: http: unyra-plugin:; " +
+  "media-src 'self' media-relay: data: blob: https: http: unyra-plugin:; " +
   "font-src 'self' data:; " +
-  "connect-src 'self' llm-proxy:;"
+  "connect-src 'self' llm-proxy: unyra-plugin: moji-pdf:;"

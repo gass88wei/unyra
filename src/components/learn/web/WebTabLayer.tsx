@@ -1,15 +1,19 @@
-import { useMemo } from 'react'
+import { useMemo, useState, useEffect, useRef } from 'react'
 import type { WebviewTag } from 'electron'
 import { Loader2 } from 'lucide-react'
-import type { FileNodeEntity, LearnTab, TabRef, WebTabMeta } from '../../../learn/types'
+import type { LearnTab, TabRef, WebTabMeta } from '../../../learn/types'
+import type { NodeRecord } from '../../../learn/v4/types'
 import { buildApplyPureModeScript } from '../../../learn/web/guestPureMode'
 import { buildInspectElementPickerScript } from '../../../learn/web/guestInspectPicker'
 import { t } from '../../../i18n'
 import { webviewOf } from '../../../learn/web/webviewRegistry'
 import WebToolbar from './WebAddressBar'
-import WebPage from './WebPage'
+import WebPage, { type BoundWebNode, type WebNodeAutoPatch } from './WebPage'
 import { useGuestInputBridge } from './useGuestInputBridge'
+import { newSwipeTrack, swipeSteps } from './guestSwipe'
+import { stepTab } from '../../../learn/tabs'
 import { useWebTranslate } from './useWebTranslate'
+import { setWebTranslatePrefs, useWebTranslatePrefs } from '../../../lib/webTranslatePrefs'
 
 /** web 页签：ref 一定是 web 分支（调用方按 kind 过滤过） */
 export type WebTab = LearnTab & { ref: Extract<TabRef, { kind: 'web' }> }
@@ -47,12 +51,22 @@ interface Props {
   favoriteOf?: (url: string) => boolean
   /** 星标点击：收藏 / 取消收藏当前地址；extra 是这一页的活标题与站点图标（一并记进收藏） */
   onToggleFavoriteUrl?: (url: string, extra?: { title?: string; icon?: string }) => void
-  fileNodes?: FileNodeEntity[]
-  onUpdateFileNode?: (
-    nodeId: string,
-    patch: { domFilter?: string; whitelist?: string[]; blacklist?: string[]; pureMode?: boolean; cachedContent?: string; cachedAt?: number },
-  ) => void
+  fileNodes?: NodeRecord<'file'>[]
+  /** 网页卡（`kind:'web'`）：和文件卡一样能挂在这枚页签背后，字段也同一套自足口径 */
+  webNodes?: NodeRecord<'web'>[]
+  /**
+   * 把页面自己长出来的东西写回节点（标题 / logo / 截图 / 正文快照 / 纯净阅读配置）。
+   * 本地文件卡与网页卡都走这一个口子，各自的写入口按 kind 分流（见 GroupBody）。
+   */
+  onAutoCache?: (node: BoundWebNode, patch: WebNodeAutoPatch) => void
   pendingJumpsRef?: { current: Map<string, string> }
+  /** 未绑定网页页签的「先建节点」入口：标记闸门在同一动作里建卡并返回节点 */
+  onEnsureNode?: (tab: WebTab) => Promise<{ nodeId: string } | null>
+  /**
+   * 点亮某一枚网页页签：网页内容里的「按住右键横向拖」用它换页签（判定见 ./guestSwipe）。
+   * 不给就只是不响应这个手势——鼠标事件本身照样会冒泡到宿主。
+   */
+  onActivateTab?: (tabId: string) => void
 }
 
 export default function WebTabLayer({
@@ -65,29 +79,57 @@ export default function WebTabLayer({
   favoriteOf,
   onToggleFavoriteUrl,
   fileNodes,
-  onUpdateFileNode,
+  webNodes,
+  onAutoCache,
   pendingJumpsRef,
+  onActivateTab,
+  onEnsureNode,
 }: Props) {
+  // 冷页签虚拟化：至多保活 4 个最近激活的**用户**网页；agent 浏览器页签例外——
+  // 它们由 browser.* 在后台读写，切走 / 副栏收起时也必须保持挂载，否则 guest 拿不到
+  // 渲染后的布局与样式（Element 尺寸、CSS 计算值都会变成 0 / 空）。保活数量不设上限，
+  // 但只对 owner=agent 的那批放开，普通用户页签仍按 4 个封顶。
+  const [mountedIds, setMountedIds] = useState<string[]>(() => (activeId ? [activeId] : []))
+
+  useEffect(() => {
+    if (!activeId) return
+    setMountedIds((prev) => {
+      const filtered = prev.filter((id) => id !== activeId && tabs.some((t) => t.id === id))
+      return [activeId, ...filtered].slice(0, 4)
+    })
+  }, [activeId, tabs])
+
   const active = tabs.find((x) => x.id === activeId) ?? null
+  /**
+   * 页签 → 背后那张文件卡：`fileNodeId` 是「这枚页签就是节点的那一页」，
+   * `cacheNodeId` 是「顺带把正文快照写进这张卡」（右键「生成节点」之后，见 learn/types 的 web 分支）。
+   * 工具条的纯净阅读只认前者（见 WebPage 里的 pureNode），这里的 activeFileNode 保持原意。
+   */
   const activeFileNode = active?.ref.fileNodeId && fileNodes ? fileNodes.find((f) => f.id === active.ref.fileNodeId) : undefined
-  const activePureMode = activeFileNode ? (activeFileNode.pureMode !== false) : (active ? (meta[active.id]?.pureMode ?? false) : false)
-  const activeDomFilter = activeFileNode?.domFilter ?? (active ? (meta[active.id]?.domFilter ?? '') : '')
+  /** 页签背后那张卡：先认 fileNodeId（这枚页签就是节点的页面），再认 cacheNodeId（顺带写缓存的那张） */
+  const boundOf = (tab: WebTab): BoundWebNode | undefined => {
+    const id = tab.ref.fileNodeId ?? tab.ref.cacheNodeId
+    if (!id) return undefined
+    return fileNodes?.find((f) => f.id === id) ?? webNodes?.find((w) => w.id === id)
+  }
+  const activePureMode = activeFileNode ? (activeFileNode.data.pureMode !== false) : (active ? (meta[active.id]?.pureMode ?? false) : false)
+  const activeDomFilter = activeFileNode?.data.domFilter ?? (active ? (meta[active.id]?.domFilter ?? '') : '')
   const activeWhitelist = useMemo(() => {
-    if (activeFileNode?.whitelist && activeFileNode.whitelist.length > 0) return activeFileNode.whitelist
+    if (activeFileNode?.data.whitelist && activeFileNode.data.whitelist.length > 0) return activeFileNode.data.whitelist
     if (active && meta[active.id]?.whitelist && meta[active.id]!.whitelist!.length > 0) return meta[active.id]!.whitelist!
     return activeDomFilter ? [activeDomFilter] : []
-  }, [activeFileNode?.whitelist, active, meta, activeDomFilter])
+  }, [activeFileNode?.data.whitelist, active, meta, activeDomFilter])
   const activeBlacklist = useMemo(() => {
-    if (activeFileNode?.blacklist) return activeFileNode.blacklist
+    if (activeFileNode?.data.blacklist) return activeFileNode.data.blacklist
     if (active && meta[active.id]?.blacklist) return meta[active.id]!.blacklist!
     return []
-  }, [activeFileNode?.blacklist, active, meta])
+  }, [activeFileNode?.data.blacklist, active, meta])
 
   const handleTogglePure = () => {
     if (!active) return
     const next = !activePureMode
-    if (active.ref.fileNodeId && onUpdateFileNode) {
-      onUpdateFileNode(active.ref.fileNodeId, { pureMode: next })
+    if (active.ref.fileNodeId && activeFileNode && onAutoCache) {
+      onAutoCache(activeFileNode, { pureMode: next })
     }
     onMeta(active.id, { pureMode: next })
     withActive((wv) => wv.executeJavaScript(buildApplyPureModeScript({ whitelist: activeWhitelist, blacklist: activeBlacklist }, next)))
@@ -101,8 +143,8 @@ export default function WebTabLayer({
       domFilter: nextWhitelist.join(', '),
       pureMode: true,
     }
-    if (active.ref.fileNodeId && onUpdateFileNode) {
-      onUpdateFileNode(active.ref.fileNodeId, patch)
+    if (active.ref.fileNodeId && activeFileNode && onAutoCache) {
+      onAutoCache(activeFileNode, patch)
     }
     onMeta(active.id, patch)
     withActive((wv) => wv.executeJavaScript(buildApplyPureModeScript({ whitelist: nextWhitelist, blacklist: nextBlacklist }, true)))
@@ -142,6 +184,7 @@ export default function WebTabLayer({
   // 翻译 / 动态监听机制（整页翻译、划词、对照开关、toast），见 useWebTranslate
   const {
     translatingTabId,
+    pageProgress,
     transToast,
     observingTabIds,
     showToast,
@@ -152,11 +195,57 @@ export default function WebTabLayer({
     handleToggleObserver,
     resetObserving,
   } = useWebTranslate({ tabs, active })
-  // guest 指针事件桥（guestPreload 上报 → 主进程转发 → 合成 PointerEvent），见 useGuestInputBridge
-  useGuestInputBridge()
+  const translatePrefs = useWebTranslatePrefs()
+  const autoSeenRef = useRef(new Set<string>())
+  const autoReadyRef = useRef<(tabId: string, url: string) => void>(() => {})
+  useEffect(() => {
+    autoReadyRef.current = (tabId, url) => {
+      if (!translatePrefs.auto || !/^https?:/i.test(url)) return
+      // agent 自己的浏览页签不自动翻译：页面正文是工具读写的数据源，不能被译文替换。
+      if (tabs.some((tab) => tab.id === tabId && tab.ref.owner === 'agent')) return
+      const key = tabId + '|' + url
+      if (autoSeenRef.current.has(key)) return
+      autoSeenRef.current.add(key)
+      // 已手动翻译 / 正在监控的页签不自动重来；失败态则允许这次加载重新尝试。
+      const progress = pageProgress[tabId]
+      if (progress && progress.phase !== 'error') return
+      if (observingTabIds.has(tabId)) return
+      // 自动触发优先 AI；AI 未配置或网络失败时 useWebTranslate 会回落极速翻译。
+      void handlePageTranslate(tabId, 'ai', { silent: true, fallback: 'fast' })
+    }
+  }, [translatePrefs.auto, tabs, pageProgress, observingTabIds, handlePageTranslate])
+  const resetObservingAndAuto = (tid: string) => {
+    for (const key of autoSeenRef.current) {
+      if (key.startsWith(tid + '|')) autoSeenRef.current.delete(key)
+    }
+    resetObserving(tid)
+  }
+  // guest 指针事件桥（guestPreload 上报 → 主进程转发 → 合成 PointerEvent），见 useGuestInputBridge；
+  // 同一条事件流在这里直接喂给「右键横划换页签」的台账（见 guestSwipe）
+  const swipeRef = useRef(newSwipeTrack())
+  const swipeTargets = useRef({ tabs, activeId, onActivateTab })
+  // 写 ref 放在 effect 里（不在渲染期写）：手势回调读的永远是最新一次渲染的这份
+  useEffect(() => {
+    swipeTargets.current = { tabs, activeId, onActivateTab }
+  })
+  useGuestInputBridge((p) => {
+    const steps = swipeSteps(swipeRef.current, p)
+    if (!steps) return
+    const { tabs: list, activeId: from, onActivateTab: activate } = swipeTargets.current
+    if (!activate || list.length < 2) return
+    // 一次可能走了好几步（拖得远）：从当前页签沿栏连续走到位，再一口气点亮
+    let target: string | null = from
+    for (let i = 0; i < Math.abs(steps); i++) {
+      const next = stepTab(list, target, steps > 0 ? 1 : -1)
+      if (!next) return
+      target = next
+    }
+    if (target && target !== from) activate(target)
+  })
 
   return (
     <div
+      data-doc-right=""
       className="flex flex-col bg-card"
       style={{
         position: 'absolute',
@@ -201,21 +290,36 @@ export default function WebTabLayer({
         />
       )}
       <div className="relative min-h-0 flex-1">
-        {tabs.map((tab) => (
-          <WebPage
-            key={tab.id + (tab.ref.url ? '' : ':new')}
-            tab={tab}
-            active={!hidden && tab.id === activeId}
-            m={meta[tab.id]}
-            onMeta={onMeta}
-            onCommitUrl={onCommitUrl}
-            fileNode={tab.ref.fileNodeId && fileNodes ? fileNodes.find((f) => f.id === tab.ref.fileNodeId) : undefined}
-            onAutoCache={onUpdateFileNode}
-            pendingJumpsRef={pendingJumpsRef}
-            onDomMutation={handleDomMutation}
-            onNavigateReset={resetObserving}
-          />
-        ))}
+        {tabs.map((tab) => {
+          const isMounted =
+            tab.ref.owner === 'agent' || tab.id === activeId || mountedIds.includes(tab.id)
+          if (!isMounted) return null
+          return (
+            <WebPage
+              key={tab.id + (tab.ref.url ? '' : ':new')}
+              tab={tab}
+              active={!hidden && tab.id === activeId}
+              m={meta[tab.id]}
+              onMeta={onMeta}
+              onCommitUrl={onCommitUrl}
+              boundNode={boundOf(tab)}
+              onAutoCache={onAutoCache}
+              onEnsureNode={onEnsureNode ? () => onEnsureNode(tab) : undefined}
+              pendingJumpsRef={pendingJumpsRef}
+              onDomMutation={handleDomMutation}
+              onPageReady={(id, url) => autoReadyRef.current(id, url)}
+              onNavigateReset={resetObservingAndAuto}
+              translation={{
+                progress: pageProgress[tab.id] ?? null,
+                isObserving: observingTabIds.has(tab.id),
+                autoEnabled: translatePrefs.auto,
+                onToggleAuto: () => setWebTranslatePrefs({ auto: !translatePrefs.auto }),
+                onTranslate: (engine) => void handlePageTranslate(tab.id, engine),
+                onClear: () => void handleClearTranslate(tab.id),
+              }}
+            />
+          )
+        })}
       </div>
 
       {transToast && (

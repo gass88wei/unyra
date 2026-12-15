@@ -11,13 +11,15 @@ import {
   openInGroup,
   openOutlineTab,
   claimTab,
+  PUBLIC_OWNER,
   refOwner,
   settle,
   withGroup,
   withOwners,
 } from '../../../learn/groups'
 import { tabKey, tabNodeId, tabTitle, newWebKey, newDraftKey, makeTab, fileNameOf } from '../../../learn/tabs'
-import { nodeById, normalizeKey } from '../../../learn/graph'
+import { getAllNodes, getNode, getParent } from '../../../learn/v4/selectors'
+import { normalizeKey } from '../../../learn/v4/view'
 import { nodePathOf, resolveNode } from '../../../learn/paths'
 import { normalizeWebInput } from '../../../learn/webUrl'
 import { tabRefFromChip, wsChipUserRel } from '../../../learn/chipRef'
@@ -26,7 +28,7 @@ import { userAbsPath } from '../../../lib/storage'
 import { isWeb } from '../../../lib/native'
 import { pickLocalFiles } from '../../../lib/localFiles'
 import { addLocalFile } from '../../../learn/localfiles'
-import { nodeDocPath } from '../../../learn/files'
+import { nodeDocPath } from '../../../learn/store/assets'
 import { wsRefOfRel, wsRelOfTab } from '../../../learn/workspace'
 import type { ExamBridgeApi } from '../../../learn/useExamBridge'
 import { t } from '../../../i18n'
@@ -44,7 +46,7 @@ export interface ChipOpeningDeps {
   exam: ExamBridgeApi
   retargetNode: (s: LearnStore, nodeId: string) => LearnStore
   setOutlineFocus: Dispatch<SetStateAction<{ nodeId: string; nonce: number } | null>>
-  setCreateGoalOpen: Dispatch<SetStateAction<boolean>>
+  onNewGoal: () => void
   /** 网页页签的活标题（拖拽 payload 里带上，见宿主 webMetaRef 的回填） */
   webMetaRef: RefObject<Record<string, WebTabMeta>>
   examTabTitle: (examId: string, attemptId: string) => string | undefined
@@ -62,7 +64,7 @@ export function useChipOpening({
   exam,
   retargetNode,
   setOutlineFocus,
-  setCreateGoalOpen,
+  onNewGoal,
   webMetaRef,
   examTabTitle,
 }: ChipOpeningDeps) {
@@ -73,7 +75,7 @@ export function useChipOpening({
    */
   const tabDocPayload = useCallback((ref: TabRef): ChipPayload | null => {
     const s = getLatest()
-    const title = tabTitle(ref, (id) => nodeById(s, id)?.title, examTabTitle, (vid) => s.videoNodes?.find((vn) => vn.id === vid)?.title ?? s.videos?.find((v) => v.id === vid)?.title)
+    const title = tabTitle(ref, (id) => getNode(s, id)?.title, examTabTitle, (vid) => getNode(s, vid)?.title ?? s.videos?.find((v) => v.id === vid)?.title)
     if (ref.kind === 'local') return { type: 'local', path: ref.path, title }
     // 工作区内部文件：ws 型引用带磁盘路径（chipRef 的两种写法都认）与 nodeId，
     // 点击免于按路径反查——「不能当外部文件看」在引用这一层就是**不是 local 型**
@@ -87,19 +89,26 @@ export function useChipOpening({
       return { type: 'web', url: ref.url, ...(m?.title ? { title: m.title } : {}) }
     }
     if (ref.kind === 'exam') {
-      return { type: 'attempt', nodeId: ref.nodeId, examId: ref.examId, attemptId: ref.attemptId, title }
+      return { type: 'attempt', nodeId: ref.nodeId, examId: ref.nodeId, attemptId: ref.attemptId, title }
     }
     // 系统页（设置/用量/记忆/导师设置/新建目标）没有可引用的 chip 形态：从文档区拖不出引用；
     // 新建文件页签同样没有——它还没有落点，引用一个「还不存在的文件」没有意义
     if (
       ref.kind === 'video' ||
-      ref.kind === 'pluginDoc' ||
       ref.kind === 'sponsors' ||
+      ref.kind === 'vim' ||
       ref.kind === 'settings' ||
+      ref.kind === 'pluginPage' ||
+      ref.kind === 'user' ||
+      ref.kind === 'terminal' ||
+      ref.kind === 'classroom' ||
+      ref.kind === 'agentTeam' ||
       ref.kind === 'usage' ||
       ref.kind === 'schedule' ||
       ref.kind === 'mind' ||
-      ref.kind === 'agentSettings' ||
+      ref.kind === 'agentProfile' ||
+      ref.kind === 'prompt' ||
+      ref.kind === 'guide' ||
       ref.kind === 'blank' ||
       ref.kind === 'draft'
     )
@@ -108,10 +117,12 @@ export function useChipOpening({
       nodeDocPath(s, ref.nodeId, { kind, ...(note ? { note } : {}) }) ?? undefined
     if (ref.kind === 'teach') return { type: 'doc', nodeId: ref.nodeId, path: docPath('teaching'), title }
     if (ref.kind === 'note') {
-      return { type: 'note', nodeId: ref.nodeId, note: ref.note, path: docPath('note', ref.note), title: ref.note }
+      const noteTitle = getNode(s, ref.nodeId)?.title ?? title
+      return { type: 'note', nodeId: ref.nodeId, note: noteTitle, title: noteTitle }
     }
     if (ref.kind === 'outline') return { type: 'outline', nodeId: ref.nodeId, path: docPath('outline'), title }
-    return { type: 'super', nodeId: ref.nodeId, name: ref.name, path: docPath('teaching'), title: ref.name }
+    const superTitle = getNode(s, ref.nodeId)?.title ?? title
+    return { type: 'super', nodeId: ref.nodeId, name: superTitle, title: superTitle }
   }, [getLatest, examTabTitle])
 
   /**
@@ -121,9 +132,18 @@ export function useChipOpening({
   const openChip = useCallback(
     (p: ChipPayload) => {
       const s = getLatest()
+      // 课堂节点没有 chip 形态（tabDocPayload 有意不给），但交付登记与导师句柄会带课堂
+      // uuid：nodeId 认得出课堂就直接开课堂页签——落到下面的文档反查只会误报「已经不在了」
+      if (p.nodeId && p.nodeId.startsWith('classroom')) {
+        const cl = getNode(s, p.nodeId)
+        if (cl?.kind === 'classroom') {
+          openTab({ kind: 'classroom', nodeId: cl.id, goalId: p.goalId || s.activeGoalId || undefined })
+          return
+        }
+      }
       if (p.type === 'exam' && !p.attemptId) {
-        const row = p.examId ? s.exams.find((e) => e.id === p.examId) : undefined
-        if (!row) {
+        const row = getNode(s, p.examId ?? '')
+        if (!row || row.kind !== 'exam') {
           onToast(t('这场试卷已经不在了'))
           return
         }
@@ -132,7 +152,8 @@ export function useChipOpening({
           exam.reveal()
           return
         }
-        selectNode(row.nodeId)
+        const host = getParent(s, row.id)
+        if (host) selectNode(host.id)
         exam.openExam(row.id)
         return
       }
@@ -170,15 +191,15 @@ export function useChipOpening({
         const targetGoalId = p.goalId || s.activeGoalId
         // 1. 如果有明确的目标作用域（或当前激活目标），优先在该目标内查找，避免多目标同名节点指针混淆
         if (targetGoalId) {
-          const exactInGoal = s.nodes.find(
+          const exactInGoal = getAllNodes(s).find(
             (n) => n.goalId === targetGoalId && normPathStr(nodePathOf(s, targetGoalId, n.id)) === normPathStr(wanted),
           )
           if (exactInGoal) {
             openTab({ kind: 'teach', nodeId: exactInGoal.id })
             return
           }
-          const byTitleInGoal = s.nodes.find(
-            (n) => n.goalId === targetGoalId && (normPathStr(n.title) === normPathStr(wanted) || n.key === normalizeKey(wanted) || n.id === wanted),
+          const byTitleInGoal = getAllNodes(s).find(
+            (n) => n.goalId === targetGoalId && (normPathStr(n.title) === normPathStr(wanted) || (n.data as { key?: string }).key === normalizeKey(wanted) || n.id === wanted),
           )
           if (byTitleInGoal) {
             openTab({ kind: 'teach', nodeId: byTitleInGoal.id })
@@ -191,7 +212,7 @@ export function useChipOpening({
           }
         }
         // 2. 兜底跨目标查找（跳过已查过的 targetGoalId）
-        const exact = s.nodes.find(
+        const exact = getAllNodes(s).find(
           (n) => (!targetGoalId || n.goalId !== targetGoalId) && !!n.goalId && normPathStr(nodePathOf(s, n.goalId, n.id)) === normPathStr(wanted),
         )
         if (exact) {
@@ -253,19 +274,22 @@ export function useChipOpening({
     if (!rawRef) return
     let ref = rawRef
     const initialNodeId = tabNodeId(ref)
-    const initialNode = initialNodeId ? nodeById(s, initialNodeId) : undefined
+    const initialNode = initialNodeId ? getNode(s, initialNodeId) : undefined
     if (ref.kind === 'outline' && initialNode) {
       const goal = s.goals.find((g) => g.id === initialNode.goalId)
-      if (goal && ref.nodeId !== goal.rootNodeId) {
+      if (goal && goal.rootNodeId !== null && ref.nodeId !== goal.rootNodeId) {
         setOutlineFocus({ nodeId: ref.nodeId, nonce: Date.now() })
-        ref = { kind: 'outline', nodeId: goal.rootNodeId }
+        ref = { kind: 'outline', nodeId: goal.rootNodeId ?? ref.nodeId }
       }
     }
     const nodeId = tabNodeId(ref)
     const base = nodeId ? retargetNode(s, nodeId) : s
-    const goalOf = (id: string) => nodeById(base, id)?.goalId ?? null
+    const goalOf = (id: string) => getNode(base, id)?.goalId ?? null
     /** 「目标 → 根节点」：组锚判据的第二跳（见 groups/tabs 的 isAnchorOutline） */
-    const rootOf = (goalId: string) => base.goals.find((g) => g.id === goalId)?.rootNodeId ?? null
+    const rootOf = (goalId: string) => {
+      const g = base.goals.find((x) => x.id === goalId)
+      return g ? g.rootNodeId || g.id : null
+    }
     /*
      * 与 openTab 同一条分派：组关联的文档（教学文档 / 工作区内部文件）先过它的「组」——
      * 拖放明确落在哪一格，文档就进哪一格（into 传 groupId；组可以横跨几格，见 groups/goals
@@ -280,10 +304,15 @@ export function useChipOpening({
             : openOutlineTab(base.docArea, groupId, ref, goalOf, Date.now())
           : openInGroup(base.docArea, groupId, ref, Date.now(), undefined, goalOf)
     /*
-     * 登记归属（与 openTab 同一行；漏登记的话这枚页签在归属表里查无此人，
-     * 切目标时到处飘、关锚时也收不利索）。
+     * 登记归属（与 openTab 同一行）：当前tab组激活时打开的页签归属当前tab组。
      */
-    set({ ...base, docArea: withOwners(docArea, claimTab(docArea.tabOwners, refOwner(ref, goalOf), tabKey(ref))) })
+    const derivedOwner = refOwner(ref, goalOf)
+    const owner =
+      (ref as { goalId?: string }).goalId ||
+      (derivedOwner && derivedOwner !== PUBLIC_OWNER ? derivedOwner : null) ||
+      base.activeGoalId ||
+      PUBLIC_OWNER
+    set({ ...base, docArea: withOwners(docArea, claimTab(docArea.tabOwners, owner, tabKey(ref))) })
   }
 
   /**
@@ -332,9 +361,9 @@ export function useChipOpening({
 
   const openNewGoalInPlace = useCallback(
     (_groupId: string, _currentTabId: string) => {
-      setCreateGoalOpen(true)
+      onNewGoal()
     },
-    [setCreateGoalOpen],
+    [onNewGoal],
   )
 
   /**
@@ -381,7 +410,7 @@ export function useChipOpening({
       }
       let at = Date.now() + 10
       for (let i = 1; i < paths.length; i++) {
-        docArea = openInGroup(docArea, groupId, { kind: 'local', path: paths[i] }, at++, undefined, (id) => nodeById(next, id)?.goalId ?? null)
+        docArea = openInGroup(docArea, groupId, { kind: 'local', path: paths[i] }, at++, undefined, (id) => getNode(next, id)?.goalId ?? null)
       }
       set({ ...next, docArea })
     },

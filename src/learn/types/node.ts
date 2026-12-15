@@ -1,3 +1,7 @@
+import type { NoteFormat } from '../noteFormat'
+
+export type { NoteFormat }
+
 /**
  * 学习域核心节点类型（纯搬运自 learn/types.ts，对外仍由 learn/types 门面原名转发）：
  * 掌握状态、文档种类、教学文档 / 笔记 / 超级文档、游离挂件池、大纲、目标级持久化函数、
@@ -22,7 +26,7 @@
  * 节点的掌握状态只有两种；改动权归 Agent（考试通过后置为 mastered）。
  *
  * 它回答的是「这个节点学完了没有」——一个用于放行/回溯的粗判据。
- * 「最近打开过没有」是另一件事，记在 KnowledgeNode.lastStudiedAt（见 learn/recents）。
+ * 「最近打开过没有」是另一件事，记在只读视图 DTO `v4/viewTypes` 的 KnowledgeNode.lastStudiedAt（见 learn/recents）。
  */
 export type MasteryStatus = 'learning' | 'mastered'
 
@@ -63,7 +67,7 @@ export function emptyDocs(): NodeDocs {
 /**
  * 一份笔记：**一个独立文件**。
  *
- * id 是它的持久 uuid（节点宇宙里笔记节点的身份，见 learn/nodeKinds）——改名不改 id，
+ * id 是它的持久 uuid（节点宇宙里笔记节点的身份，见 learn/v4/registry）——改名不改 id，
  * 页签、画布坐标、agent 句柄都靠它稳住。name 既是列表里显示的名字，也是磁盘上的
  * 文件名（`{节点}.notes/{name}.md`）——两者必须一致：用户在界面上改的就是文件名本身，
  * 否则「改名」会变成一句空话。因此它的取值一律过 sanitizeSegment（见 learn/notes 的
@@ -75,8 +79,15 @@ export interface NoteFile {
   id: string
   /** 笔记名 = 文件名（不含扩展名） */
   name: string
-  /** Markdown 正文 */
+  /** 正文内容 */
   content: string
+  /** 笔记源码类型：'markdown' | 'text' | 'html' | 'typst'，缺省为 'markdown' */
+  format?: NoteFormat
+  /**
+   * 笔记总结（可选，≤200 字）：给节点宇宙的笔记卡看的「这篇讲什么」。
+   * 只在画布笔记卡右键菜单点「生成总结」时由内部一次性补全生成（不走导师对话）。
+   */
+  summary?: string
   createdAt: number
   updatedAt: number
 }
@@ -107,15 +118,7 @@ export interface SuperDocFile {
   updatedAt: number
 }
 
-/**
- * 一个目标的游离挂件池（见 LearnStore.detached）。
- * 实体在这里与「绑在某份文档的 parts 里」二选一：剪线 = 挪进池子（内容原样），
- * 绑定 = 挪出池子挂到宿主。id 全程不变——页签、坐标、agent 句柄都靠它稳住。
- */
-export interface DetachedPool {
-  notes: NoteFile[]
-  superdocs: SuperDocFile[]
-}
+
 
 /* ---------- 大纲（outline）：每个目标一份，交互页消费 ---------- */
 
@@ -152,6 +155,12 @@ export interface OutlineDoc {
   intro: string
   /** 直接子层级目标，顺序即学习顺序；只此一层（见上面的深度规矩） */
   children: OutlineEntry[]
+  /**
+   * 大纲导读（可选）：导师对**这份大纲本身**的讲解——这条线教什么、为什么这样分层排序、
+   * 每层衔接什么。大纲可以没有导读（agent 生成大纲时顺便写；节点菜单的「生成大纲导读」单独补）；
+   * 展示在只读的「大纲导读」页签里。
+   */
+  guide?: string
   updatedAt: number
 }
 
@@ -160,28 +169,7 @@ export function emptyOutline(): OutlineDoc {
   return { intro: '', children: [], updatedAt: 0 }
 }
 
-/**
- * **游离大纲**实体：不依附任何文档、独立长在树上的计划节点（分类层）。
- *
- * 与附身大纲（`node.outline`，文档先在、计划后补）是一对孪生：两者在节点宇宙里
- * 共用 `o:` 前缀的 uuid（游离实体的 id 就是 `o:` 后面那一段），画布与 agent 看到
- * 的是同一种「大纲节点」；区别只在**有没有宿主文档**——游离大纲没有内容文档卡，
- * 它下面的文档是子级（叶子），不是「它自己的正文」。上级大纲当分类、底层大纲当
- * 指导的分类树就靠它长出来。落盘在目标目录的 outlines.json（游离大纲与以游离
- * 大纲为起点的树边；一个目标一张都没有就不写文件）。
- */
-export interface OutlineEntity {
-  /** 实体 id：图上 uuid 是 `o:{id}`；与文档 id 同空间但不重叠（建时校验） */
-  id: string
-  goalId: string
-  /** 显示名（没有宿主文档，标题自己管；附身大纲显示的是宿主文档的标题） */
-  title: string
-  /** 导语与目标项：形状与 OutlineDoc 相同（一层为止的规矩也相同） */
-  intro: string
-  children: OutlineEntry[]
-  createdAt: number
-  updatedAt: number
-}
+
 
 /**
  * 一条目标级持久化函数（method，见 learn/methods）。
@@ -240,24 +228,102 @@ export interface AnnotationStyle {
   italic?: boolean
 }
 
+export interface AnnotationRect {
+  /** 页面内百分比坐标（0–100），与缩放无关 */
+  left: number
+  top: number
+  width: number
+  height: number
+}
+
+/**
+ * 「了解」追问的一轮对话：用户问、AI 答，按时间顺序存。
+ *
+ * 首次释义不进 thread（它就是注解的 body）；thread 只记后续追问，
+ * 因此悬停 tip 上的「N 条追问」数的就是 user 轮次。
+ */
+export interface AnnotationTurn {
+  role: 'user' | 'assistant'
+  content: string
+  at: number
+}
+
+/**
+ * 一条标注到底钉在正文的哪一段。
+ *
+ * 这是标注的**位置身份**，不是显示用的词条：
+ * - 文档 / 网页：选区发生时量出的精确区间 + 原文引文；正文重排、改渲染都不影响。
+ * - PDF：页码 + 页面百分比矩形，本来就是精确坐标。
+ * - term：旧数据兼容；以及「了解」条目要标全文所有出现处的场景。
+ *
+ * 新数据一律写 doc / web / pdf anchor；`term` anchor 只出现在旧数据和
+ * 无 occurrence 的「了解」上。渲染、删除、修改都不能再拿 `term` 当身份。
+ */
+export type AnnotationAnchor =
+  | {
+      type: 'doc'
+      /** 左闭右开。doc 是 Markdown 源文偏移 */
+      start: number
+      end: number
+      /** 选区当时的原文，用来校验锚点是否仍然对得上 */
+      quote: string
+      /** 前后各一小段上下文，正文变动后用来重新锚定 */
+      prefix?: string
+      suffix?: string
+    }
+  | {
+      type: 'web'
+      /** 左闭右开。web 是页面文字流偏移 */
+      start: number
+      end: number
+      quote: string
+      prefix?: string
+      suffix?: string
+    }
+  | {
+      type: 'pdf'
+      pageNum: number
+      rects: AnnotationRect[]
+    }
+  | {
+      type: 'term'
+      term: string
+      occurrence?: number
+    }
+
 export interface Annotation {
+  /** 稳定 id：一条标注的身份。旧数据可以没有，读取时用 legacy key 兜底 */
+  id?: string
   /** 被注解的词 */
   term: string
   /** 悬停显示的释义，可含 Markdown 与 LaTeX */
   body: string
   /** 省略视为 understand（兼容旧数据） */
   kind?: AnnotationKind
+  /**
+   * 「了解」的追问记录（持久化在注解上，换机器 / 重开文档都还在）。
+   * 只有 kind === 'understand' 会用到；首次释义仍是 body，这里只存追问往返。
+   */
+  thread?: AnnotationTurn[]
   /** 文字样式（可选） */
   style?: AnnotationStyle
+  /** 落在 PDF 第几页（1 起）；文档 / 网页标注没有这一项 */
+  pageNum?: number
+  /** PDF 上的高亮矩形（页面百分比）；文档 / 网页标注没有这一项 */
+  rects?: AnnotationRect[]
+  createdAt?: number
   /**
    * 词条是正文里第几次出现（从 0 起）。省略 = 第一次（兼容旧数据）。
    *
-   * 没有它就只会标到第一次出现的那处：同一段话里「函数」出现了三回，
-   * 用户在第三回上划词写笔记，标记却落在第一回——看着就像「标错了地方」。
-   * 记的是出现序号而不是 DOM 位置：正文每次重渲染都是全新的节点，
-   * 位置存不下来，序号在正文没改之前一直有效（正文改了则回落到第一次出现）。
+   * 新数据不再依赖它定位：位置由 `anchor` 决定。它只留给旧数据兼容，
+   * 以及没有 anchor 的「了解」全文条目。
    */
   occurrence?: number
+  /**
+   * 精确位置。旧数据没有这个字段，读取时由 `annotationAnchorOf` 按
+   * pageNum/rects、occurrence、term 推断；新写入一律带 anchor。
+   */
+  anchor?: AnnotationAnchor
 }
 
 /**
@@ -292,7 +358,7 @@ export interface AiqaChatMessage {
 /**
  * AIQA 问答块的对话会话状态。
  *
- * 持久化在 KnowledgeNode.aiqaChats 上，数据完全独立于文档正文（不写入文档源码）。
+ * 持久化在 `v4/viewTypes` 的 KnowledgeNode.aiqaChats 视图字段上，数据完全独立于文档正文（不写入文档源码）。
  */
 export interface AiqaChatSession {
   id: string
@@ -300,74 +366,14 @@ export interface AiqaChatSession {
   updatedAt: number
 }
 
-export interface KnowledgeNode {
-  id: string
-  title: string
-  /** 归一化去重键（normalizeKey 生成），在同一目标内唯一 */
-  key: string
-  /** 概念描述；由 Agent 写，供界面展示与「这是什么」的快速回看 */
-  description: string
-  /** 教学文档（AI 写的讲解正文），Agent 可读写 */
-  docs: NodeDocs
-  /**
-   * 随文便签（Notepad）集合；每个元素插在正文指定 blockIndex 处，数据完全独立于正文原文。
-   */
-  notepads?: DocNotepadItem[]
-  /**
-   * 文档内 AIQA 随文问答考察块的对话会话（按块 id 索引），不存正文，独立持久化在节点上。
-   */
-  aiqaChats?: Record<string, AiqaChatSession>
-  /**
-   * 这个节点下的全部笔记，顺序即列表顺序（新建的追加在末尾）。
-   * 每份都是一个独立文件，可以单独命名 / 改名 / 删除（见 NoteFile）。
-   */
-  notes: NoteFile[]
-  /** 这个节点下的全部超级文档（可交互 HTML，见 SuperDocFile）；老数据没有按空数组处理 */
-  superdocs?: SuperDocFile[]
-  /**
-   * 这个目标的大纲（见 OutlineDoc）。创建节点时与教学文档**同时**生成（一份空的大纲文件），
-   * 内容由导师经大纲节点的 editContent 写入；老数据没有这一项，交互页按「还没有大纲」处理。
-   */
-  outline?: OutlineDoc
-  /** 「了解」注解；渲染期套在正文对应词上，不改动 content */
-  annotations: Annotation[]
-  /**
-   * 思维导图上这个节点自定义的底色（右键节点改色）。
-   *
-   * 存的是调色板的**名字**（见 components/learn/outline/mindmapTint 的 TINT_PALETTE），
-   * 不是色值——色值跟着主题走（浅色/深色/纸色几套主题各有一套映射），存色值会在换主题时
-   * 变成一块对不上号的颜色。没这一项就是「随分支走」（默认）。
-   */
-  tint?: string
-  status: MasteryStatus
-  /** 最近一次打开这个知识点的时间（「最近打开」排序用，见 learn/recents）；没打开过就没有 */
-  lastStudiedAt?: number
-  origin: 'ai' | 'user'
-  goalId: string
-  createdAt: number
-  updatedAt: number
-}
-
-/**
- * 依赖边：from 依赖 to。from 是上层（较接近目标），to 是它的前置知识。
- *
- * 两端都是**树成员 id**：文档 = 节点 id；大纲 = `o:{大纲实体id}`（附身大纲的实体 id
- * 就是宿主文档 id，游离大纲是自己的 id）。`to` 以 `o:` 开头即「接在大纲卡上」的
- * 嵌套子级（分类链）；`from` 只在父级是**游离大纲**时才带 `o:` 前缀（附身大纲那一层
- * 的边仍以宿主文档 id 为准，画布上派生成「从它的大纲出发」）。
- */
-export interface DependencyEdge {
-  from: string
-  to: string
-  createdAt: number
-  /** 下游对上游固定接口的认领（下游侧有效；挂件绑定不走树边，没有这个字段） */
-  portKey?: string
-}
-
 export interface LearningGoal {
   id: string
-  title?: string
-  rootNodeId: string
+  title: string
+  /**
+   * @deprecated 旧数据的只读兼容字段。目标 = 工作区，不再绑定任何根节点/首页文档；
+   * 新目标固定写 null，业务判断一律按 `goalId`，不要再用它当默认入口。
+   */
+  rootNodeId: string | null
   question: string
   createdAt: number
   updatedAt: number
@@ -377,3 +383,9 @@ export const MASTERY_LABEL: Record<MasteryStatus, string> = {
   learning: '学习中',
   mastered: '已掌握',
 }
+
+
+
+
+
+

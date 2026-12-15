@@ -15,17 +15,13 @@
 import { describe, expect, it } from 'vitest'
 
 import { emptyDocs } from '../src/learn/groups'
-import { buildDocs, buildState, parseDocs } from '../src/learn/files'
+import { normalizeLearnStore } from '../src/learn/store/normalize'
 import { activeMessages } from '../src/learn/compact'
 import { upsertAssistantInFlight } from '../src/learn/agent/inflight'
-import { createSession, withAssistantFlush, withRunOutcome, withTaskMessage } from '../src/agent/subagent/registry'
 import type { Conversation, ConversationMessage, ContextSummary } from '../src/agent/types'
 import type { LearnStore } from '../src/learn/types'
 
 const now = new Date(2026, 8, 23, 21, 0).getTime()
-
-/** 子代理定义替身（没有内置子代理了）：会话按 defKey 挂在它名下 */
-const SUB_DEF = { key: 'reader', name: '文档通读', system: '通读长文档的子代理。', apiGroups: ['doc', 'tmp'] }
 
 const msg = (id: string, role: 'user' | 'assistant', text: string): ConversationMessage => ({
   id,
@@ -47,43 +43,24 @@ const convWith = (messages: ConversationMessage[], summary?: ContextSummary): Co
 function storeWith(conv: Conversation): LearnStore {
   return {
     version: 2,
-    nodes: [
-      {
-        id: 'n1',
-        title: '导数',
-        key: '导数',
-        description: '',
-        docs: { teaching: '# 导数' },
-        notes: [],
-        annotations: [],
-        status: 'learning',
-        origin: 'ai',
-        goalId: 'g1',
-        createdAt: now,
-        updatedAt: now,
+    nodes: {
+      n1: {
+        id: 'n1', goalId: 'g1', kind: 'doc', title: '导数', createdAt: now, updatedAt: now,
+        data: { teaching: '# 导数', description: '', status: 'learning', annotations: [], origin: 'ai' },
       },
-    ],
+    },
     edges: [],
-    goals: [{ id: 'g1', rootNodeId: 'n1', question: '我想学导数', createdAt: now, updatedAt: now }],
+    goals: [{ id: 'g1', title: '导数', rootNodeId: 'n1', question: '我想学导数', createdAt: now, updatedAt: now }],
     conversations: [conv],
-    exams: [],
-    tmp: {},
-    resources: {},
-    activeGoalId: 'g1',
-    activeNodeId: 'n1',
-    activeConversationId: conv.id,
-    // 文档区：一组、没有页签（分割与分组见 learn/groups）
-    docArea: emptyDocs(),
-    drafts: {},
-    docScroll: {},
-    localFiles: [],
+    tmp: {}, resources: {},
+    activeGoalId: 'g1', activeNodeId: 'n1', activeConversationId: conv.id,
+    docArea: emptyDocs(), drafts: {}, docScroll: {}, localFiles: [],
   }
 }
-
 /** 走一遍真正的落盘路径：buildDocs 写文件 → parseDocs 读回来 */
 function roundTrip(conv: Conversation): Conversation {
   const store = storeWith(conv)
-  const back = parseDocs(buildDocs(store), buildState(store))
+  const back = normalizeLearnStore(JSON.parse(JSON.stringify(store)))
   return (back?.conversations ?? [])[0] as Conversation
 }
 
@@ -175,23 +152,23 @@ describe('对话写盘 → 读回', () => {
         {
           ...msg('u1', 'user', '看看这份笔记'),
           files: [
-            { name: '笔记.md', bytes: 1200, uuid: 'r1', rel: 'docs/导数/static/r1.md', chars: 800, truncated: true },
+            { name: '笔记.md', bytes: 1200, uuid: 'r1', rel: 'goals/g1/static/r1.md', chars: 800, truncated: true },
             { name: 'setup.exe', bytes: 20480, binary: true },
           ],
         },
       ]),
     )
     expect(back.messages[0].files).toEqual([
-      { name: '笔记.md', bytes: 1200, uuid: 'r1', rel: 'docs/导数/static/r1.md', chars: 800, truncated: true },
+      { name: '笔记.md', bytes: 1200, uuid: 'r1', rel: 'goals/g1/static/r1.md', chars: 800, truncated: true },
       { name: 'setup.exe', bytes: 20480, binary: true },
     ])
   })
 
   it('图片活着回来：消息自己的那张与工具附带回的那张', () => {
-    const shot = { id: 'img1', rel: 'docs/导数/images/img1.png', name: '截图.png', mime: 'image/png', bytes: 4096, width: 800, height: 600 }
+    const shot = { id: 'img1', rel: 'goals/g1/images/img1.png', name: '截图.png', mime: 'image/png', bytes: 4096, width: 800, height: 600 }
     const back = roundTrip(
       convWith([
-        { ...msg('u1', 'user', '这张图里是什么'), images: [{ ...shot, id: 'img0', rel: 'docs/导数/images/img0.png' }] },
+        { ...msg('u1', 'user', '这张图里是什么'), images: [{ ...shot, id: 'img0', rel: 'goals/g1/images/img0.png' }] },
         {
           ...msg('a1', 'assistant', '我看一眼'),
           parts: [
@@ -201,53 +178,70 @@ describe('对话写盘 → 读回', () => {
         },
       ]),
     )
-    expect(back.messages[0].images?.[0]).toMatchObject({ id: 'img0', rel: 'docs/导数/images/img0.png' })
+    expect(back.messages[0].images?.[0]).toMatchObject({ id: 'img0', rel: 'goals/g1/images/img0.png' })
     const part = back.messages[1].parts.find((p) => p.type === 'tool')
     expect(part && part.type === 'tool' ? part.images : null).toEqual([shot])
   })
 
-  it('子代理桶活着回来：定义、会话与各自独立的上下文（normalizeConversation 的字段白名单曾经把它整层剥掉）', () => {
-    const task = withTaskMessage(createSession(SUB_DEF), '查一下勾股定理的证明思路')
-    const session = withRunOutcome(
-      withAssistantFlush(task.session, [
-        { type: 'tool', id: 't1', name: 'execute', args: '{}', result: '搜索回执', ok: true, status: 'done' },
-        { type: 'hop' },
-        { type: 'text', text: '交付正文' },
-      ]),
-      { status: 'idle', delivery: '交付正文' },
-    )
+  it('旧 subagent 桶迁进 works：定义里的 system 固化成 work.systemPrompt，消息与状态原样保留', () => {
+    const legacy = {
+      id: 'w1',
+      defKey: 'reader',
+      status: 'idle' as const,
+      runs: 1,
+      createdAt: now,
+      lastActiveAt: now,
+      messages: [
+        { id: 'u1', role: 'user', parts: [{ type: 'text', text: '查一下勾股定理的证明思路' }], ts: now } as never,
+        {
+          id: 'a1',
+          role: 'assistant',
+          parts: [
+            { type: 'tool', id: 't1', name: 'execute', args: '{}', result: '搜索回执', ok: true, status: 'done' },
+            { type: 'hop' },
+            { type: 'text', text: '交付正文' },
+          ],
+          ts: now,
+        } as never,
+      ],
+      lastDelivery: '交付正文',
+    }
     const back = roundTrip({
       ...convWith([msg('u1', 'user', '开始')]),
       subagents: {
-        defs: [SUB_DEF],
-        sessions: [session],
+        defs: [{ key: 'reader', name: '文档通读', system: '通读长文档的子代理。' }],
+        sessions: [legacy],
       },
-    })
-    expect(back.subagents?.defs).toHaveLength(1)
-    expect(back.subagents?.defs[0]).toMatchObject({ key: 'reader', apiGroups: ['doc', 'tmp'] })
-    const live = back.subagents?.sessions[0]
+    } as unknown as Conversation)
+    const live = back.works?.sessions[0]
+    expect(live?.name).toBe('文档通读')
+    expect(live?.systemPrompt).toBe('通读长文档的子代理。')
     expect(live?.runs).toBe(1)
     expect(live?.lastDelivery).toBe('交付正文')
-    // 会话自己的上下文（任务 + 含工具卡片的回复）一条不少——入口按钮与子会话视图全靠它
+    // work 自己的上下文（任务 + 含工具卡片的回复）一条不少
     expect(live?.messages).toHaveLength(2)
     expect(live?.messages[0]?.parts[0]).toEqual({ type: 'text', text: '查一下勾股定理的证明思路' })
     expect(live?.messages[1]?.parts.some((p) => p.type === 'tool')).toBe(true)
   })
 
-  it('子代理桶的坏数据不炸也不留：残留「运行中」复位「被中断」，孤儿会话剪掉，形状不对整层丢弃', () => {
-    const running = { ...withTaskMessage(createSession(SUB_DEF), '任务').session, status: 'running' as const }
-    const orphan = withTaskMessage(createSession({ ...SUB_DEF, key: 'web-search' }), '内置时代的任务').session
+  it('旧桶坏数据不炸：残留「运行中」迁成「被中断」，形状不对整层丢弃', () => {
+    const running = {
+      id: 'w2',
+      defKey: 'reader',
+      status: 'running' as const,
+      runs: 1,
+      createdAt: now,
+      lastActiveAt: now,
+      messages: [],
+    }
     const back = roundTrip({
       ...convWith([msg('u1', 'user', '开始')]),
-      subagents: { defs: [SUB_DEF], sessions: [running, orphan, { id: '半条' }] as never },
-    })
-    // running 复位为 interrupted（进程被杀时那场任务已经没了，留着只会永远脉冲）；孤儿会话不回来
-    expect(back.subagents?.sessions.map((s) => s.status)).toEqual(['interrupted'])
-    expect(back.subagents?.sessions.map((s) => s.defKey)).toEqual(['reader'])
-    expect(back.subagents?.defs).toHaveLength(1)
+      subagents: { defs: [{ key: 'reader', name: '文档通读' }], sessions: [running, { id: '半条' }] },
+    } as unknown as Conversation)
+    expect(back.works?.sessions.map((s) => s.status)).toEqual(['interrupted'])
     // 形状完全不对的整桶丢弃：读回来等于没有这个字段
-    const gone = roundTrip({ ...convWith([msg('u1', 'user', '开始')]), subagents: '乱写' as never })
-    expect(gone.subagents).toBeUndefined()
+    const gone = roundTrip({ ...convWith([msg('u1', 'user', '开始')]), subagents: '乱写' } as never)
+    expect(gone.works).toBeUndefined()
   })
 
   it('写摘要的那一轮没跑完（pending 留在盘上）：读回来就地把它应用掉', () => {    const back = roundTrip(
@@ -305,6 +299,58 @@ describe('对话写盘 → 读回', () => {
     ])
     expect(back.messages[0].images).toBeUndefined()
     expect(back.messages[1].mark).toBeUndefined()
+  })
+
+  it('moji:static 裸 uuid 读回来后按资源清单补成真实路径（否则重启后永远读不到）', () => {
+    const store = storeWith(
+      {
+        ...convWith([
+          {
+            ...msg('u1', 'user', '看这张截图'),
+            images: [{ id: 'img-1', rel: 'img-1', name: 'img-1', mime: 'image/png', bytes: 0 }],
+          },
+        ]),
+        channels: [
+          {
+            id: 'g-1',
+            kind: 'user',
+            direction: 'out',
+            from: { kind: 'role', id: 'researcher' },
+            to: { kind: 'user', id: 'u1' },
+            text: '截图',
+            ts: now,
+            attachments: {
+              images: [{ id: 'img-1', rel: 'img-1', name: 'img-1', mime: 'image/png', bytes: 0 }],
+            },
+          },
+        ],
+      } as Conversation,
+    )
+    store.resources = {
+      g1: [
+        {
+          uuid: 'img-1',
+          name: '人民网截图',
+          ext: 'webp',
+          type: 'binary',
+          description: '',
+          createdAt: now,
+          updatedAt: now,
+          bytes: 639694,
+          hash: '',
+        },
+      ],
+    }
+    const back = ((normalizeLearnStore(JSON.parse(JSON.stringify(store)))?.conversations ?? [])[0]) as Conversation
+    const expected = 'goals/g1/static/img-1.webp'
+    expect(back.messages[0].images?.[0]).toMatchObject({
+      id: 'img-1',
+      rel: expected,
+      name: '人民网截图',
+      mime: 'image/webp',
+      bytes: 639694,
+    })
+    expect(back.channels?.[0].attachments?.images?.[0]).toMatchObject({ rel: expected })
   })
 })
 
@@ -366,11 +412,13 @@ describe('在途轮次：增量落库的形状与中断恢复（见 learn/agent/
     expect(first.inflight).toBeDefined()
     const second = upsertAssistantInFlight(
       first,
-      { id: 'a1', role: 'assistant', parts: [runningTool, { type: 'text', text: '好了' }], ts: now },
+      { id: 'a1', role: 'assistant', parts: [runningTool, { type: 'text', text: '好了' }], ts: now + 5000 },
       true,
     )
     expect(second.messages.map((m) => m.id)).toEqual(['u1', 'a1'])
     expect(second.messages[1].parts).toHaveLength(2)
+    expect(second.messages[1].ts).toBe(now)
     expect(second.inflight).toBeUndefined()
   })
 })
+

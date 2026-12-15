@@ -23,7 +23,6 @@ export type {
   AskOption,
   AskQuestion,
   AskQuestionType,
-  CodeOps,
   CompactOps,
   CreateExamPayload,
   ExamAction,
@@ -31,7 +30,6 @@ export type {
   ExecuteTool,
   MemoryOps,
   MethodOps,
-  ResourceOps,
   ScheduleOps,
   SandboxCall,
   SandboxDocKind,
@@ -46,7 +44,9 @@ export type {
   UserInfoOps,
   WebOps,
   WorkflowOps,
-  WorkspaceOps,
+  WorkSandboxApi,
+  ChatSandboxApi,
+  HostSandboxApi,
 } from './sandbox/types'
 export { EXAM_ACTIONS } from './sandbox/types'
 
@@ -69,6 +69,7 @@ export { normalizeAskForm, safeJson } from './sandbox/askForm'
 export { buildApi, clip, imagesOf } from './sandbox/api'
 export { buildStandaloneApi } from './sandbox/standalone'
 
-/* ---------- 执行器（sandbox/worker、sandbox/execute） ---------- */
-export { makeDomFacade, RENAMED_API_HINT, runInWorker } from './sandbox/worker'
-export { createExecuteTool } from './sandbox/execute'
+/* ---------- 执行器（sandbox/worker、sandbox/execute、sandbox/rexecute） ---------- */
+export { makeDomFacade, runInWorker } from './sandbox/worker'
+export { createExecuteTool, createExecuteTools } from './sandbox/execute'
+export { createRexecuteTool } from './sandbox/rexecute'

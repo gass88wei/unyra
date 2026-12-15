@@ -10,8 +10,11 @@ import { importGoalFromPackage, parseUnrPackage } from '../../../learn/export/un
 
 import { useCallback, useEffect } from 'react'
 import type { LearnStore, TabRef } from '../../../learn/types'
-import { createNote, deleteNote, nodeById, renameNoteFile } from '../../../learn/graph'
-import { removeSuperDoc } from '../../../learn/superdocs'
+import { notesOf } from '../../../learn/types'
+import { createNote, deleteNote, forgetRecentNode, nodeById, renameNoteFile } from '../../../learn/v4/view'
+import type { RecentOpen } from '../../../learn/recents'
+import { deleteNodeInStore } from '../../../learn/v4/storeOps'
+import { getSuperdocsOfDoc } from '../../../learn/v4/selectors'
 import { captureLocalRemove, captureNoteDelete, captureSuperDelete, type ExplorerUndo } from '../../../learn/undo'
 import { nodeDocRel } from '../../../learn/store'
 import { addLocalFile, removeLocalFile } from '../../../learn/localfiles'
@@ -51,12 +54,16 @@ export function useLibraryActions({ getLatest, set, flush, onToast, openTab, pus
       const s = getLatest()
       const r = createNote(s, nodeId)
       if (!r.name) return
-      const ref: TabRef = { kind: 'note', nodeId, note: r.name }
+      const host = nodeById(r.store, nodeId)
+      const note = host ? notesOf(host).find((n) => n.name === r.name) : undefined
+      if (!note) return
+      const ref: Extract<TabRef, { kind: 'note' }> = { kind: 'note', nodeId: note.id }
       const node = nodeById(r.store, nodeId)
-      const rootNodeId = node ? r.store.goals.find((g) => g.id === node.goalId)?.rootNodeId ?? null : null
+      const goalId = node?.goalId ?? null
+      const anchorId = (node && r.store.goals.find((g) => g.id === node.goalId)?.rootNodeId) || goalId
       const goalOf = (id: string) => nodeById(r.store, id)?.goalId ?? null
-      // 笔记也是节点文档：先打开根大纲建立/恢复目标组，再把空笔记落进组里。
-      const opened = openGroupedDoc(r.store.docArea, ref, rootNodeId, goalOf, Date.now(), 'source')
+      // 笔记也是节点文档：先打开目标锚大纲建立/恢复目标组，再把空笔记落进组里。
+      const opened = openGroupedDoc(r.store.docArea, ref, anchorId, goalOf, Date.now(), 'source')
       const docArea = withOwners(opened, node ? claimTab(opened.tabOwners, node.goalId, tabKey(ref)) : opened.tabOwners)
       set({
         ...r.store,
@@ -98,7 +105,10 @@ export function useLibraryActions({ getLatest, set, flush, onToast, openTab, pus
     (nodeId: string, name: string) => {
       const entry = captureSuperDelete(getLatest(), nodeId, name)
       if (entry) pushUndo(entry)
-      set(removeSuperDoc(getLatest(), nodeId, name))
+      const sup = getSuperdocsOfDoc(getLatest(), nodeId).find((d) => d.title === name)
+      if (!sup) return
+      const res = deleteNodeInStore(getLatest(), sup.id)
+      if (res.ok) set(res.store)
       onToast(t('已删除超级文档「{0}」，可按 Ctrl+Z 撤回', name))
     },
     [getLatest, set, onToast, pushUndo],
@@ -171,6 +181,21 @@ export function useLibraryActions({ getLatest, set, flush, onToast, openTab, pus
     [getLatest, set, pushUndo],
   )
 
+  /**
+   * 从「最近打开」里删掉一条：节点只清最近时间（节点与正文不动），
+   * 本地文件只移出 localFiles（磁盘文件不动，沿用可撤回的 dropLocalFile）。
+   */
+  const removeRecent = useCallback(
+    (item: RecentOpen) => {
+      if (item.kind === 'local') {
+        dropLocalFile(item.id)
+        return
+      }
+      set(forgetRecentNode(getLatest(), item.id))
+    },
+    [dropLocalFile, getLatest, set],
+  )
+
   /** 弹原生对话框挑文件（拖拽之外的第二个入口，也留给「拖不进来」的场合） */
   const pickLocal = useCallback(
     async () => {
@@ -213,7 +238,7 @@ export function useLibraryActions({ getLatest, set, flush, onToast, openTab, pus
             const { store: nextStore, goal } = importGoalFromPackage(getLatest(), pkg)
             set(nextStore)
             await flush()
-            openTab({ kind: 'outline', nodeId: goal.rootNodeId, goalId: goal.id })
+            openTab({ kind: 'outline', nodeId: goal.rootNodeId || goal.id, goalId: goal.id })
             onToast(t('已成功导入目标「{0}」', goal.title || ''))
           } catch (err) {
             onToast(t('导入目标失败: {0}', err instanceof Error ? err.message : String(err)))
@@ -242,6 +267,7 @@ export function useLibraryActions({ getLatest, set, flush, onToast, openTab, pus
     addLocalFiles,
     openLocalFile,
     dropLocalFile,
+    removeRecent,
     pickLocal,
   }
 }

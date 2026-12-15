@@ -6,11 +6,13 @@ import {
   Activity,
   AppWindow,
   Bell,
+  BellRing,
   Bot,
   Database,
   HardDrive,
   Info,
   Keyboard,
+  Layers,
   Palette,
   PlugZap,
   Terminal,
@@ -19,7 +21,7 @@ import {
 import { isDevUnlocked } from '../../lib/devMode'
 import { isWeb } from '../../lib/native'
 
-export type TabKey = 'ai' | 'appearance' | 'input' | 'reminder' | 'performance' | 'window' | 'storage' | 'migration' | 'plugins' | 'update' | 'about' | 'dev'
+export type TabKey = 'ai' | 'appearance' | 'doc-design' | 'input' | 'reminder' | 'notify' | 'performance' | 'window' | 'storage' | 'migration' | 'plugins' | 'update' | 'about' | 'dev'
 
 export interface SubTab {
   key: string
@@ -30,6 +32,7 @@ export interface SettingsTabItem {
   key: TabKey
   label: string
   icon: typeof Bot
+  badge?: string
   subTabs?: SubTab[]
 }
 
@@ -45,8 +48,8 @@ export const loadSavedTab = (): TabKey => {
     if (v === 'dev') return isDevUnlocked() ? 'dev' : 'ai'
     if (isWeb() && (v === 'window' || v === 'update')) return 'ai'
     const keys: TabKey[] = isWeb()
-      ? ['ai', 'appearance', 'input', 'reminder', 'performance', 'storage', 'migration', 'plugins', 'about']
-      : ['ai', 'appearance', 'input', 'reminder', 'performance', 'window', 'storage', 'migration', 'plugins', 'update', 'about']
+      ? ['ai', 'appearance', 'doc-design', 'input', 'reminder', 'notify', 'performance', 'storage', 'migration', 'plugins', 'about']
+      : ['ai', 'appearance', 'doc-design', 'input', 'reminder', 'notify', 'performance', 'window', 'storage', 'migration', 'plugins', 'update', 'about']
     return keys.includes(v as TabKey) ? (v as TabKey) : 'ai'
   } catch {
     return 'ai'
@@ -69,6 +72,7 @@ const ALL_TABS: SettingsTabItem[] = [
     subTabs: [
       { key: 'providers', label: '提供商与模型' },
       { key: 'search', label: '网络搜索' },
+      { key: 'caps', label: '能力接入' },
     ],
   },
   {
@@ -78,10 +82,15 @@ const ALL_TABS: SettingsTabItem[] = [
     subTabs: [
       { key: 'theme', label: '主题配色' },
       { key: 'background', label: '全局壁纸' },
+      { key: 'cards', label: '消息卡牌' },
       { key: 'typography', label: '字体与描边' },
       { key: 'locale', label: '界面语言' },
-      { key: 'features', label: '辅助与提示' },
     ],
+  },
+  {
+    key: 'doc-design',
+    label: '设计',
+    icon: Layers,
   },
   // 「输入」= 键盘与麦克风：改键、语音转文字。它们都是「怎么把话喂进这个应用」，
   // 放在一起才找得到（教学模式那个开关在外观里，它管的是显示）
@@ -89,6 +98,9 @@ const ALL_TABS: SettingsTabItem[] = [
   // 「提醒」= 日程到点怎么叫人。它既不是外观也不是输入：声音是**约定被履行**的凭据，
   // 与界面长什么样无关，所以单列一页（日程页底部还有一条紧凑入口，改的是同一份数据）
   { key: 'reminder', label: '提醒', icon: Bell },
+  // 「通知」= 智能体在后台发来消息时怎么叫人：提示音开关 / 音色 / 自定义音频。
+  // 与日程提醒分开：一份是「约定的时间到了」，一份是「有人找你了」。
+  { key: 'notify', label: '通知', icon: BellRing },
   // 「性能」= 实时监控帧率、JS堆内存、活跃DOM数与卡顿诱因排查
   { key: 'performance', label: '性能', icon: Activity },
   // 「窗口」与「存储」都是**全局**设置：跟机器走、不属于任何用户，
@@ -96,8 +108,8 @@ const ALL_TABS: SettingsTabItem[] = [
   { key: 'window', label: '窗口', icon: AppWindow },
   { key: 'storage', label: '存储', icon: HardDrive },
   { key: 'migration', label: '数据迁移', icon: Database },
-  // 插件自成一类：用户插件跟着数据目录走（{root}/plugins/），内置插件的开关跟机器走。
-  // 这一页按**类别**分组（见 lib/plugins 的 PluginCategory）——目前只有 Markdown 文档插件
+  // 插件自成一类：用户插件跟着数据目录走（{root}/plugins/{uuid}/）。
+  // 这一页是插件管理列表；插件自己的配置页由插件注册，从顶栏「插件」打开。
   { key: 'plugins', label: '插件', icon: PlugZap },
   // 更新：开关、手动检查、安装包与下载进度都在这儿。
   // 顶栏那颗入口只在**下载完成之后**才出现，平时要问「有没有新版本」只能来这里

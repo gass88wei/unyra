@@ -18,6 +18,7 @@
  *   windowState.ts 窗口尺寸/位置的记忆
  *   windows.ts     主窗口与页面加载、渲染层打点回收、console 转发、外链拦截
  *   examWindow.ts  考试窗口（第二个 BrowserWindow）
+ *   devConsoleWindow.ts 开发者控制台（独立 BrowserWindow，日志见 devLogs.ts）
  *   tray.ts        托盘、收进托盘、退出、关窗拦截
  *   icon.ts        应用图标与应用菜单
  *   ipc.ts         通用 IPC 注册
@@ -30,13 +31,17 @@ import path from 'node:path'
 import { registerProxyProtocol } from './proxy'
 import { registerVideoIpc } from './video-net'
 import { registerMediaRelayProtocol } from './media-relay'
+import { registerPluginAssetProtocol } from './plugin-assets'
+import { registerPdfProtocol } from './pdf-protocol'
 import { startUpdateChecks } from './update'
 import { registerWebIpc } from './web'
 import { bootSingleInstance, initStartupTrace, lap } from './app/startup'
+import { listenDevQuit } from './app/devQuit'
 import { createWindow, mainWindow, showMainWindow } from './app/windows'
 import { setupWebBrowser } from './app/webSession'
 import { closeExamWindow } from './app/examWindow'
-import { registerTraceIpc } from './app/traceWindow'
+import { installMainLogCapture } from './app/devLogs'
+import { registerDevConsoleIpc } from './app/devConsoleWindow'
 import { openScreenshotWindow, preloadScreenshotWindow, destroyScreenshotWindow, registerScreenshotIpc } from './app/screenshotWindow'
 import { registerPinIpc } from './app/pinWindow'
 import { startGlobalScreenshotShortcut, stopGlobalScreenshotShortcut } from './app/screenHelperHost'
@@ -46,9 +51,9 @@ import { installAppMenu } from './app/icon'
 import { registerIpc } from './app/ipc'
 import { installLocalFileCsp } from './app/exportPdf'
 import { cleanupAllProcesses, registerBaseIpc } from './base/ipc'
-import { cleanupAllMcpSessions, registerMcpIpc } from './mcp/ipc'
 import { registerLanIpc } from './lan/ipc'
 import { lanServer } from './lan/server'
+import { registerDesignPreviewIpc, startDesignPreview, stopDesignPreview } from './designPreview/server'
 
 /* ---------- 启动追踪 ---------- */
 
@@ -56,6 +61,7 @@ import { lanServer } from './lan/server'
  * 这一行以上的时间（Electron 引导 + 本文件解析求值，含全部 import）不属于任何一段代码，
  * 只能整体看：它由 main:eval 这一笔间接反映出来。没开 MOJI_STARTUP_TRACE 时它什么都不做。
  */
+installMainLogCapture()
 initStartupTrace()
 
 /* ---------- 单实例 ---------- */
@@ -67,6 +73,10 @@ function main(): void {
   // 全局兜底：未捕获异常只记日志，不静默崩掉整个应用
   process.on('uncaughtException', (err) => console.error('[main] uncaughtException:', err))
   process.on('unhandledRejection', (reason) => console.error('[main] unhandledRejection:', reason))
+
+  // dev 脚本的优雅停机通道（stdin 哨兵 → app.quit()，见 app/devQuit.ts）：
+  // 不挂它，dev 停 Electron 只能硬杀，缓存带脏页收摊、下次首启报 disk_cache 错
+  listenDevQuit()
 
   // 特权协议声明必须在 app ready 之前。
   // corsEnabled + supportFetchAPI + stream 三件套缺一不可：
@@ -82,12 +92,23 @@ function main(): void {
       scheme: 'media-relay',
       privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
     },
+    {
+      // 插件 assets/ 的只读协议（见 plugin-assets.ts）：配置页里用 unyra.asset() 拿地址
+      scheme: 'unyra-plugin',
+      privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
+    },
+    {
+      // PDF 原文与 pdf.js 资源（见 pdf-protocol.ts）：pdf.js 在 worker 里 fetch 不到 file://，
+      // 只能给它一个带 stream + supportFetchAPI 的地址；Range 也在这个协议上生效
+      scheme: 'moji-pdf',
+      privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
+    },
   ])
 
   registerIpc()
-  // 上下文轨迹窗口（trace:open / trace:push，见 app/traceWindow）：与其它 IPC 一样，
-  // 必须在 app ready 之前把 handler 挂上——渲染层可能很早就来问
-  registerTraceIpc()
+  // 开发者控制台（dev:open / dev:logs，见 app/devConsoleWindow）：与其它 IPC 一样
+  // 必须在 app ready 之前挂上——设置页随时可能来点「打开控制台」
+  registerDevConsoleIpc()
   registerScreenshotIpc()
   registerPinIpc()
   // 抓网页：只有 web:fetch 一个频道（见 electron/web）。放这里是因为它与其余 IPC 一样，
@@ -96,8 +117,6 @@ function main(): void {
   // 视频学习（实验）：来源插件的 API 请求（video:fetch）与媒体流登记（video:openStream），
   // 见 electron/video-net。同样是「页签随时可能来问」的挂法
   registerVideoIpc()
-  // 外部 MCP 服务的本地进程会话（stdio 传输，见 electron/mcp）：同样是「随时可能来问」
-  registerMcpIpc()
   // 局域网互联服务器与移动端文件传输（扫码直连与意图请求）
   registerLanIpc()
   lap('main:ipc')
@@ -143,9 +162,14 @@ function main(): void {
     lap('main:ready')
     registerProxyProtocol()
     registerMediaRelayProtocol()
+    registerPluginAssetProtocol()
+    registerPdfProtocol()
     installLocalFileCsp()
     installAppMenu()
     registerBaseIpc()
+    // 设计预览内置服务：127.0.0.1 上的只读外部组件画布，端口 51900 起。
+    registerDesignPreviewIpc()
+    void startDesignPreview()
     // 内置浏览器的会话与守门（网页页签）：分区、UA 伪装、权限、弹窗与快捷键转发
     setupWebBrowser()
     /*
@@ -153,13 +177,14 @@ function main(): void {
      *
      * 托盘那一步要读图、缩图、建原生图标，实测 13~15 ms，卡在开窗之前就是白白多等这么久；
      * 换到窗口后面，它和页面加载重叠，用户不可能察觉——窗口收进托盘之前，谁也碰不到托盘。
-     * 图标染色不受影响：那是渲染层首帧之后才回来的事（见 lib/appIcon），远晚于这里。
+     * 运行时换图标不受影响：那是渲染层首帧之后才回来的事（见 lib/appIcon），远晚于这里。
      */
     createWindow()
     createTray()
     lap('main:tray')
     /*
-     * 注册全局系统级截图快捷键：任意应用中按 F1 唤出截图（由 screenHelper 助手的键盘钩子承担）
+     * 注册全局系统级截图快捷键：任意应用中按用户当前绑定的截图键唤出截图
+     * （由 screenHelper 助手的键盘钩子承担；默认 F1，改键后动态下发）
      */
     void startGlobalScreenshotShortcut(() => {
       void openScreenshotWindow()
@@ -182,8 +207,8 @@ function main(): void {
 
   app.on('window-all-closed', () => {
     void lanServer.stop()
+    void stopDesignPreview()
     cleanupAllProcesses()
-    cleanupAllMcpSessions()
     if (process.platform !== 'darwin') app.quit()
   })
   // 真的在退出（托盘菜单、系统关机、或策略就是「直接关闭」）：
@@ -192,8 +217,8 @@ function main(): void {
     stopGlobalScreenshotShortcut()
     destroyScreenshotWindow()
     void lanServer.stop()
+    void stopDesignPreview()
     cleanupAllProcesses()
-    cleanupAllMcpSessions()
     markQuitting()
     // 考试窗口那层「关窗前问一次」的拦截对退出流程也必须放行：不放的话它会拦住自己，
     // 进程被一个孤儿窗口吊着不退（用户在主窗口里已经点了退出，却什么都没发生）

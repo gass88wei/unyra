@@ -13,63 +13,71 @@ import type {
   AttachReadResult, BaseFileEditOpts, BaseFileEditResult, BaseFileListResult, BaseFileOpResult, BaseFileReadResult,
   BaseFileStatResult, BaseFileWriteResult, BaseProcessCreateOpts, BaseProcessCreateResult, BaseProcessDeleteResult, BaseProcessGetResult,
   BaseProcessListResult, BaseProcessOutputResult, BaseProcessRunOpts, BaseProcessRunResult, BaseProcessStartResult, BaseProcessStatusResult,
-  BaseProcessStopResult, BaseProcessWaitOpts, BaseProcessWaitResult, CloseAction, CloseBehavior, CodeArtifact, ExamCloseReason,
-  ExamOpenResult, ExportPdfPayload, ExportPdfResult, FlushItem, McpStdioCallResult, McpStdioServerPayload, McpStdioToolsResult,
-  NoticeSettings, PluginEntry, PluginTogglesResult, SaveBinaryPayload, SaveBinaryResult, SaveFilter,
-  SilentMark, StorageEntry, StorageFail, StorageInfo, StorageOk, StorageRootResult, UpdateChannel, UpdateFail,
-  UpdatePhase, UpdateState, VideoApiFetchResult, VideoStreamOpenResult, VoiceDownloadResult, VoiceModelProgress, VoiceModelStatus,
-  VoiceTranscribeRequest, VoiceTranscribeResult, OcrBBox, OcrWordItem, OcrLineItem, OcrPageResult, OcrModelOption, OcrModelStatus, OcrModelProgress, OcrDownloadRequest, OcrDownloadResult, OcrRecognizeRequest, OcrRecognizeResult, WebDomOpResult, WebFastTranslateResult, WebFetchResult, WebBinaryFetchResult, WebLogDetailResult,
+  BaseProcessStopResult, BaseProcessWaitOpts, BaseProcessWaitResult, CloseAction, CloseBehavior, ExamCloseReason,
+  ExamOpenResult, ExportPdfPayload, ExportPdfResult, FlushItem,
+  NoticeSettings, PluginDataResult, PluginEntry, PluginListResult, PluginManifest, PluginCreateResult, PluginWriteTypesResult, PluginSourceResult, PluginWebViewCookiesResult, PluginEnvironmentResult, PluginScriptRunResult, PluginDeleteResult, PluginInstallResult, PluginKvGetResult, PluginKvKeysResult, PluginHttpRequest, PluginHttpResult, PluginFilePickerOptions, PluginFilesHomeResult, PluginFilesListResult, PluginFilesTextResult, PluginFilesPickResult, PluginFileHandleStatResult, SaveBinaryPayload, SaveBinaryResult, SaveFilter,
+  StorageEntry, StorageFail, StorageInfo, StorageOk, StorageRootResult, UpdateChannel, UpdateFail,
+  UpdatePhase, UpdateState, VideoApiFetchResult, VideoStreamOpenResult, WebDomOpResult, WebFastTranslateResult, WebFetchResult, WebBinaryFetchResult, WebLogDetailResult,
   WebLogsOpts, WebLogsResult,
   WebPageFetchReq, WebPageFetchResult, WebPointResult, WebReadHtmlResult, WebRecordResult,
   WebScrollReq, WebScrollResult, WebSnapshotResult, WebTextResult, WebTextTarget, WebTranslatePayload, WebWaitReq, WebWaitResult,
+  WebCaptureRect, WebCaptureResult,
   LanDeviceInfo, LanRequestFileOptions, LanRequestFileResult, LanServerStatus, LanUploadedFile,
   CropBoxInput, CropImageResult, PreviewCropResult, RotateImageResult,
   ScreenCaptureResult, ScreenRecordResult, ImageSavePayload, ImageSaveResult, ImageCopyResult,
   ProjectFsRequest, ProjectFsResult,
-  TtsModelStatus, TtsModelProgress, TtsDownloadResult, TtsSynthesizeRequest, TtsSynthesizeResult, TtsModelDefinition,
+  McpCallRequest, McpCallResult,
+  OcrBBox, OcrWordItem, OcrLineItem, OcrPageResult,
+  CapsCacheGetResult, CapsCacheSetResult, CapsFilesCreateRequest, CapsFilesCreateResult,
+  CapsFilesDeleteRequest, CapsFilesDeleteResult, CapsFilesListRequest, CapsFilesListResult,
+  CapsFilesRetrieveRequest, CapsFilesRetrieveResult, CapsOcrRequest, CapsOcrResult,
+  CapsSttRequest, CapsSttResult, CapsTtsRequest, CapsTtsResult,
+  CapsPaddleDownloadResult, CapsPaddleModelStatus, CapsPaddlePickResult, CapsPaddleProgress,
+  CapsPaddleServiceResult,
+  DevConsoleOpenResult, DevLogEntry, DesignPreviewStatus,
 } from '../../shared/ipc'
+import type {
+  PageMarkActionPayload,
+  PageSelectionPayload,
+  SelectionMenuExtra,
+  WebSelectionPayload,
+} from '../../shared/webMarks'
+import type { GuestKeyPayload } from '../../shared/keyForward'
 
 // 这些契约形状统一在 shared/ipc.ts（与 electron/preload.ts 共用一份，见该文件顶部）：
 // 两边原先各写一遍、逐字重复，漏改一侧不会编译报错，只会在运行时炸。
 // 这里按原样转出去，外部从 src/lib/native 引这些类型的写法不用改。
 export type {
   SaveBinaryPayload, SaveBinaryResult,
-  AttachReadResult, BaseProcessDeleteResult, CloseAction, CloseBehavior, CodeArtifact, ExamCloseReason,
-  ExamOpenResult, ExportPdfPayload, ExportPdfResult, FlushItem, McpStdioCallResult, McpStdioServerPayload, McpStdioToolsResult,
-  NoticeSettings, PluginEntry, PluginTogglesResult, SaveFilter,
-  SilentMark, StorageEntry, StorageFail, StorageInfo, StorageOk, StorageRootResult, UpdateChannel, UpdateFail,
-  UpdatePhase, UpdateState, VideoApiFetchResult, VideoStreamOpenResult, VoiceDownloadResult, VoiceModelProgress, VoiceModelStatus,
-  VoiceTranscribeRequest, VoiceTranscribeResult, OcrBBox, OcrWordItem, OcrLineItem, OcrPageResult, OcrModelOption, OcrModelStatus, OcrModelProgress, OcrDownloadRequest, OcrDownloadResult, OcrRecognizeRequest, OcrRecognizeResult, WebDomOpResult, WebFastTranslateResult, WebFetchResult, WebBinaryFetchResult, WebLogDetailResult,
+  AttachReadResult, BaseProcessDeleteResult, CloseAction, CloseBehavior, ExamCloseReason,
+  ExamOpenResult, ExportPdfPayload, ExportPdfResult, FlushItem,
+  NoticeSettings, PluginDataResult, PluginEntry, PluginListResult, PluginManifest, SaveFilter,
+  PluginFilePickerOptions, PluginFilesHomeResult, PluginFilesListResult, PluginFilesTextResult,
+  PluginFilesPickResult, PluginFileHandleStatResult,
+  StorageEntry, StorageFail, StorageInfo, StorageOk, StorageRootResult, UpdateChannel, UpdateFail,
+  UpdatePhase, UpdateState, VideoApiFetchResult, VideoStreamOpenResult, WebDomOpResult, WebFastTranslateResult, WebFetchResult, WebBinaryFetchResult, WebLogDetailResult,
   WebLogsOpts, WebLogsResult,
   WebPageFetchReq, WebPageFetchResult, WebPointResult, WebReadHtmlResult, WebRecordResult,
   WebScrollReq, WebScrollResult, WebSnapshotResult, WebTextResult, WebTextTarget, WebTranslatePayload, WebWaitReq, WebWaitResult,
+  WebCaptureRect, WebCaptureResult,
   LanDeviceInfo, LanRequestFileOptions, LanRequestFileResult, LanServerStatus, LanUploadedFile,
   CropBoxInput, CropImageResult, PreviewCropResult, RotateImageResult,
   ScreenCaptureResult, ScreenRecordResult, ImageSavePayload, ImageSaveResult, ImageCopyResult,
   ProjectFsRequest, ProjectFsResult,
-  TtsModelStatus, TtsModelProgress, TtsDownloadResult, TtsSynthesizeRequest, TtsSynthesizeResult, TtsModelDefinition,
+  McpCallRequest, McpCallResult,
+  OcrBBox, OcrWordItem, OcrLineItem, OcrPageResult,
+  CapsCacheGetResult, CapsCacheSetResult, CapsFilesCreateRequest, CapsFilesCreateResult,
+  CapsFilesDeleteRequest, CapsFilesDeleteResult, CapsFilesListRequest, CapsFilesListResult,
+  CapsFilesRetrieveRequest, CapsFilesRetrieveResult, CapsOcrRequest, CapsOcrResult,
+  CapsSttRequest, CapsSttResult, CapsTtsRequest, CapsTtsResult,
+  CapsPaddleDownloadResult, CapsPaddleModelStatus, CapsPaddlePickResult, CapsPaddleProgress,
+  CapsPaddleServiceResult,
+  DevConsoleOpenResult, DevLogEntry, DesignPreviewStatus,
 }
 
-export type PluginList =
-  | { ok: true; dir: string; entries: PluginEntry[] }
-  | { ok: false; error: string }
+export type PluginList = PluginListResult
 
-export type PluginSource = { ok: true; content: string } | { ok: false; error: string }
-
-export type ArtifactList =
-  | { ok: true; items: Record<string, CodeArtifact>; silent: Record<string, SilentMark> }
-  | { ok: false; error: string }
-
-/** 主进程替沙箱发出去的那一次请求的结果 */
-export type RunnerFetch =
-  | { ok: true; status: number; statusText: string; headers: Array<[string, string]>; body: string; truncated: boolean }
-  | { ok: false; error: string }
-
-export interface RunnerFetchInit {
-  method?: string
-  headers?: Record<string, string>
-  body?: string
-}
+export type PluginSource = PluginSourceResult
 
 export type StorageRead = { ok: true; content: string | null } | StorageFail
 export type StorageYaml = { ok: true; data: unknown } | StorageFail
@@ -117,6 +125,7 @@ export interface NativeBridge {
     readMedia(path: string): Promise<{ ok: true; mime: string; dataUrl: string } | { ok: false; error: string }>
     write(path: string, content: string): Promise<{ ok: boolean; error?: string }>
     reveal(path: string): Promise<StorageOk | StorageFail>
+    ensureVimConfig?(): Promise<{ ok: boolean; path: string; created: boolean; error?: string }>
     /** 弹原生多选框挑几个本地文件（拖拽之外的第二个入口） */
     pick(): Promise<{ ok: boolean; canceled?: boolean; paths?: string[] }>
     /**
@@ -144,19 +153,6 @@ export interface NativeBridge {
     watch(dirs: string[]): Promise<StorageOk | StorageFail>
     /** 订阅工作区变化（无参数）；返回取消订阅函数 */
     onChanged(cb: () => void): () => void
-  }
-
-  /**
-   * 外部 MCP 服务（**stdio 传输**）的本地进程会话：命令在主进程里起
-   * （渲染层拿不到 child_process），JSON-RPC 走子进程的 stdin/stdout，
-   * 会话按服务配置复用（见 electron/mcp）。SSE 传输不走这里——那条由渲染层
-   * 直接 fetch（见 src/agent/mcp/client 的 sse 分支）。
-   */
-  mcp: {
-    discover(server: McpStdioServerPayload): Promise<McpStdioToolsResult>
-    call(server: McpStdioServerPayload, tool: string, args: Record<string, unknown>): Promise<McpStdioCallResult>
-    /** 停掉某个服务的会话（设置里禁用 / 删除时来一发，不留没用的子进程）；省略 = 停掉全部 */
-    stop(serverId?: string): Promise<StorageOk | StorageFail>
   }
 
   /**
@@ -197,53 +193,66 @@ export interface NativeBridge {
     flush(items: FlushItem[]): { ok: boolean; failed: string[] }
   }
   /**
-   * 插件目录（`{root}/plugins/`，见 electron/plugins.ts）。
+   * 插件目录（`{root}/plugins/{uuid}/`，见 electron/plugins.ts）。
    *
-   * 主进程只负责「列出 / 读某个文件的源码 / 开关」，**执行在渲染层**（lib/plugins）。
-   * 这么分是因为插件要往 DOM 里画东西，只能在渲染进程跑；主进程守住目录这一道，
-   * 渲染层拿不到「往插件目录随便写」的能力。
+   * 主进程只负责「列出 / 读入口源码 / 开关 / 读写 data.jsonl」，
+   * **执行在渲染层**（lib/plugins，Sucrase 编译 main.tsx）。
    */
   plugins: {
     list(): Promise<PluginList>
-    /** 读一个插件的源码；只有启用清单里的文件才会来读 */
-    read(file: string): Promise<PluginSource>
-    /** 开关插件（写 enabled.json）。**重启后生效**，理由见 lib/renderPlugins */
-    setEnabled(file: string, enabled: boolean): Promise<StorageOk | StorageFail>
-    /** 在系统文件管理器里打开插件目录 */
-    reveal(): Promise<StorageOk | StorageFail>
-    /** 读插件配置（password 字段已解密成明文） */
-    settingsGet(file: string): Promise<{ ok: boolean; values?: Record<string, string | number | boolean>; error?: string }>
-    /** 存插件配置：secrets 列出的 key 由主进程加密落盘 */
-    settingsSet(
-      file: string,
-      values: Record<string, string | number | boolean>,
-      secrets: string[],
-    ): Promise<{ ok: boolean; error?: string }>
-    /**
-     * 内置插件的开关。它们编译进包、跟机器走，所以存 appdata 的 global.yaml，
-     * 而不是数据目录里那份用户插件清单（见 electron/plugins.ts）。
-     */
-    toggles(): Promise<PluginTogglesResult>
-    /** 改一个内置插件的开关；**重启后生效** */
-    setToggle(id: string, enabled: boolean): Promise<StorageOk | StorageFail>
-  }
-  /**
-   * 代码块伪编译（见 electron/runner.ts）。
-   *
-   * 产物落在**数据目录**里（换一份数据目录就换一批产物）；联网只能走主进程——
-   * 渲染层那个执行沙箱是 Web Worker，受页面 CSP 管着，自己发不出外部请求。
-   */
-  runner: {
-    /** 全量产物表 */
-    artifacts(): Promise<ArtifactList>
-    /** 存一份产物（键是「代码 + 语言」的指纹） */
-    putArtifact(key: string, value: CodeArtifact): Promise<StorageOk | StorageFail>
-    /** 记下「这段代码没有输出」：那块代码从此不再显示编译与运行 */
-    putSilent(key: string, value: SilentMark): Promise<StorageOk | StorageFail>
-    /** 清空全部产物 */
-    clearArtifacts(): Promise<StorageOk | StorageFail>
-    /** 替沙箱发一次请求；用户同不同意由渲染层先弹窗问过 */
-    fetch(url: string, init: RunnerFetchInit): Promise<RunnerFetch>
+    /** 读一个插件的入口源码；只有启用清单里的插件才会来读 */
+    read(id: string): Promise<PluginSource>
+    /** 读 plugins/{uuid}/data.jsonl（一行一个 JSON 值） */
+    dataRead(id: string): Promise<PluginDataResult>
+    /** 追加一行 JSON */
+    dataAppend(id: string, value: unknown): Promise<StorageOk | StorageFail>
+    /** 整份重写 data.jsonl */
+    dataReplace(id: string, values: unknown[]): Promise<StorageOk | StorageFail>
+    /** 读插件 KV 的一个键；不存在时 value 省略 */
+    kvGet(id: string, key: string): Promise<PluginKvGetResult>
+    /** 写插件 KV 的一个键（整份 kv.json 原子替换） */
+    kvSet(id: string, key: string, value: unknown): Promise<StorageOk | StorageFail>
+    /** 删插件 KV 的一个键；不存在也算成功 */
+    kvDelete(id: string, key: string): Promise<StorageOk | StorageFail>
+    /** 列出插件 KV 的全部键 */
+    kvKeys(id: string): Promise<PluginKvKeysResult>
+    /** 通用 HTTP 请求（方法 / 头 / 文本体；主进程执行） */
+    http(req: PluginHttpRequest): Promise<PluginHttpResult>
+    /** 插件私有 files/ 目录 */
+    filesHome(id: string): Promise<PluginFilesHomeResult>
+    filesList(id: string, rel?: string): Promise<PluginFilesListResult>
+    filesRead(id: string, rel: string): Promise<PluginFilesTextResult>
+    filesWrite(id: string, rel: string, text: string): Promise<StorageOk | StorageFail>
+    filesMkdir(id: string, rel: string): Promise<StorageOk | StorageFail>
+    filesRemove(id: string, rel: string, recursive?: boolean): Promise<StorageOk | StorageFail>
+    /** 用户选择的文件句柄（token 不是路径） */
+    filesPick(id: string, opts: PluginFilePickerOptions): Promise<PluginFilesPickResult>
+    filesHandleRead(id: string, token: string): Promise<PluginFilesTextResult>
+    filesHandleWrite(id: string, token: string, text: string): Promise<StorageOk | StorageFail>
+    filesHandleStat(id: string, token: string): Promise<PluginFileHandleStatResult>
+    filesHandleRelease(id: string, token: string): Promise<StorageOk | StorageFail>
+    /** 只写系统剪贴板 */
+    clipboardWrite(text: string): Promise<StorageOk | StorageFail>
+    /** 开关插件（写 enabled.json）；管理器随后立即编译 / 卸载 */
+    setEnabled(id: string, enabled: boolean): Promise<StorageOk | StorageFail>
+    /** 在系统文件管理器里打开插件目录，或指定插件目录 */
+    reveal(id?: string): Promise<StorageOk | StorageFail>
+    /** 一键创建插件模板目录 */
+    create(name?: string): Promise<PluginCreateResult>
+    /** 把内置的 unyra.d.ts 模板写到插件目录 */
+    writeTypes(id: string): Promise<PluginWriteTypesResult>
+    /** 插件详情：node / npm / package.json scripts */
+    detail(id: string): Promise<PluginEnvironmentResult>
+    /** 一键执行 package.json 里的 npm script */
+    runScript(id: string, name: string): Promise<PluginScriptRunResult>
+    /** 插件详情页的 npm install */
+    installDeps(id: string): Promise<PluginScriptRunResult>
+    /** 导入外部 .uxt 包；默认安装但不启用 */
+    installUxt(filePath: string): Promise<PluginInstallResult>
+    /** 删除插件目录 */
+    delete(id: string): Promise<PluginDeleteResult>
+    /** 读插件专属 webview 分区的 Cookie（主进程校验 session 后返回） */
+    webviewCookies(id: string, webContentsId: number, url?: string): Promise<PluginWebViewCookiesResult>
   }
   window: {
     minimize(): void
@@ -265,10 +274,19 @@ export interface NativeBridge {
       dataUrl?: string
       error?: string
     }>
-    /** logo.svg 原文（运行时给任务栏 / 托盘图标染色用，见 lib/appIcon） */
+    /** logo.svg 原文（运行时画成壳上图标用，见 lib/appIcon） */
     logoSource(): Promise<string>
-    /** 把染色后的 PNG 设为窗口（任务栏）与托盘图标 */
+    /** 把渲染层画好的 PNG 设为窗口（任务栏）与托盘图标 */
     setAppIcon(dataUrl: string): Promise<boolean>
+    /**
+     * 只改托盘：图标 + 未读数量/发送者。count=0 时主进程会清掉红点并恢复普通 tooltip。
+     * 托盘图由渲染层画（主进程没有 canvas），与 setAppIcon 同一条 PNG data URL 口径。
+     */
+    setTrayUnread(payload: {
+      icon: string
+      count: number
+      entries: Array<{ name: string; count: number }>
+    }): Promise<boolean>
     /** 一条系统级通知（Windows toast）：点击把主窗口叫到前台。守卫的警告与熔断用它 */
     notify(payload: { title: string; body?: string }): Promise<{ ok: boolean; error?: string }>
     /** 主窗口「闪现置顶」：钉在最上层但不抢焦点，拿到焦点或超时自动解除。守卫的分心警告用它 */
@@ -353,66 +371,49 @@ export interface NativeBridge {
     rotateSheet?(payload: { imagePath: string; degrees: number }): Promise<RotateImageResult>
   }
   /**
-   * 上下文轨迹窗口（第三个 BrowserWindow，`?contextTrace=1` 分支）的**主窗口那一侧**。
-   * 轨迹是纯只读的：把当前会话的原始数据整份推过去，轨迹窗口没有回发通道。
+   * 开发者控制台（独立 BrowserWindow，`?devConsole=1` 分支）：主窗口那侧 open，
+   * 控制台窗口那侧 logs / onEntry。日志缓冲在主进程，晚开也能回放之前的日志。
    */
-  traceHost: {
-    /** 开轨迹窗口（payload = 当前会话数据）；已经开着就聚焦并换数据 */
-    open(payload: unknown): Promise<ExamOpenResult>
-    /** 把当前会话数据推给轨迹窗口（随数据变化持续推） */
-    push(payload: unknown): void
-    /** 订阅「轨迹窗口关掉了」；主窗口据此停止推送。返回取消订阅函数 */
-    onClosed(cb: () => void): () => void
+  devConsole: {
+    /** 打开独立控制台窗口；已经开着就聚焦并回 reused */
+    open(): Promise<DevConsoleOpenResult>
+    /** 当前日志快照（仅控制台窗口可读） */
+    logs(): Promise<DevLogEntry[]>
+    /** 订阅实时日志；返回取消订阅函数 */
+    onEntry(cb: (entry: DevLogEntry) => void): () => void
   }
-  /** 轨迹窗口那一侧：只收会话数据 */
-  traceGuest: {
-    /** 订阅主窗口推来的会话数据；返回取消订阅函数 */
-    onState(cb: (payload: unknown) => void): () => void
-  }
-  /**
-   * 语音：模型的状态与下载、一次识别、这台机器上有没有显卡。
-   * 与 electron/preload.ts 那份是同一套（渲染层不能 import 主进程的文件，只能各声明一份）。
-   */
-  voice: {
-    modelStatus(): Promise<VoiceModelStatus>
-    downloadModel(): Promise<VoiceDownloadResult>
-    cancelDownload(): Promise<boolean>
-    chooseModel(): Promise<{ ok: boolean; canceled?: boolean; error?: string; bytes?: number }>
-    removeModel(): Promise<{ ok: boolean; error?: string }>
-    /** 识别一段 16 kHz 单声道 PCM（推理在主进程，见 electron/voice.ts） */
-    transcribe(req: VoiceTranscribeRequest): Promise<VoiceTranscribeResult>
-    /** 有没有显卡：设置页拿它决定 GPU 开关的默认值 */
-    gpuInfo(): Promise<{ hasGpu: boolean; name: string }>
-    revealModel(): Promise<boolean>
-    onModelProgress(cb: (p: VoiceModelProgress) => void): () => void
+  /** 设计预览内置 HTTP 服务（只读扫描 doc-design，浏览器打开预览画布） */
+  designPreview: {
+    status(): Promise<DesignPreviewStatus>
+    ensure(): Promise<DesignPreviewStatus>
   }
   /**
-   * OCR：模型状态与下载、页面识别与缓存。
+   * 模型能力（TTS / STT / OCR / Files API，设置 → 模型 → 能力接入）。
+   * 与 electron/preload.ts 那份是同一套契约（渲染层不能 import 主进程的文件，只能各声明一份）；
+   * 网络调用在主进程，engine 字段由渲染层读好配置传进去。
    */
-  ocr: {
-    modelStatus(): Promise<OcrModelStatus>
-    setActiveModel(modelId: string): Promise<boolean>
-    downloadModel(req: OcrDownloadRequest): Promise<OcrDownloadResult>
-    cancelDownload(): Promise<boolean>
-    chooseModel(): Promise<{ ok: boolean; canceled?: boolean; error?: string }>
-    removeModel(modelId: string): Promise<{ ok: boolean; error?: string }>
-    revealModel(): Promise<boolean>
-    onModelProgress(cb: (p: OcrModelProgress) => void): () => void
-    recognize(req: OcrRecognizeRequest): Promise<OcrRecognizeResult>
-    getCache(key: string): Promise<OcrPageResult | null>
-    setCache(key: string, data: OcrPageResult): Promise<boolean>
-  }
-  /**
-   * TTS 语音合成：轻量离线模型管理与推理通道。
-   */
-  tts: {
-    modelStatus(modelId?: string): Promise<TtsModelStatus>
-    downloadModel(modelId?: string): Promise<TtsDownloadResult>
-    cancelDownload(): Promise<boolean>
-    removeModel(modelId?: string): Promise<{ ok: boolean; error?: string }>
-    revealModel(modelId?: string): Promise<boolean>
-    synthesize(req: TtsSynthesizeRequest): Promise<TtsSynthesizeResult>
-    onModelProgress(cb: (p: TtsModelProgress) => void): () => void
+  caps: {
+    ocr(req: CapsOcrRequest): Promise<CapsOcrResult>
+    tts(req: CapsTtsRequest): Promise<CapsTtsResult>
+    /** 一段 16 kHz 单声道 PCM 的语音识别（DeepSeek ASR / 本地 /audio/transcriptions） */
+    stt(req: CapsSttRequest): Promise<CapsSttResult>
+    /** 结果缓存（收费能力的「别重复花钱」层；键由 src/lib/capsCache 的 hashKey 生成） */
+    cacheGet(key: string): Promise<CapsCacheGetResult>
+    cacheSet(key: string, value: unknown): Promise<CapsCacheSetResult>
+    filesList(req: CapsFilesListRequest): Promise<CapsFilesListResult>
+    filesCreate(req: CapsFilesCreateRequest): Promise<CapsFilesCreateResult>
+    filesRetrieve(req: CapsFilesRetrieveRequest): Promise<CapsFilesRetrieveResult>
+    filesDelete(req: CapsFilesDeleteRequest): Promise<CapsFilesDeleteResult>
+    /** PaddleOCR-VL-1.8 本地模型：选择目录、查状态、断点下载、启动/停止本地服务 */
+    paddle: {
+      pickDir(): Promise<CapsPaddlePickResult>
+      status(dir: string): Promise<CapsPaddleModelStatus>
+      download(dir: string): Promise<CapsPaddleDownloadResult>
+      start(dir: string): Promise<CapsPaddleServiceResult>
+      stop(): Promise<CapsPaddleServiceResult>
+      cancel(): Promise<boolean>
+      onProgress(cb: (p: CapsPaddleProgress) => void): () => void
+    }
   }
   /**
    * 自动更新：读状态、手动检查、安装、看发布页。
@@ -477,6 +478,11 @@ export interface NativeBridge {
     fetch(url: string): Promise<WebFetchResult>
     /** 抓一个网络二进制（图片 / PDF，字节以 base64 data URL 过 IPC）；api.see 的取字节通道（见 learn/see） */
     fetchBinary(url: string): Promise<WebBinaryFetchResult>
+    /**
+     * 按 guest 的 webContents id 抓图（见 electron/app/webSession/sessionCapture）。
+     * 主进程走 CDP 强制出一帧，隐藏/后台网页也能截；rect 是相对页面视口的 CSS 像素。
+     */
+    capture(wcId: number, rect?: WebCaptureRect): Promise<WebCaptureResult>
   }
   /**
    * 视频学习（实验）：来源插件的两条通道（见 shared/ipc 的说明与 electron/video-net）。
@@ -488,20 +494,49 @@ export interface NativeBridge {
     openStream(url: string, headers?: Record<string, string>): Promise<VideoStreamOpenResult>
   }
   /**
-   * 内置浏览器页签（见 src/components/learn/web 与 electron/app/webSession）。
+   * 网页页签 / 智能体浏览器（见 src/components/learn/workspace 与 electron/app/webSession）。
    * 三条都是主进程推、渲染层收：onOpenTab —— 网页弹窗 / target=_blank 要开的新页签
-   * （拦截与协议判定在主进程）；onShortcut —— 焦点在网页里时按下的应用快捷键，
-   * 转发回来当 DOM 键用；onGuestInput —— guest 里的鼠标指针事件（electron/guestPreload
-   * 上报），渲染层据此在 <webview> 元素上合成可冒泡的 PointerEvent。返回取消订阅函数。
+   * （wcId 用来反查 guest 属于哪只 agent；命中就落进该 agent 作用域的浏览器页签，
+   * 否则才开用户页签）；
+   * onGuestKey —— 焦点在网页里时按下的应用快捷键：整条组合（含 Ctrl/Alt/Shift/Win），
+   * 渲染层合成同修饰键的 KeyboardEvent 派到 window，快捷键模块照常认领；
+   * setForwardKeys —— 反向的那一步：把「当前登记着的绑定」推给主进程，
+   * 主进程据此决定哪些组合要从网页手里拦下来（见 shared/keyForward）；
+   * onGuestInput —— guest 里的鼠标指针事件（electron/guestPreload 上报），
+   * 渲染层据此在 <webview> 元素上合成可冒泡的 PointerEvent。返回取消订阅函数。
    */
   browser: {
-    onOpenTab(cb: (url: string) => void): () => void
-    onShortcut(cb: (key: string) => void): () => void
+    onOpenTab(cb: (url: string, wcId?: number) => void): () => void
+    setForwardKeys(combos: string[]): void
+    onGuestKey(cb: (key: GuestKeyPayload) => void): () => void
+    /**
+     * 网页页签里「双击了某个裸修饰键」（Shift / Control）：这两个交互不是快捷键，
+     * 靠 guest preload 在页面里数好之后报上来（见 src/lib/doubleMod）。返回取消订阅函数。
+     */
+    onGuestDoubleMod(cb: (kind: 'Shift' | 'Control') => void): () => void
+    /**
+     * 网页页签被关掉 / 页面跳走：里面按住不放的键永远等不到 keyup，
+     * 宿主需要把「按住中」全部收尾，否则那枚组合之后一直按不动。返回取消订阅函数。
+     */
+    onGuestResetKeys(cb: () => void): () => void
     onGuestInput(
       cb: (p: { wcId: number; type: string; button: number; buttons: number; x: number; y: number }) => void,
     ): () => void
     /** 订阅来自右键菜单的翻译指令 */
     onTranslate(cb: (payload: WebTranslatePayload) => void): () => void
+    /** 页面右键菜单里点了内置标注项（标记 / 注解 / 了解）：数据落节点、画在页面里 */
+    onWebSelection(cb: (payload: WebSelectionPayload) => void): () => void
+    /** 选区变化：插件 page:selection 的入口（每划一次都报，按 wcId 认页签） */
+    onSelectionChange(cb: (p: PageSelectionPayload) => void): () => void
+    /** 标注卡片上的按钮（owner / markId / actionId；内置注解的「修改」也走这里） */
+    onMarkAction(cb: (p: PageMarkActionPayload) => void): () => void
+    /** 渲染层 → 主进程：插件要往划词菜单里加哪几项（主进程重注入所有 guest） */
+    setPluginSelectionItems(items: SelectionMenuExtra[]): void
+    /**
+     * 页面里右键「生成节点」：把这只 guest（按 wcId 反查页签）落成拓扑图上的卡。
+     * 菜单本身是注入页面自绘的（electron/app/webSession/guestMenu），落卡这一步回到渲染层。
+     */
+    onPageMakeNode(cb: (wcId: number) => void): () => void
     /** 极速翻译单条或短文本（免费公共接口） */
     fastTranslate(text: string, targetLang?: string): Promise<WebFastTranslateResult>
     /** 页面快照：Accessibility 树 → 带 ref 的可交互元素清单（browser.* 的「看」通道） */
@@ -535,8 +570,8 @@ export interface NativeBridge {
     read(path: string, opts?: { encoding?: 'utf8' | 'base64' | 'binary'; maxBytes?: number; offset?: number }): Promise<BaseFileReadResult>
     write(path: string, content: string, opts?: { encoding?: 'utf8' | 'base64'; overwrite?: boolean }): Promise<BaseFileWriteResult>
     edit(path: string, opts?: BaseFileEditOpts): Promise<BaseFileEditResult>
-    list(path?: string): Promise<BaseFileListResult>
-    stat(path: string): Promise<BaseFileStatResult>
+    list(path?: string, opts?: { trusted?: boolean }): Promise<BaseFileListResult>
+    stat(path: string, opts?: { trusted?: boolean }): Promise<BaseFileStatResult>
     mkdir(path: string): Promise<BaseFileOpResult>
     copy(from: string, to: string, opts?: { overwrite?: boolean }): Promise<BaseFileOpResult>
     move(from: string, to: string): Promise<BaseFileOpResult>
@@ -554,8 +589,13 @@ export interface NativeBridge {
     list(): Promise<BaseProcessListResult>
     get(process_id: string): Promise<BaseProcessGetResult>
     delete(process_id: string): Promise<BaseProcessDeleteResult>
+    onData?(cb: (payload: { process_id: string; text: string; stream: 'stdout' | 'stderr' }) => void): () => void
+    onExit?(cb: (payload: { process_id: string; exitCode: number | null; signal: string | null }) => void): () => void
   }
-  syncPermissions(allowedDirs: string[]): Promise<{ ok: boolean }>
+  /** MCP 客户端（stdio 子进程 / Streamable HTTP）：见 shared/ipc/mcp */
+  mcp: {
+    call(req: McpCallRequest): Promise<McpCallResult>
+  }
   /**
    * 项目节点路径的文件操作（声明即授权）：请求里随行本次允许的 roots
    * （已声明 project 根的绝对路径，渲染层现取），主进程校验路径落根内才执行。
@@ -569,8 +609,8 @@ export interface NativeBridge {
       read(path: string, opts?: { encoding?: 'utf8' | 'base64' | 'binary'; maxBytes?: number; offset?: number }): Promise<BaseFileReadResult>
       write(path: string, content: string, opts?: { encoding?: 'utf8' | 'base64'; overwrite?: boolean }): Promise<BaseFileWriteResult>
       edit(path: string, opts?: BaseFileEditOpts): Promise<BaseFileEditResult>
-      list(path?: string): Promise<BaseFileListResult>
-      stat(path: string): Promise<BaseFileStatResult>
+      list(path?: string, opts?: { trusted?: boolean }): Promise<BaseFileListResult>
+      stat(path: string, opts?: { trusted?: boolean }): Promise<BaseFileStatResult>
       mkdir(path: string): Promise<BaseFileOpResult>
       copy(from: string, to: string, opts?: { overwrite?: boolean }): Promise<BaseFileOpResult>
       move(from: string, to: string): Promise<BaseFileOpResult>
@@ -588,9 +628,13 @@ export interface NativeBridge {
       list(): Promise<BaseProcessListResult>
       get(process_id: string): Promise<BaseProcessGetResult>
       delete(process_id: string): Promise<BaseProcessDeleteResult>
+      onData?(cb: (payload: { process_id: string; text: string; stream: 'stdout' | 'stderr' }) => void): () => void
+      onExit?(cb: (payload: { process_id: string; exitCode: number | null; signal: string | null }) => void): () => void
     }
-    syncPermissions(allowedDirs: string[]): Promise<{ ok: boolean }>
-  }
+    mcp: {
+      call(req: McpCallRequest): Promise<McpCallResult>
+    }
+    }
   lan?: {
     startServer(port?: number): Promise<LanServerStatus>
     stopServer(): Promise<boolean>
@@ -608,6 +652,8 @@ export interface NativeBridge {
   tools?: {
     captureScreen(): Promise<ScreenCaptureResult>
     openScreenshot?(): Promise<{ ok: boolean; error?: string }>
+    /** 同步当前截图快捷键给系统级热键助手；WebUI/非 Electron 无此方法 */
+    setScreenshotShortcut?(combo: string): Promise<{ ok: boolean; error?: string }>
     getScreenshotImage?(): Promise<string | null>
     getScreenshotSystemRects?(): Promise<Array<{ x: number; y: number; width: number; height: number }>>
     onScreenshotUpdate?(cb: (payload: { imageSrc: string; systemRects?: Array<{ x: number; y: number; width: number; height: number }> }) => void): () => void
@@ -619,6 +665,9 @@ export interface NativeBridge {
     getPinData?(id: string): Promise<any>
     closePin?(id: string): void
     copyPin?(id: string): Promise<ImageCopyResult>
+    /** 输入法（键盘布局 HKL）读回与切换：vim 普通模式切英文直通用，WebUI/非 win32 缺省 */
+    imeGetActive?(): Promise<number | null>
+    imeSetActive?(hkl: number): Promise<boolean>
     savePin?(id: string): Promise<ImageSaveResult>
     notifyPinReady?(id: string): void
     movePin?(id: string, dx: number, dy: number): void
@@ -632,12 +681,14 @@ export interface NativeBridge {
 
 declare global {
   interface Window {
+    unyraNative?: NativeBridge
     mojiNative?: NativeBridge
   }
 }
 
 /**
- * 拿桥。**这里是本文件唯一碰 window.mojiNative 的地方**（其余全是类型声明）：
+ * 拿桥。**这里是本文件唯一碰原生桥的地方**（其余全是类型声明）：
+ * 优先取 window.unyraNative（旧版兼容 window.mojiNative）。
  * 于是「浏览器里跑测试」这类少了桥的环境，只有在真的去调原生能力时才会拿到这句可操作的
  * 提示，import 一下这个模块不会抛。
  */
@@ -647,7 +698,8 @@ let webBridgeInstance: NativeBridge | null = null
 
 export const native = (): NativeBridge => {
   if (typeof window !== 'undefined') {
-    if (window.mojiNative) return window.mojiNative
+    const bridge = window.unyraNative ?? window.mojiNative
+    if (bridge) return bridge
     // 处于普通 Web 浏览器环境，自动初始化 Web 桥适配器
     webBridgeInstance ??= createWebNativeBridge()
     return webBridgeInstance
@@ -659,7 +711,7 @@ export const native = (): NativeBridge => {
 
 /** 是否运行在 Electron 原生客户端容器内 */
 export const isElectron = (): boolean =>
-  typeof window !== 'undefined' && !!window.mojiNative
+  typeof window !== 'undefined' && !!(window.unyraNative || window.mojiNative)
 
 /** 是否运行在普通浏览器 (WebUI) 模式中 */
 export const isWeb = (): boolean =>
@@ -672,3 +724,4 @@ export const isMac = (): boolean => {
   }
   return typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.userAgent)
 }
+

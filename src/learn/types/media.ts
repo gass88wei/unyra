@@ -12,12 +12,11 @@
  * state.json 走，都能复原；资源被删则页签显示「已删除」的占位。
  *
  * fields 是插件在 createFields 里声明的**每个视频各自的**数据（例如画质），
- * 解析时与插件全局配置合并进 host.settings（同键以这里为准）——插件不需要
- * 区分两份配置从哪来。
+ * 解析时作为 `unyra.fields` 交给来源的 resolve；插件自己的持久配置走 data.jsonl。
  */
 export interface VideoResource {
   id: string
-  /** 处理它的插件的声明 id（插件被删时视频仍列着，解析会报插件不存在） */
+  /** 处理它的插件目录 uuid（插件被删时视频仍列着，解析会报插件不存在） */
   pluginId: string
   /** 插件显示名的快照（列表里不依赖插件是否还装着） */
   pluginName?: string
@@ -41,12 +40,9 @@ export interface VideoResource {
    */
   progress?: { source?: string; positionMs: number; updatedAt: number }
   /**
-   * **被哪些视频节点引用着**（见 store.videoNodes 的 VideoNodeEntity）：绑定是双向的——
-   * 节点记 videoId，资源这边记引用它的节点 id。这一份是**镜像**（读盘归一时从
-   * videoNodes 重建），引用判定的唯一事实源仍是 store.videoNodes；写操作
-   * （bind / 解绑 / 删节点）两边同一次提交一起动。
+   * 绑定关系不再维护镜像：视频节点 `data.videoId` 是唯一事实源，
+   * 需要反查时用 `getBoundVideoNodes(store, videoId)` 现算。
    */
-  boundTo?: string[]
   /**
    * 视频总结（一个动作生成的内容总结 + 语义分段，见 learn/video/summarize）：
    * **按选集 source** 存（合集 / 分 P 每一项的字幕各不相同），一项一份。

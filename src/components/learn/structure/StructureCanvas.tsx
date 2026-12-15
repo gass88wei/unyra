@@ -35,7 +35,7 @@ export function getCanvasPerfStats(): Readonly<CanvasPerfStats> {
  * - **卡片就是节点**：deriveCanvas 从 store 派生 `{ cards, edges, heightOf }`，
  *   卡片 uuid 直接对上实体；连线全部派生（树边 / 归属 / 目标绑定），不存一条线；
  * - 画布自有状态只有**坐标与便条**（structure.json 的 positions 表）：拖动、注释
- *   走 onChange 写坐标表；建 / 删 / 连 / 改名走宿主的统一通道（NodeService），
+ *   走 onChange 写坐标表；建 / 删 / 连 / 改名走宿主的统一通道（V4 算子），
  *   与 agent 的 api.node 是同一条路——画布上不再有任何「只存在于图里」的状态；
  * - 删除卡片 = 删除实体（连坐规则在服务层），墓碑随之退役：没有派生补卡，
  *   「删了又冒出来」从根上不存在。
@@ -55,7 +55,8 @@ import { CanvasEdges } from './CanvasEdges'
 import { CanvasMenu } from './CanvasMenu'
 import { CanvasMinimap } from './CanvasMinimap'
 import type { ExamActions, NodeDocActions } from '../explorer/types'
-import { locateUuid, type GNodeKind } from '../../../learn/nodeKinds'
+import type { NodeKind } from '../../../learn/v4/types'
+import { findUpstreamDoc, getV4Graph } from '../../../learn/v4/selectors'
 import { useCanvasActions } from './canvasActions'
 import { useCanvasPointer } from './canvasPointer'
 import { useCanvasCamera } from './canvasCamera'
@@ -69,7 +70,49 @@ import {
 } from '../../../learn/structure'
 import { t } from '../../../i18n'
 import { GRID_PX, type ChannelResult, type MenuState } from './canvasTypes'
-export const TOUR_SEEN_KEY = 'moji:structure:tour-seen'
+export const TOUR_SEEN_KEY = 'unyra:structure:tour-seen'
+export const TOUR_SEEN_KEYS = ['unyra:structure:tour-seen', 'moji:structure:tour-seen']
+
+let hasSeenStructureTourSession = false
+
+export function isStructureTourSeen(): boolean {
+  if (hasSeenStructureTourSession) return true
+  if (typeof window !== 'undefined' && (window as unknown as { __UNYRA_TOUR_SEEN__?: boolean }).__UNYRA_TOUR_SEEN__) {
+    hasSeenStructureTourSession = true
+    return true
+  }
+  try {
+    for (const k of TOUR_SEEN_KEYS) {
+      if (typeof localStorage !== 'undefined' && localStorage.getItem(k)) {
+        hasSeenStructureTourSession = true
+        return true
+      }
+      if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem(k)) {
+        hasSeenStructureTourSession = true
+        return true
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return false
+}
+
+export function markStructureTourSeen(): void {
+  hasSeenStructureTourSession = true
+  if (typeof window !== 'undefined') {
+    ;(window as unknown as { __UNYRA_TOUR_SEEN__?: boolean }).__UNYRA_TOUR_SEEN__ = true
+  }
+  try {
+    for (const k of TOUR_SEEN_KEYS) {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(k, '1')
+      if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(k, '1')
+    }
+  } catch {
+    // ignore
+  }
+}
+
 import { StructureTour } from './StructureTour'
 import { getTourMockCanvas, getTourCamera } from './tourMockData'
 import {
@@ -95,20 +138,20 @@ export interface StructureCanvasProps {
   exams: ExamActions
   /** 节点落地（统一通道）：under 给了 = 创建即绑；null + at = 独立实体落在空白处 */
   onCreateNode?: (
-    kind: GNodeKind,
+    kind: NodeKind,
     under: string | null,
     at?: { x: number; y: number },
     extra?: Record<string, unknown>,
   ) => { uuid: string; title?: string } | { error: string }
   onBindFile?: (nodeUuid: string, patch: { fileKind?: FileNodeKind; url?: string; title?: string; titleCustomized?: boolean }) => ChannelResult
+  /** 待绑定的网页卡：把卡面输入框的地址写进节点（只写一次，之后锁死） */
+  onBindWebUrl?: (nodeUuid: string, raw: string) => ChannelResult
   /** 删除节点（统一通道：删谁只删谁） */
   onDeleteNode?: (uuid: string) => ChannelResult
   /** 连线（双边协商在服务层：大纲↔文档挂层、文档↔挂件绑定） */
   onConnect?: (fromUuid: string, toUuid: string, portKey?: string) => ChannelResult
   /** 断开一条连线（= 解绑 / 拆边；两端实体都不动） */
   onDisconnect?: (fromUuid: string, toUuid: string) => ChannelResult
-  /** 右键「设为入口」：把一份没有上级的文档立为本图的入口（目标的根；全图有且只有一个） */
-  onSetEntry?: (docUuid: string) => ChannelResult
   /** 点大纲目标项：挂一份带标题的空文档（统一通道建实体），返回新文档 uuid */
   onCreateChildDoc?: (ownerNodeId: string, title: string, portKey?: string) => string | null
   /** 改笔记名（宿主走笔记节点的 editContent，页签跟着改） */
@@ -130,20 +173,33 @@ export interface StructureCanvasProps {
   onGenerateDoc?: (nodeUuid: string, hint?: string) => void
   /** 文档卡右键菜单的「生成前置知识大纲」 */
   onGenerateOutline?: (docUuid: string) => void
+  /** 大纲卡右键菜单的「生成大纲导读」：为**大纲本体**写讲解（guide），导读页签当场打开 */
+  onGenerateOutlineGuide?: (outlineUuid: string) => void
+  /** 大纲卡右键菜单的「大纲导读」：打开已有的导读页签 */
+  onOpenOutlineGuide?: (outlineUuid: string) => void
+  /** 笔记卡右键菜单的「生成总结」：内部一次性补全（≤200 字），落在笔记卡上 */
+  onGenerateNoteSummary?: (noteId: string) => void
   /** 视频卡点「生成总览」：交给 AI 根据选集生成总览文档并挂在视频节点子级 */
-  onGenerateVideoDoc?: (videoNodeUuid: string) => void
   /** 项目卡设置 / 修改路径（统一通道：走节点对象的 editContent，与 agent 同一条路）；拼法由路径推断 */
   onSetProjectPath?: (nodeUuid: string, path: string) => ChannelResult | Promise<ChannelResult>
   /** 点项目卡目录树里的一个文件：本地文件页签打开（磁盘绝对路径） */
   onOpenProjectFile?: (absPath: string) => void
   /** 打开文件节点（本地文件页签或网页页签） */
   onOpenFileNode?: (nodeUuid: string) => void
+  /** 打开互动课堂页签 */
+  onOpenClassroom?: (classroomId: string) => void
+  /** 生成互动课堂 */
+  onGenerateClassroom?: (classroomId: string) => void
+  /** 用户按到一张卡：清掉这张卡的新节点标记 */
+  onMarkNodeSeen?: (nodeUuid: string) => void
   onToast?: (msg: string) => void
   /** 外部指定的聚焦目标（chip 路由）：把镜头挪到 uuid 对得上的那张卡 */
   focusTarget?: { nodeId: string; nonce: number } | null
   onFocusHandled?: () => void
   /** 切换视图模式回调 */
   onToggleViewMode?: () => void
+  /** 右键教学文档：以该节点为根打开二级大纲树 */
+  onOpenDocOutlineTree?: (nodeUuid: string) => void
 }
 
 
@@ -158,7 +214,6 @@ export const StructureCanvas = memo(function StructureCanvas({
   onDeleteNode,
   onConnect,
   onDisconnect,
-  onSetEntry,
   onCreateChildDoc,
   onRenameNote,
   onAddOutlineEntry,
@@ -170,15 +225,21 @@ export const StructureCanvas = memo(function StructureCanvas({
   onUpdateVideoNode,
   onGenerateDoc,
   onGenerateOutline,
-  onGenerateVideoDoc,
+  onGenerateOutlineGuide,
+  onOpenOutlineGuide,
+  onGenerateNoteSummary,
   onSetProjectPath,
   onOpenProjectFile,
   onOpenFileNode,
+  onOpenClassroom,
+  onGenerateClassroom,
+  onMarkNodeSeen,
   onBindFile,
+  onBindWebUrl,
   onToast,
   focusTarget,
   onFocusHandled,
-  onToggleViewMode,
+  onOpenDocOutlineTree,
 }: StructureCanvasProps) {
   /**
    * 图是**算出来的**（deriveCanvas）：卡片就是节点、连线全部派生、
@@ -203,7 +264,7 @@ export const StructureCanvas = memo(function StructureCanvas({
    * 展开状态是组件运行时状态（projExpanded），派生层不知道它。
    */
   const height = useCallback(
-    (c: { uuid: string; kind: GNodeKind }) => {
+    (c: { uuid: string; kind: NodeKind }) => {
       const projPath = (c as CardView).project?.path ?? cards.find((it) => it.uuid === c.uuid)?.project?.path
       if (c.kind === 'project' && projPath) {
         const rows = projTreeRows(c.uuid)
@@ -340,7 +401,7 @@ export const StructureCanvas = memo(function StructureCanvas({
     [cards, dotY],
   )
   /** 连线画法：默认直线（见 learn/structure 的 EDGE_STYLES） */
-  const edgeStyle: EdgeStyle = saved?.edgeStyle ?? 'straight'
+  const edgeStyle: EdgeStyle = saved?.edgeStyle ?? 'curved'
 
   /** 拖动中的那一张（整组拖时是整组）用 draft 的位置：连线跟着动，而不是松手才跳过去 */
   const displayCards = useMemo(() => {
@@ -366,8 +427,7 @@ export const StructureCanvas = memo(function StructureCanvas({
     const map = new Map<string, string | null>()
     for (const c of displayCards) {
       if (c.kind === 'exam' || c.kind === 'superdoc') {
-        const loc = locateUuid(store, c.uuid)
-        map.set(c.uuid, loc?.kind === 'exam' || loc?.kind === 'superdoc' ? loc.docId : null)
+        map.set(c.uuid, findUpstreamDoc(store, c.uuid)?.id ?? null)
       }
     }
     return map
@@ -460,7 +520,9 @@ export const StructureCanvas = memo(function StructureCanvas({
     onUpdateVideoNode,
     onOpenVideo,
     onOpenVideoNode,
+    onOpenOutlineGuide,
     onOpenFileNode,
+    onOpenClassroom,
     docs,
     exams,
     cards,
@@ -526,7 +588,6 @@ export const StructureCanvas = memo(function StructureCanvas({
     focusCard,
     toWorld,
     isOverTrash,
-    undo,
     report,
     removeNode,
     onSlotClick,
@@ -544,11 +605,7 @@ export const StructureCanvas = memo(function StructureCanvas({
   const autoTourCheckedRef = useRef(false)
 
   const handleOpenTour = useCallback(() => {
-    try {
-      localStorage.setItem(TOUR_SEEN_KEY, '1')
-    } catch {
-      // ignore
-    }
+    markStructureTourSeen()
     savedCameraRef.current = camera
     const tourCam = getTourCamera(view.width, view.height)
     setCameraSync(tourCam)
@@ -559,11 +616,7 @@ export const StructureCanvas = memo(function StructureCanvas({
   }, [camera, view.width, view.height, setCameraSync, setHoverId])
 
   const handleCloseTour = useCallback(() => {
-    try {
-      localStorage.setItem(TOUR_SEEN_KEY, '1')
-    } catch {
-      // ignore
-    }
+    markStructureTourSeen()
     setTourOpen(false)
     if (savedCameraRef.current) {
       setCameraSync(savedCameraRef.current)
@@ -576,15 +629,15 @@ export const StructureCanvas = memo(function StructureCanvas({
     if (autoTourCheckedRef.current) return
     if (view.width <= 0 || view.height <= 0) return
     autoTourCheckedRef.current = true
-    try {
-      const seen = localStorage.getItem(TOUR_SEEN_KEY)
-      if (!seen) {
-        handleOpenTour()
-      }
-    } catch {
-      // ignore
+
+    // 门禁检查：已标记看过、或已有卡片/已有节点（非全新白板用户），直接视为已看过并阻断自动弹出
+    if (isStructureTourSeen() || realCanvas.cards.length > 0 || getV4Graph(store).nodes && Object.keys(getV4Graph(store).nodes).length > 0) {
+      markStructureTourSeen()
+      return
     }
-  }, [view.width, view.height, handleOpenTour])
+
+    handleOpenTour()
+  }, [view.width, view.height, handleOpenTour, realCanvas.cards.length, store])
 
   /* ---------- 渲染 ---------- */
 
@@ -647,7 +700,7 @@ export const StructureCanvas = memo(function StructureCanvas({
       onKeyDown={onKeyDown}
       onDragOver={onCanvasDragOver}
       onDrop={onCanvasDrop}
-      className="relative h-full w-full select-none overflow-hidden bg-paper outline-none dark:bg-card/30"
+      className="topo-canvas relative h-full w-full select-none overflow-hidden outline-none"
       style={{
         cursor: hoverDot ? 'pointer' : spaceDown ? 'grab' : undefined,
         /*
@@ -660,6 +713,12 @@ export const StructureCanvas = memo(function StructureCanvas({
         backgroundPosition: `${camera.x}px ${camera.y}px`,
       }}
     >
+      {/*
+        底纹：一圈极淡的暗角 + 两团跟着主题走的色晕（印章色 / 注解蓝）。
+        不随相机动——它是「纸」，点阵才是「坐标」。pointer-events-none，不挡任何手势。
+      */}
+      <div className="topo-vignette" />
+
       {/*
         画布平面：纯 2D（只有平移与缩放，没有倾斜、没有 z 轴）。
         拖动时整层抬到垃圾桶之上，这样拖到删除区附近也看得见手里的节点。
@@ -735,15 +794,18 @@ export const StructureCanvas = memo(function StructureCanvas({
           toggleProjDir={toggleProjDir}
           onOpenProjectFile={onOpenProjectFile}
           onUpdateVideoNode={onUpdateVideoNode}
-          onGenerateVideoDoc={onGenerateVideoDoc}
+          onGenerateClassroom={onGenerateClassroom}
+          onOpenFileNode={onOpenFileNode}
           onBindFile={onBindFile}
+          onBindWebUrl={onBindWebUrl}
+          onMarkNodeSeen={onMarkNodeSeen}
           onToast={onToast}
         />
 
         {/* 拉选框：跟手的世界坐标矩形（松手把相交的卡都选上） */}
         {marquee && (
           <div
-            className="pointer-events-none absolute border border-seal bg-seal/10"
+            className="topo-marquee"
             style={{ left: marquee.x, top: marquee.y, width: marquee.width, height: marquee.height }}
           />
         )}
@@ -787,7 +849,6 @@ export const StructureCanvas = memo(function StructureCanvas({
         undo={undo}
         fit={fit}
         autoArrange={autoArrange}
-        onToggleViewMode={onToggleViewMode}
         onOpenTour={handleOpenTour}
       />
 
@@ -795,15 +856,12 @@ export const StructureCanvas = memo(function StructureCanvas({
       {/* 新手教学：全屏遮罩挖洞、逐步指路，随时可退（见 StructureTour） */}
       {tourOpen && <StructureTour onClose={handleCloseTour} />}
 
-      {/* 节点右键菜单 / 视频卡的下拉（WheelStop：浮层虽是 fixed 定位，DOM 还长在画布
-          容器里——长列表滚动时不拦住滚轮，相机就跟着乱跑） */}
+      {/* 节点右键菜单 / 视频卡的下拉（WheelStop：菜单长在画布容器里、用容器内部坐标
+          absolute 摆放——坐标换算见 canvasCoords；滚轮拦在菜单上，免得相机跟着乱跑） */}
       {menu && menuCard && (
         <CanvasMenu
           menu={menu}
           menuCard={menuCard}
-          store={store}
-          goalId={goalId}
-          edges={edges}
           menuText={menuText}
           setMenuText={setMenuText}
           menuTitleText={menuTitleText}
@@ -812,12 +870,14 @@ export const StructureCanvas = memo(function StructureCanvas({
           setMenuFileKind={setMenuFileKind}
           setMenu={setMenu}
           removeNode={removeNode}
-          onSetEntry={onSetEntry}
           report={report}
           onGenerateOutline={onGenerateOutline}
+          onGenerateOutlineGuide={onGenerateOutlineGuide}
+          onOpenOutlineGuide={onOpenOutlineGuide}
+          onGenerateNoteSummary={onGenerateNoteSummary}
+          onOpenDocOutlineTree={onOpenDocOutlineTree}
           onOpenVideoNode={onOpenVideoNode}
           onOpenVideo={onOpenVideo}
-          onGenerateVideoDoc={onGenerateVideoDoc}
           onOpenFileNode={onOpenFileNode}
           onBindFile={onBindFile}
           onSetProjectPath={onSetProjectPath}
@@ -831,9 +891,19 @@ export const StructureCanvas = memo(function StructureCanvas({
       {/* 空画布提示 */}
       {!cards.length && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-          <div className="rounded-xl border border-dashed border-line bg-card/70 px-5 py-4 text-center text-[12px] text-ink-soft">
-            {t('这张画布还是空的')}
-            <div className="mt-1 text-[11px] text-ink-faint">{t('从左侧拖一个挂件到文档卡上；子文档点大纲的目标项挂上')}</div>
+          <div className="topo-empty">
+            <div className="topo-empty-ring">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <circle cx="6" cy="6" r="2.4" />
+                <circle cx="18" cy="12" r="2.4" />
+                <circle cx="6" cy="18" r="2.4" />
+                <path d="M8.4 6.6c3.6.6 5.4 2 6.8 4.2M8.4 17.4c3.6-.6 5.4-2 6.8-4.2" />
+              </svg>
+            </div>
+            <div className="text-[12.5px] font-medium text-ink">{t('这张画布还是空的')}</div>
+            <div className="max-w-[280px] text-[11px] leading-relaxed text-ink-faint">
+              {t('从顶部拖一个节点到画布上；子文档点大纲的目标项挂上')}
+            </div>
           </div>
         </div>
       )}

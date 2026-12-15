@@ -1,7 +1,6 @@
 /**
  * 这个文件负责什么：正文那一块——滚动容器、正文本身（MarkdownView 渲染出来的 HTML）、
- * 正文还没来 / 笔记还空着时的两种占位，以及右上角悬浮组下方那条字数统计
- * （见 DocFloat 的 DocStatChip）。
+ * 正文还没来 / 笔记还空着时的两种占位。
  *
  * 它不碰任何状态：字号系数、正文 HTML、注解都从上层传进来（见 NodeNote）。
  * 选词菜单是浮在正文上的，但定位与开合都不在这里——它以 overlay 挂在正文区的
@@ -14,12 +13,13 @@ import MarkdownView from '../../MarkdownView'
 import { TyporaLiveEditor } from './TyporaLiveEditor'
 import WaveBars from '../../WaveBars'
 import type { Annotation, DocKind, DocNotepadItem } from '../../../learn/types'
+import { annotationAnchorKey, annotationAnchorOf, annotationDomKey } from '../../../learn/annotationModel'
 import { DocNotepadLayer, type NotepadPatch } from './DocNotepad'
 import type { AnnotationActions } from '../../../lib/annotation'
+import { serializeStyle } from '../../../lib/annotationStyle'
 import type { LocalImageResolver } from '../../../lib/docImages'
 import { copySelectionAsMarkdown } from '../../../lib/copySource'
 import { fadeMask, useScrollEdges } from '../../../lib/scrollFade'
-import { DocStatChip } from '../DocFloat'
 import ZenResizeHandles from '../workspace/ZenResizeHandles'
 import { t } from '../../../i18n'
 
@@ -52,8 +52,6 @@ interface Props {
   annotationActions: AnnotationActions
   /** 就地图片解析器（见 lib/docImages）：文档目录旁的相对路径图片据此显示；上层按文档注入 */
   resolveLocalImage?: LocalImageResolver
-  /** 正文字数（去掉空白）：右上角那条统计用（见 DocStatChip） */
-  wordCount: number
   /** 浮在正文这一层上的东西（选词菜单）：位置与开合由上层管，这里只负责插回原位 */
   overlay?: ReactNode
   onEditContent?: (next: string) => void
@@ -82,7 +80,15 @@ function sameAnnotations(a?: Annotation[], b?: Annotation[]): boolean {
   for (let i = 0; i < a.length; i++) {
     const x = a[i]
     const y = b[i]
-    if (x.term !== y.term || x.body !== y.body || x.kind !== y.kind || x.occurrence !== y.occurrence) {
+    if (
+      annotationDomKey(x) !== annotationDomKey(y) ||
+      annotationAnchorKey(annotationAnchorOf(x)) !== annotationAnchorKey(annotationAnchorOf(y)) ||
+      x.term !== y.term ||
+      x.body !== y.body ||
+      x.kind !== y.kind ||
+      serializeStyle(x.style) !== serializeStyle(y.style) ||
+      (x.thread?.length ?? 0) !== (y.thread?.length ?? 0)
+    ) {
       return false
     }
   }
@@ -99,7 +105,6 @@ function areDocBodyPropsEqual(prev: Props, next: Props): boolean {
   if (prev.onManualWrite !== next.onManualWrite) return false
   if (prev.kind !== next.kind) return false
   if (prev.nodeId !== next.nodeId) return false
-  if (prev.wordCount !== next.wordCount) return false
   if (prev.overlay !== next.overlay) return false
   if (prev.resolveLocalImage !== next.resolveLocalImage) return false
   if (prev.scrollRef !== next.scrollRef || prev.bodyRef !== next.bodyRef) return false
@@ -125,7 +130,6 @@ export const DocBody = memo(function DocBody({
   knownConceptKeys,
   annotationActions,
   resolveLocalImage,
-  wordCount,
   overlay,
   onEditContent,
   notepads,
@@ -140,11 +144,6 @@ export const DocBody = memo(function DocBody({
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
-      {/* 字数统计：排在右上角悬浮组的正下方（见 DocFloat 的 DocStatChip） */}
-      <DocStatChip>
-        <span className="tabular-nums">{t('{0} 字', wordCount)}</span>
-      </DocStatChip>
-
       {/*
         两端渐隐的 mask 挂在这一层，不是滚动容器本身：两者落在同一层时，滚动合成层
         与遮罩层套在一起，边缘有抖出一像素缝的先例；分开挂就没有这层顾虑。
@@ -153,9 +152,9 @@ export const DocBody = memo(function DocBody({
         滚出去的内容淡进「本来就在它背后的那一层」，与底色无关。
       */}
       <div className="flex min-h-0 flex-1 flex-col" style={{ maskImage: mask, WebkitMaskImage: mask }}>
-        <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
+        <div ref={scrollRef} className="doc-reader-scroll min-h-0 flex-1 overflow-y-auto overflow-x-auto">
           {/* 左侧留白给得多一点：标题定位栏就在旁边，正文（以及跳转高亮的底色）不贴过去 */}
-          <div className="doc-measure relative flex min-h-full flex-col pt-2.5 pl-[32px] pr-[22px]">
+          <div className="doc-measure doc-reader relative flex min-h-full flex-col pt-2.5 pl-[32px] pr-[22px]">
             <ZenResizeHandles />
             {/* 教学文档尚未生成或正在生成时的美观静态占位 */}
             {kind === 'teaching' && !content.trim() && (
@@ -192,6 +191,7 @@ export const DocBody = memo(function DocBody({
                   html={html}
                   nodeId={nodeId}
                   annotations={annotations}
+                  annotationSource={content}
                   knownConceptKeys={knownConceptKeys}
                   annotationActions={annotationActions}
                   resolveLocalImage={resolveLocalImage}

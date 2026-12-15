@@ -25,13 +25,16 @@ import {
   baseProcessStop,
   baseProcessWait,
   cleanupAllProcesses,
+  onProcessOutput,
+  onProcessExit,
 } from './process'
-import { syncAllowedDirs } from './permissions'
 import { projectFsRun } from './projectFiles'
+import { mcpCall } from './mcp'
 import type {
   BaseProcessCreateOpts,
   BaseProcessRunOpts,
   BaseProcessWaitOpts,
+  McpCallRequest,
 } from '../../shared/ipc'
 
 function broadcastFileChanged(filePath: string, action: 'write' | 'edit' | 'delete', content?: string) {
@@ -43,11 +46,6 @@ function broadcastFileChanged(filePath: string, action: 'write' | 'edit' | 'dele
 }
 
 export function registerBaseIpc(): void {
-  // 权限白名单同步
-  ipcMain.handle('base:permissions:sync', (_e, dirs: unknown) => {
-    syncAllowedDirs(Array.isArray(dirs) ? dirs.map(String) : [])
-    return { ok: true }
-  })
 
   // base.files.* 通道
   ipcMain.handle('base:files:read', (_e, p: unknown, opts: unknown) =>
@@ -67,8 +65,8 @@ export function registerBaseIpc(): void {
     }
     return res
   })
-  ipcMain.handle('base:files:list', (_e, p: unknown) => baseFileList(p))
-  ipcMain.handle('base:files:stat', (_e, p: unknown) => baseFileStat(p))
+  ipcMain.handle('base:files:list', (_e, p: unknown, opts?: unknown) => baseFileList(p, opts as { trusted?: boolean }))
+  ipcMain.handle('base:files:stat', (_e, p: unknown, opts?: unknown) => baseFileStat(p, opts as { trusted?: boolean }))
   ipcMain.handle('base:files:mkdir', (_e, p: unknown) => baseFileMkdir(p))
   ipcMain.handle('base:files:copy', (_e, from: unknown, to: unknown, opts: unknown) =>
     baseFileCopy(from, to, opts as { overwrite?: boolean }),
@@ -83,6 +81,22 @@ export function registerBaseIpc(): void {
   })
 
   // base.process.* 通道
+  onProcessOutput((processId, text, stream) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send('base:process:data', { process_id: processId, text, stream })
+      }
+    }
+  })
+
+  onProcessExit((processId, exitCode, signal) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send('base:process:exit', { process_id: processId, exitCode, signal })
+      }
+    }
+  })
+
   ipcMain.handle('base:process:create', (_e, opts: unknown) =>
     baseProcessCreate(opts as BaseProcessCreateOpts),
   )
@@ -103,6 +117,10 @@ export function registerBaseIpc(): void {
     baseProcessRun(opts as BaseProcessRunOpts),
   )
   ipcMain.handle('base:process:delete', (_e, id: unknown) => baseProcessDelete(String(id ?? '')))
+
+  // MCP 客户端通道（stdio 子进程 / Streamable HTTP）：
+  // 渲染进程只递 config + 方法与参数，连接复用与 JSON-RPC 都在主进程里发生
+  ipcMain.handle('base:mcp:call', (_e, req: unknown) => mcpCall(req as McpCallRequest))
 
   // 项目节点路径的文件操作（声明即授权，见 electron/base/projectFiles 与 learn/projects）
   ipcMain.handle('project:fs', (_e, req: unknown) => projectFsRun(req))

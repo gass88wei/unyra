@@ -1,5 +1,8 @@
-import { memo } from 'react'
-import type { LearnStore, LearnTab } from '../../../learn/types'
+import { memo, useState, useEffect } from 'react'
+import type { Annotation, LearnStore, LearnTab, TabRef } from '../../../learn/types'
+import type { FileOcrCache } from '../../../learn/v4/model'
+import type { NodeRecord } from '../../../learn/v4/types'
+import { newDraftKey } from '../../../learn/tabs'
 import { viewOf } from '../../../learn/tabs'
 import { wsRelOfTab } from '../../../learn/workspace'
 import { userAbsPath } from '../../../lib/storage'
@@ -25,11 +28,21 @@ export interface FileTabLayerProps {
     groupId: string,
     tabId: string,
     target: 'self' | 'others' | 'right' | 'all',
-    opts?: { confirm?: boolean },
+    opts?: { confirm?: boolean; skipDirty?: boolean },
   ) => void
+  openTab?: (ref: TabRef) => void
   setTabView: (tabId: string, view: 'source' | 'preview') => void
   getOutlineSlot: (tabId: string) => { current: OutlineHandle | null }
   onToast: (msg: string) => void
+  /** PDF 右键「创建节点」：复制入 files/、建卡、换页签；返回节点给标记闸门续写 */
+  onPdfCreateNode: (
+    path: string,
+    title: string,
+    seed?: { annotations: Annotation[]; ocrCache?: FileOcrCache },
+    ctx?: { tabId?: string; groupId?: string },
+  ) => Promise<{ nodeId: string } | null> | void
+  /** 文件节点数据回写（PDF 标注 / OCR 缓存） */
+  onPatchFileNode?: (nodeId: string, patch: { annotations?: Annotation[]; ocrCache?: FileOcrCache }) => void
 }
 
 /**
@@ -51,14 +64,30 @@ export const FileTabLayer = memo(function FileTabLayer({
   localTicks,
   stageLocalDraft,
   closeTab,
+  openTab,
   setTabView,
   getOutlineSlot,
   onToast,
+  onPdfCreateNode,
+  onPatchFileNode,
 }: FileTabLayerProps) {
+  // 冷页签虚拟化：只挂载当前激活与最近激活的至多 5 个文件文档，其余冷休眠避免海量磁盘读取与 DOM 膨胀
+  const [mountedIds, setMountedIds] = useState<string[]>(() => (activeTabId ? [activeTabId] : []))
+
+  useEffect(() => {
+    if (!activeTabId) return
+    setMountedIds((prev) => {
+      const filtered = prev.filter((id) => id !== activeTabId && tabs.some((t) => t.id === id))
+      return [activeTabId, ...filtered].slice(0, 5)
+    })
+  }, [activeTabId, tabs])
+
   return (
     <>
       {tabs.map((tab) => {
         const isActive = tab.id === activeTabId
+        const isMounted = isActive || mountedIds.includes(tab.id)
+        if (!isMounted) return null
 
         let absPath: string | null = null
         if (tab.ref.kind === 'local') {
@@ -84,10 +113,16 @@ export const FileTabLayer = memo(function FileTabLayer({
         const draft = draftOf(store.drafts, tab.id)
         const currentView = viewOf(tab, false)
         const tick = localTicks[validPath] ?? 0
+        // 这枚页签背后的文件节点：标注 / OCR 缓存都从节点读、往节点写
+        const fileNode =
+          tab.ref.kind === 'local' && tab.ref.fileNodeId
+            ? ((store.nodes[tab.ref.fileNodeId] as NodeRecord<'file'> | undefined) ?? undefined)
+            : undefined
+        const nodeId = fileNode?.id
 
         return (
           <div
-            key={tab.id + '#' + tick}
+            key={tab.id}
             data-file-pane={tab.id}
             className={isActive ? 'print-flat relative flex min-h-0 flex-1 flex-col' : 'hidden'}
             {...(!isActive ? { hidden: true } : {})}
@@ -99,6 +134,7 @@ export const FileTabLayer = memo(function FileTabLayer({
               editorScale={editorScale}
               draft={draft}
               savedText={localSaved?.path === validPath ? localSaved.text : undefined}
+              tick={tick}
               onDraft={(text) => stageLocalDraft(tab.id, text)}
               saving={docSaving}
               saveError={docSaveError}
@@ -109,7 +145,19 @@ export const FileTabLayer = memo(function FileTabLayer({
                 requestSourceReveal(localRevealKey(validPath), loc.start, loc.end)
                 setTabView(tab.id, 'source')
               }}
+              onCloseTab={(force) => closeTab(groupId, tab.id, 'self', { confirm: !force })}
+              onCloseOtherTabs={(force, opts) => closeTab(groupId, tab.id, 'others', { confirm: !force, skipDirty: opts?.skipDirty })}
+              onNewTab={() => openTab?.({ kind: 'draft', key: newDraftKey() })}
               onToast={onToast}
+              onPdfCreateNode={(p, title, seed) =>
+                onPdfCreateNode(p, title, seed, { tabId: tab.id, groupId })
+              }
+              fileNodeId={nodeId}
+              nodeAnnotations={fileNode?.kind === 'file' ? fileNode.data.annotations : undefined}
+              nodeOcrCache={fileNode?.kind === 'file' ? fileNode.data.ocrCache : undefined}
+              onPdfUpdateNode={
+                nodeId && onPatchFileNode ? (patch) => onPatchFileNode(nodeId, patch) : undefined
+              }
             />
           </div>
         )

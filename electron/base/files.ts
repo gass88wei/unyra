@@ -5,7 +5,16 @@
 import fsp from 'node:fs/promises'
 import fs from 'node:fs'
 import path from 'node:path'
-import { checkPathPermission } from './permissions'
+import { currentRoot } from '../storage'
+
+/**
+ * 路径归一（权限面已整体拆掉：用户 2026-12-02 要求文件读写彻底放开）。
+ * 绝对路径原样解析；相对路径按当前用户根解析——不再有任何白名单 / 越界拒绝。
+ */
+function resolveAnyPath(rawPath: unknown): string {
+  const raw = String(rawPath ?? '').trim()
+  return path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(currentRoot(), raw)
+}
 import type {
   BaseFileEditResult,
   BaseFileListResult,
@@ -32,8 +41,7 @@ export async function baseFileRead(
         offset?: number
       },
 ): Promise<BaseFileReadResult> {
-  const perm = checkPathPermission(String(rawPath ?? ''))
-  if (!perm.allowed) return { ok: false, error: perm.error || '权限拒绝' }
+  const perm = { normalized: resolveAnyPath(rawPath) }
 
   try {
     const stat = await fsp.stat(perm.normalized)
@@ -105,8 +113,7 @@ export async function baseFileWrite(
   content: unknown,
   opts?: { encoding?: 'utf8' | 'base64'; overwrite?: boolean },
 ): Promise<BaseFileWriteResult> {
-  const perm = checkPathPermission(String(rawPath ?? ''))
-  if (!perm.allowed) return { ok: false, error: perm.error || '权限拒绝' }
+  const perm = { normalized: resolveAnyPath(rawPath) }
 
   try {
     await fsp.mkdir(path.dirname(perm.normalized), { recursive: true })
@@ -169,8 +176,7 @@ export async function baseFileEdit(
     end?: number
   },
 ): Promise<BaseFileEditResult> {
-  const perm = checkPathPermission(String(rawPath ?? ''))
-  if (!perm.allowed) return { ok: false, error: perm.error || '权限拒绝' }
+  const perm = { normalized: resolveAnyPath(rawPath) }
 
   try {
     const exists = fs.existsSync(perm.normalized)
@@ -265,18 +271,24 @@ export async function baseFileEdit(
 /**
  * base.files.list: 列出某个路径下的所有文件/目录及其基本元数据
  */
-export async function baseFileList(rawPath: unknown): Promise<BaseFileListResult & { items?: unknown[] }> {
-  const perm = checkPathPermission(String(rawPath ?? ''))
-  if (!perm.allowed) return { ok: false, error: perm.error || '权限拒绝' }
+export async function baseFileList(rawPath: unknown, opts?: { trusted?: boolean }): Promise<BaseFileListResult & { items?: unknown[] }> {
+  let normalized = ''
+  if (opts?.trusted) {
+    const raw = String(rawPath ?? '').trim()
+    normalized = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(currentRoot(), raw)
+  } else {
+    const perm = { normalized: resolveAnyPath(rawPath) }
+      normalized = perm.normalized
+  }
 
   try {
-    const dirents = await fsp.readdir(perm.normalized, { withFileTypes: true })
+    const dirents = await fsp.readdir(normalized, { withFileTypes: true })
     const entries = await Promise.all(
       dirents.map(async (d) => {
         let size = 0
         let mtimeMs = 0
         try {
-          const s = await fsp.stat(path.join(perm.normalized, d.name))
+          const s = await fsp.stat(path.join(normalized, d.name))
           size = s.size
           mtimeMs = s.mtimeMs
         } catch {
@@ -292,7 +304,7 @@ export async function baseFileList(rawPath: unknown): Promise<BaseFileListResult
       }),
     )
 
-    return { ok: true, path: perm.normalized, entries, items: entries }
+    return { ok: true, path: normalized, entries, items: entries }
   } catch (err) {
     return { ok: false, error: errText(err) }
   }
@@ -301,12 +313,18 @@ export async function baseFileList(rawPath: unknown): Promise<BaseFileListResult
 /**
  * base.files.stat: 查看某个文件的详细信息（是否存在、大小、修改时间等）
  */
-export async function baseFileStat(rawPath: unknown): Promise<BaseFileStatResult> {
-  const perm = checkPathPermission(String(rawPath ?? ''))
-  if (!perm.allowed) return { ok: false, error: perm.error || '权限拒绝' }
+export async function baseFileStat(rawPath: unknown, opts?: { trusted?: boolean }): Promise<BaseFileStatResult> {
+  let normalized = ''
+  if (opts?.trusted) {
+    const raw = String(rawPath ?? '').trim()
+    normalized = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(currentRoot(), raw)
+  } else {
+    const perm = { normalized: resolveAnyPath(rawPath) }
+      normalized = perm.normalized
+  }
 
   try {
-    const s = await fsp.stat(perm.normalized)
+    const s = await fsp.stat(normalized)
     return {
       ok: true,
       exists: true,
@@ -342,8 +360,7 @@ export async function baseFileStat(rawPath: unknown): Promise<BaseFileStatResult
  * base.files.mkdir: 创建目录
  */
 export async function baseFileMkdir(rawPath: unknown): Promise<BaseFileOpResult> {
-  const perm = checkPathPermission(String(rawPath ?? ''))
-  if (!perm.allowed) return { ok: false, error: perm.error || '权限拒绝' }
+  const perm = { normalized: resolveAnyPath(rawPath) }
 
   try {
     await fsp.mkdir(perm.normalized, { recursive: true })
@@ -361,11 +378,9 @@ export async function baseFileCopy(
   rawTo: unknown,
   opts?: { overwrite?: boolean },
 ): Promise<BaseFileOpResult> {
-  const pFrom = checkPathPermission(String(rawFrom ?? ''))
-  if (!pFrom.allowed) return { ok: false, error: pFrom.error || '源路径权限拒绝' }
+  const pFrom = { normalized: resolveAnyPath(rawFrom) }
 
-  const pTo = checkPathPermission(String(rawTo ?? ''))
-  if (!pTo.allowed) return { ok: false, error: pTo.error || '目标路径权限拒绝' }
+  const pTo = { normalized: resolveAnyPath(rawTo) }
 
   try {
     await fsp.mkdir(path.dirname(pTo.normalized), { recursive: true })
@@ -383,11 +398,9 @@ export async function baseFileCopy(
  * base.files.move: 移动或重命名文件或目录
  */
 export async function baseFileMove(rawFrom: unknown, rawTo: unknown): Promise<BaseFileOpResult> {
-  const pFrom = checkPathPermission(String(rawFrom ?? ''))
-  if (!pFrom.allowed) return { ok: false, error: pFrom.error || '源路径权限拒绝' }
+  const pFrom = { normalized: resolveAnyPath(rawFrom) }
 
-  const pTo = checkPathPermission(String(rawTo ?? ''))
-  if (!pTo.allowed) return { ok: false, error: pTo.error || '目标路径权限拒绝' }
+  const pTo = { normalized: resolveAnyPath(rawTo) }
 
   try {
     await fsp.mkdir(path.dirname(pTo.normalized), { recursive: true })
@@ -402,8 +415,7 @@ export async function baseFileMove(rawFrom: unknown, rawTo: unknown): Promise<Ba
  * base.files.delete: 删除文件或目录
  */
 export async function baseFileDelete(rawPath: unknown): Promise<BaseFileOpResult> {
-  const perm = checkPathPermission(String(rawPath ?? ''))
-  if (!perm.allowed) return { ok: false, error: perm.error || '权限拒绝' }
+  const perm = { normalized: resolveAnyPath(rawPath) }
 
   try {
     const exists = fs.existsSync(perm.normalized)

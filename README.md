@@ -8,7 +8,7 @@
   *从一个想弄懂的目标出发，把知识逐层拆成可探索的拓扑节点，让超级导师在讲义上为你动笔。*
 
   <p align="center">
-    <a href="https://github.com/gass88wei/unyra/releases"><img src="https://img.shields.io/badge/Release-v0.7.10-crimson?style=flat-square&logo=github" alt="Release"></a>
+    <a href="https://github.com/gass88wei/unyra/releases"><img src="https://img.shields.io/badge/Release-v0.9.0-crimson?style=flat-square&logo=github" alt="Release"></a>
     <a href="https://github.com/gass88wei/unyra/releases"><img src="https://img.shields.io/badge/Platform-Linux%20%2F%20Windows-FCC624?style=flat-square&logo=linux" alt="Platform"></a>
     <a href="https://www.electronjs.org/"><img src="https://img.shields.io/badge/Electron-44-47848F?style=flat-square&logo=electron" alt="Electron"></a>
     <a href="https://react.dev/"><img src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react" alt="React"></a>
@@ -196,7 +196,7 @@
 ## 🚀 快速开始
 
 ### 1. 下载安装包
-请前往 [GitHub Releases 发布页](https://github.com/maplexrain/unyra/releases) 获取：
+请前往 [GitHub Releases 发布页](https://github.com/gass88wei/unyra/releases) 获取：
 - **`Unyra-Setup-<版本>.exe`**：标准 Windows 安装向导（推荐，自动处理更新与桌面快捷方式，无需管理员权限）。
 - **`win-unpacked.zip`**：便携版，解压后双击 `归一 Unyra.exe` 即可直接运行。
 

@@ -1,10 +1,9 @@
 /**
  * 文档格式策略的单元用例（见 src/agent/docFormat.ts）。
  *
- * 钉的是三件事：
+ * 钉的是两件事：
  * 1. **格式不进系统提示词**——与人格同一套机制（隐藏 user 消息），换格式不作废前缀缓存；
- * 2. 「什么时候该补这一句」的判据：一段对话里同一种格式只补一次，被压缩掉之后要能补回来；
- * 3. 纯 Markdown 策略下 doc-html 模块要被拦掉（HTML 排版配方与策略冲突）。
+ * 2. 「什么时候该补这一句」的判据：一段对话里同一种格式只补一次，被压缩掉之后要能补回来。
  */
 import { describe, expect, it } from 'vitest'
 
@@ -12,13 +11,12 @@ import type { ConversationMessage } from '../src/agent/types'
 import {
   DEFAULT_DOC_FORMAT,
   DOC_FORMATS,
-  docFormatAllowsModule,
   docFormatMessage,
   docFormatOf,
   needsDocFormatAnnounce,
 } from '../src/agent/docFormat'
-import { DEFAULT_AGENT_SETTINGS, normalizeAgentSettings } from '../src/agent/settings'
-import { buildTeacherSystem } from '../src/learn/ai'
+import { normalizeAgentSettings } from '../src/agent/settings'
+import { buildWorkSystem } from '../src/learn/ai/workSystem'
 import { toChatHistory } from '../src/learn/useAgent'
 
 const AT = 1700000000000
@@ -100,7 +98,7 @@ describe('那条隐藏消息本身', () => {
 
 describe('不进系统提示词（与人格同一条纪律）', () => {
   it('系统提示词里一个字都不提格式策略（换格式不该让前缀缓存作废）', () => {
-    const system = buildTeacherSystem()
+    const system = buildWorkSystem('tutor')
     expect(system).not.toContain('【文档格式')
     expect(system).not.toContain('覆盖系统提示词')
     expect(system).not.toContain('【文档格式 · 纯 Markdown】')
@@ -109,41 +107,26 @@ describe('不进系统提示词（与人格同一条纪律）', () => {
 })
 
 describe('LaTeX 兼容性注意事项（用户要求：写在系统提示词里）', () => {
-  it('标准、最大程度兼容的核心子集声明在系统提示词里', () => {
-    const system = buildTeacherSystem()
+  it('标准、核心子集声明在系统提示词里', () => {
+    const system = buildWorkSystem('tutor')
     expect(system).toContain('LaTeX 兼容性')
-    expect(system).toContain('最大程度兼容')
+    expect(system).toContain('仅用核心命令')
     // 不用 Unicode 字符近似数学（α、x²、√2 这类直接写 LaTeX）
     expect(system).toContain('Unicode')
     // 反斜杠转义要如实落到文本里（模板字符串里的 \\( 必须输出成 \(）
-    expect(system).toContain('不用 \\(…\\)')
+    expect(system).toContain('禁用 `\\(...\\)`')
     expect(system).toContain('\\usepackage')
   })
 })
 
-describe('纯 Markdown 拦掉 doc-html（格式与模块的一致性）', () => {
-  it('markdown 不放行 doc-html，hybrid / html 放行', () => {
-    expect(docFormatAllowsModule('doc-html', 'markdown')).toBe(false)
-    expect(docFormatAllowsModule('doc-html', 'hybrid')).toBe(true)
-    expect(docFormatAllowsModule('doc-html', 'html')).toBe(true)
-  })
-
-  it('别的模块（plot-forms / rich-animation）任何格式都放行', () => {
-    for (const f of DOC_FORMATS) {
-      expect(docFormatAllowsModule('plot-forms', f.id)).toBe(true)
-      expect(docFormatAllowsModule('rich-animation', f.id)).toBe(true)
-    }
-  })
-})
-
-describe('设置里那一项', () => {
+describe('旧设置迁移到导师龟的 work 层策略', () => {
   it('默认混合；存过的照读；认不出的退回默认', () => {
-    expect(DEFAULT_AGENT_SETTINGS.docFormat).toBe('hybrid')
-    expect(normalizeAgentSettings({}).docFormat).toBe('hybrid')
-    expect(normalizeAgentSettings({ docFormat: 'markdown' }).docFormat).toBe('markdown')
-    expect(normalizeAgentSettings({ docFormat: '混着来' }).docFormat).toBe('hybrid')
+    const formatOf = (raw: Parameters<typeof normalizeAgentSettings>[0]) =>
+      normalizeAgentSettings(raw).profiles?.tutor?.strategies?.work[0]
+    expect(formatOf({})?.selected).toBe('hybrid')
+    expect(formatOf({ docFormat: 'markdown' })?.selected).toBe('markdown')
+    expect(formatOf({ docFormat: '混着来' })?.selected).toBe('hybrid')
     // 别的字段照旧各归各位（新增一项不该动到旧的那些）
-    expect(normalizeAgentSettings({ persona: 'adhd', compact: { threshold: 0.5 } }).persona).toBe('adhd')
-    expect(normalizeAgentSettings({ compact: { threshold: 0.5 } }).compact.threshold).toBe(0.5)
+    expect(normalizeAgentSettings({}).promptFiles).toBeTruthy()
   })
 })

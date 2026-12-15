@@ -6,8 +6,8 @@
  * 各分页的面板组件与分页清单见本目录（tabs.ts / *Panel.tsx）。
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowLeft, Check, Settings2, Sparkles } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { ArrowLeft } from 'lucide-react'
 import {
   allProviderBaseUrls,
   isConfigured,
@@ -31,13 +31,16 @@ import {
 import { t } from '../../i18n'
 import { type SwitchRootResult } from '../../lib/boot'
 import { AppearancePanel } from './AppearancePanel'
+import { DesignPanel } from './DesignPanel'
 import { ReminderPanel } from './ReminderPanel'
+import { NotifyPanel } from './NotifyPanel'
 import { PerformancePanel } from './PerformancePanel'
 import type { ScheduleSound } from '../../learn/schedule'
 import InputPanel from '../InputPanel'
 import TabButton from '../TabButton'
 import { pane } from '../Pane'
 import { isDevUnlocked } from '../../lib/devMode'
+import { setAgentNotifySettings, useAgentNotifySettings } from '../../lib/agentNotify'
 import { DEV_TAB, TABS, loadSavedTab, saveTab, type TabKey } from './tabs'
 import { blankLocal, type StatusState } from './providerDraft'
 import { WindowPanel } from './WindowPanel'
@@ -47,12 +50,7 @@ import { StoragePanel } from './StoragePanel'
 import { MigrationPanel } from './MigrationPanel'
 import { DevPanel } from './DevPanel'
 import { PluginsPanel } from './PluginsPanel'
-import { PluginVoicePage } from './PluginVoicePage'
-import { PluginOcrPage } from './PluginOcrPage'
-import { PluginTtsPage } from './PluginTtsPage'
-import { VOICE_PLUGIN_ID } from '../../lib/voice/plugin'
-import { OCR_PLUGIN_ID } from '../../lib/ocr/plugin'
-import { TTS_PLUGIN_ID } from '../../lib/tts/plugin'
+import { CapabilitiesPage } from './CapabilitiesPage'
 import { ProviderListPage } from './ProviderListPage'
 import { ProviderConfigPage } from './ProviderConfigPage'
 
@@ -63,7 +61,10 @@ interface Props {
   /** 日程铃声（设置 → 提醒）：数据是用户级的 schedule.sound，由工作区传进来 */
   scheduleSound?: ScheduleSound
   onScheduleSoundChange?: (patch: Partial<ScheduleSound>) => void
-  onSwitchSection?: (section: 'general' | 'agent') => void
+  /** 左栏顶部的「常规 / 智能体」切换（由 SettingsPage 注入） */
+  sectionSwitch?: ReactNode
+  /** 用应用自己的文件页签打开外部 TSX；路径由上层转成绝对路径 */
+  onOpenFile?: (rel: string, title?: string) => void
 }
 
 type Page = { view: 'list' } | { view: 'config'; providerId: string }
@@ -77,19 +78,36 @@ type Page = { view: 'list' } | { view: 'config'; providerId: string }
  *   预设不再以「已内置的提供商」形式出现——它们只是创建时的模板。
  * 二级「配置页」：选预设（或自定义兼容格式）→ 名称 → Key → 模型列表。
  */
-export default function SettingsPanel({ onRootChanged, onToast, scheduleSound, onScheduleSoundChange, onSwitchSection }: Props) {
+export default function SettingsPanel({
+  onRootChanged,
+  onToast,
+  scheduleSound,
+  onScheduleSoundChange,
+  sectionSwitch,
+  onOpenFile,
+}: Props) {
   const initial = loadAiSettings()
   const [tab, setTab] = useState<TabKey>(loadSavedTab)
   const [activeSubTab, setActiveSubTab] = useState<string>('theme')
   const [highlightSubTab, setHighlightSubTab] = useState<{ key: string; nonce: number } | null>(null)
   const highlightNonceRef = useRef(0)
+
+  // 课堂页「在设计中管理」等入口通过事件切到设计分页；已打开的设置页也能收到。
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const key = (event as CustomEvent<TabKey>).detail
+      if (!key) return
+      setTab(key)
+      saveTab(key)
+    }
+    window.addEventListener('moji:switch-settings-tab', handler)
+    return () => window.removeEventListener('moji:switch-settings-tab', handler)
+  }, [])
+
   /** 换分页一律走它：选择跟着落盘，下次打开设置还停在这一页 */
   const selectTab = (key: TabKey) => {
     setTab(key)
     saveTab(key)
-    if (key === 'plugins') {
-      setPluginPage(null)
-    }
     if (key === 'ai' && page.view === 'config') {
       setPage({ view: 'list' })
     }
@@ -115,27 +133,31 @@ export default function SettingsPanel({ onRootChanged, onToast, scheduleSound, o
   }
   const [draft, setDraft] = useState<AiSettings>(initial)
   const [page, setPage] = useState<Page>({ view: 'list' })
-  /**
-   * 「插件」那一页的二级页：非空 = 正停在某个功能性插件的配置页上（值是插件 id）。
-   * 默认显示插件列表（null），切页签或点击「插件」时均重置，避免常驻停留二级配置页。
-   */
-  const [pluginPage, setPluginPage] = useState<string | null>(null)
 
   useEffect(() => {
     try {
       localStorage.removeItem('moji:settings:plugin')
     } catch {}
-    const onOpen = (e: CustomEvent<string>) => {
-      if (e.detail) {
-        setTab('plugins')
-        setPluginPage(e.detail)
-      }
+    // 能力接入的跳转（PDF 的 OCR 引导等发 moji:open-caps）：直开「模型 → 能力接入」
+    const onOpenCaps = () => {
+      setTab('ai')
+      saveTab('ai')
+      setActiveSubTab('caps')
     }
-    window.addEventListener('moji:open-plugin-config', onOpen as EventListener)
-    return () => window.removeEventListener('moji:open-plugin-config', onOpen as EventListener)
+    // 顶部分页三击仍保留开发者入口（原先是左栏切换器上的隐藏手势）
+    const onDevEntry = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === 'general') setDevEntry(true)
+    }
+    window.addEventListener('moji:open-caps', onOpenCaps as EventListener)
+    window.addEventListener('moji:settings:dev-entry', onDevEntry)
+    return () => {
+      window.removeEventListener('moji:open-caps', onOpenCaps as EventListener)
+      window.removeEventListener('moji:settings:dev-entry', onDevEntry)
+    }
   }, [])
   const [status, setStatus] = useState<StatusState>({ kind: 'idle' })
   const [appearance, setAppearanceState] = useState(loadAppearance)
+  const agentNotify = useAgentNotifySettings()
   /**
    * 开发者分页的入口状态：
    * - devEntry：这次会话里对左上角「设置」三击过；
@@ -272,38 +294,21 @@ export default function SettingsPanel({ onRootChanged, onToast, scheduleSound, o
   const globalModelName = gp ? draft.global.model || modelsOf(gp)[0] || '' : ''
 
   return (
-    <div className="flex h-full min-h-0 w-full min-w-0 bg-paper">
+    <div className="settings-flat flex h-full min-h-0 w-full min-w-0 bg-paper">
       <nav className="flex w-[196px] shrink-0 flex-col gap-1 border-r border-line bg-paper-deep px-3 py-3.5 overflow-y-auto select-none">
-        {/* 常规 / Agent 设置 Switch 切换组件 */}
-        <div
-          className="mb-2.5 flex items-center p-0.5 bg-card/60 border border-line rounded-none"
-          title={t('连续三击可解锁开发者模式')}
-          onClick={(e) => {
-            if (e.detail >= 3) setDevEntry(true)
-          }}
-        >
-          <button
-            type="button"
-            onClick={() => onSwitchSection?.('general')}
-            className="flex flex-1 items-center justify-center gap-1.5 py-1 px-2 text-[12px] font-semibold bg-paper text-ink-strong shadow-2xs rounded-none transition"
-          >
-            <Settings2 size={13} className="text-seal shrink-0" />
-            <span>{t('常规')}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onSwitchSection?.('agent')}
-            className="flex flex-1 items-center justify-center gap-1.5 py-1 px-2 text-[12px] font-medium text-ink-soft hover:text-ink hover:bg-card/40 rounded-none transition"
-          >
-            <Sparkles size={13} className="text-ink-faint shrink-0" />
-            <span>{t('Agent')}</span>
-          </button>
-        </div>
+        {sectionSwitch ? <div className="mb-1.5 shrink-0">{sectionSwitch}</div> : null}
         {tabs.map((tb) => (
           <div key={tb.key} className="flex flex-col">
             <TabButton
               icon={tb.icon}
               label={t(tb.label)}
+              badge={
+                tb.badge ? (
+                  <span className="rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-700 dark:text-amber-400">
+                    {tb.badge}
+                  </span>
+                ) : undefined
+              }
               active={tab === tb.key}
               onClick={() => selectTab(tb.key)}
             />
@@ -337,7 +342,7 @@ export default function SettingsPanel({ onRootChanged, onToast, scheduleSound, o
         ))}
       </nav>
 
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="settings-column flex min-h-0 min-w-0 flex-1 flex-col">
         <header className="flex items-center justify-between border-b border-line px-5 py-2.5 min-h-[46px]">
           <div className="flex items-center gap-2">
             {tab === 'ai' && page.view === 'config' && (
@@ -353,21 +358,15 @@ export default function SettingsPanel({ onRootChanged, onToast, scheduleSound, o
                 <ArrowLeft size={16} />
               </button>
             )}
-            {tab === 'plugins' && pluginPage && (
-              <button
-                type="button"
-                title={t('返回插件列表')}
-                onClick={() => setPluginPage(null)}
-                className="flex h-7 w-7 items-center justify-center rounded-md text-ink-soft transition hover:bg-line/70 hover:text-ink"
-              >
-                <ArrowLeft size={16} />
-              </button>
-            )}
             <h2 className="text-[15px] font-semibold text-ink-strong">
               {tab === 'appearance'
                 ? t('外观')
-                : tab === 'reminder'
+                : tab === 'doc-design'
+                  ? t('设计')
+                  : tab === 'reminder'
                   ? t('提醒')
+                  : tab === 'notify'
+                    ? t('通知')
                 : tab === 'performance'
                   ? t('性能')
                 : tab === 'window'
@@ -377,13 +376,7 @@ export default function SettingsPanel({ onRootChanged, onToast, scheduleSound, o
                     : tab === 'migration'
                       ? t('数据迁移')
                       : tab === 'plugins'
-                      ? pluginPage
-                        ? pluginPage === OCR_PLUGIN_ID
-                          ? t('OCR 文字识别')
-                          : pluginPage === TTS_PLUGIN_ID
-                            ? t('语音合成 (TTS)')
-                            : t('语音输入')
-                        : t('插件')
+                        ? t('插件')
                       : tab === 'update'
                       ? t('更新')
                     : tab === 'about'
@@ -427,7 +420,9 @@ export default function SettingsPanel({ onRootChanged, onToast, scheduleSound, o
         {tab === 'ai' ? (
           <div className="flex min-h-0 flex-1 flex-col">
             <div className={pane(4, true)}>
-              {page.view === 'list' ? (
+              {activeSubTab === 'caps' ? (
+                <CapabilitiesPage onToast={onToast} />
+              ) : page.view === 'list' ? (
                 <ProviderListPage
                   draft={draft}
                   configured={configured}
@@ -462,10 +457,6 @@ export default function SettingsPanel({ onRootChanged, onToast, scheduleSound, o
                 {t('默认：')}{gp ? labelOf(gp) : t('未创建')} · {globalModelName || t('未选模型')} ·{' '}
                 {t(REASONING_LABEL[draft.global.effort])}
               </p>
-              <span className="flex shrink-0 items-center gap-1 text-[11px] text-ok-deep">
-                <Check size={11} className="stroke-[2.5]" />
-                {t('改动已自动保存')}
-              </span>
             </div>
           </div>
         ) : tab === 'appearance' ? (
@@ -477,6 +468,8 @@ export default function SettingsPanel({ onRootChanged, onToast, scheduleSound, o
             highlightSubTab={highlightSubTab}
             onSubTabChange={setActiveSubTab}
           />
+        ) : tab === 'doc-design' ? (
+          <DesignPanel onToast={onToast} onOpenFile={onOpenFile} />
         ) : tab === 'input' ? (
           <InputPanel onToast={onToast} />
         ) : tab === 'reminder' ? (
@@ -484,6 +477,8 @@ export default function SettingsPanel({ onRootChanged, onToast, scheduleSound, o
             sound={scheduleSound ?? { preset: 'chime', volume: 0.7 }}
             onChange={onScheduleSoundChange ?? (() => {})}
           />
+        ) : tab === 'notify' ? (
+          <NotifyPanel settings={agentNotify} onChange={setAgentNotifySettings} onToast={onToast} />
         ) : tab === 'performance' ? (
           <PerformancePanel onToast={onToast} />
         ) : tab === 'window' ? (
@@ -493,21 +488,7 @@ export default function SettingsPanel({ onRootChanged, onToast, scheduleSound, o
         ) : tab === 'migration' ? (
           <MigrationPanel onToast={onToast} />
         ) : tab === 'plugins' ? (
-          pluginPage === VOICE_PLUGIN_ID ? (
-            <div className={pane(4, true)}>
-              <PluginVoicePage onToast={onToast} />
-            </div>
-          ) : pluginPage === OCR_PLUGIN_ID ? (
-            <div className={pane(4, true)}>
-              <PluginOcrPage onToast={onToast} />
-            </div>
-          ) : pluginPage === TTS_PLUGIN_ID ? (
-            <div className={pane(4, true)}>
-              <PluginTtsPage onToast={onToast} />
-            </div>
-          ) : (
-            <PluginsPanel onToast={onToast} onOpenConfig={setPluginPage} />
-          )
+          <PluginsPanel onToast={onToast} />
         ) : tab === 'update' ? (
           <UpdatePanel />
         ) : tab === 'about' ? (

@@ -3,7 +3,7 @@
  *
  * 这些形状原先在 `electron/preload.ts`（主进程暴露出去的形状）与 `src/lib/native.ts`
  * （渲染层看到的 preload 形状）里各写一份、逐字重复，另外在 electron/runner.ts、
- * electron/plugins.ts、electron/voice.ts、electron/storage/**、src/lib/codeArtifacts.ts
+ * electron/plugins.ts、electron/storage/**
  * 里还有同名同体的副本。漏改一侧不会编译报错，只会在运行时炸——所以只在这里留一份，
  * 其余各文件从这里 `import type` 之后按原样再转出去（调用方的 import 路径不变）。
  *
@@ -30,6 +30,8 @@ export type {
   TranslationEngine,
   WebTranslatePayload,
   WebFastTranslateResult,
+  WebCaptureRect,
+  WebCaptureResult,
 } from './ipc/browser'
 
 /* ---------- 页签日志与直发请求（browser.logs / logDetail / fetch / record，见 shared/webLogs） ---------- */
@@ -56,7 +58,6 @@ export type {
   RootRisk,
   StorageEntry,
   FlushItem,
-  PluginSettingsResult,
   StorageFail,
   StorageOk,
   StorageRootResult,
@@ -64,39 +65,82 @@ export type {
 
 /* ---------- 插件目录（{root}/plugins/） ---------- */
 export type {
+  PluginCreateResult,
+  PluginDataResult,
   PluginEntry,
   PluginListResult,
+  PluginManifest,
+  PluginSourceFile,
   PluginSourceResult,
-  PluginTogglesResult,
+  PluginWriteTypesResult,
+  PluginWebViewCookie,
+  PluginWebViewCookiesResult,
+  PluginScript,
+  PluginEnvironment,
+  PluginEnvironmentResult,
+  PluginScriptRunResult,
+  PluginDeleteResult,
+  PluginInstallResult,
+  PluginPermission,
+  PluginKvGetResult,
+  PluginKvKeysResult,
+  PluginHttpMethod,
+  PluginHttpRequest,
+  PluginHttpResult,
+  PluginFileEntry,
+  PluginFilePickerOptions,
+  PluginFileHandleInfo,
+  PluginFilesHomeResult,
+  PluginFilesListResult,
+  PluginFilesTextResult,
+  PluginFilesPickResult,
+  PluginFileHandleStatResult,
 } from './ipc/plugins'
 
-/* ---------- 代码块的伪编译产物 ---------- */
-export type { CodeArtifact, SilentMark } from './ipc/codeArtifact'
-
-/* ---------- 语音模型与识别 ---------- */
-export type {
-  VoiceModelFile,
-  VoiceModelStatus,
-  VoiceModelProgress,
-  VoiceDownloadResult,
-  VoiceTranscribeRequest,
-  VoiceTranscribeResult,
-} from './ipc/voice'
-
-/* ---------- OCR 文字识别 ---------- */
+/* ---------- 模型能力（TTS / STT / OCR / Files API，见 electron/capabilities） ----------
+ * 旧插件时代的 voice / tts 模型下载契约随本地推理栈退役；
+ * PaddleOCR-VL-1.8 的模型目录/下载契约单列在 capabilities 里。
+ * OCR 文字层的挂贴数据形状（OcrLineItem 等）并入 capabilities 一份。
+ */
 export type {
   OcrBBox,
   OcrWordItem,
   OcrLineItem,
   OcrPageResult,
-  OcrModelOption,
-  OcrModelStatus,
-  OcrModelProgress,
-  OcrDownloadRequest,
-  OcrDownloadResult,
-  OcrRecognizeRequest,
-  OcrRecognizeResult,
-} from './ipc/ocr'
+  CapsDeepseekEngine,
+  CapsLocalEngine,
+  CapsSystemEngine,
+  CapsPaddleEngine,
+  CapsEngine,
+  CapsPaddleFileStatus,
+  CapsPaddleModelStatus,
+  CapsPaddleRuntimeStatus,
+  CapsPaddleServiceState,
+  CapsPaddleServiceStatus,
+  CapsPaddlePickResult,
+  CapsPaddleDownloadResult,
+  CapsPaddleServiceResult,
+  CapsPaddleProgress,
+  CapsOcrPurpose,
+  CapsOcrRequest,
+  CapsOcrResult,
+  CapsTtsRequest,
+  CapsTtsResult,
+  CapsSttRequest,
+  CapsSttResult,
+  CapsCacheGetResult,
+  CapsCacheSetResult,
+  CapsFilePurpose,
+  CapsFileEntry,
+  CapsFilesCreateRequest,
+  CapsFilesCreateResult,
+  CapsFilesListRequest,
+  CapsFilesListResult,
+  CapsFilesDeleteRequest,
+  CapsFilesDeleteResult,
+  CapsFilesRetrieveRequest,
+  CapsFilesRetrieveResult,
+} from './ipc/capabilities'
 
 /* ---------- 原生导入导出 ---------- */
 export type {
@@ -126,8 +170,19 @@ export type {
   ProjectFsResult,
 } from './ipc/fs'
 
-/* ---------- base.process（进程管理） ---------- */
+/* ---------- MCP（Model Context Protocol 客户端） ---------- */
 export type {
+  McpTransportKind,
+  McpServerConfig,
+  McpToolInfo,
+  McpResourceInfo,
+  McpPromptInfo,
+  McpMethod,
+  McpCallRequest,
+  McpCallResult,
+} from './ipc/mcp'
+
+/* ---------- base.process（进程管理） ---------- */export type {
   BaseProcessCreateOpts,
   BaseProcessInfo,
   BaseProcessCreateResult,
@@ -143,15 +198,6 @@ export type {
   BaseProcessRunOpts,
   BaseProcessRunResult,
 } from './ipc/process'
-
-/* ---------- 外部 MCP 服务的本地进程会话（stdio 传输，见 electron/mcp） ---------- */
-export type {
-  McpStdioServerPayload,
-  McpStdioTool,
-  McpStdioToolsResult,
-  McpStdioContentItem,
-  McpStdioCallResult,
-} from './ipc/mcp'
 
 /* ---------- 公告（远程公告的本地状态） ---------- */
 export type { NoticeSettings } from './ipc/notice'
@@ -177,6 +223,17 @@ export type {
   UpdateState,
 } from './ipc/update'
 
+/* ---------- 开发者控制台（主进程 + 主窗口渲染进程日志） ---------- */
+export type {
+  DevLogSource,
+  DevLogLevel,
+  DevLogEntry,
+  DevConsoleOpenResult,
+} from './ipc/devConsole'
+
+/* ---------- 设计预览内置 HTTP 服务 ---------- */
+export type { DesignPreviewStatus } from './ipc/designPreview'
+
 /* ---------- 局域网互联与文件传输服务 ---------- */
 export * from './lan'
 
@@ -188,14 +245,3 @@ export type {
   ImageSaveResult,
   ImageCopyResult,
 } from './ipc/screen'
-
-/* ---------- TTS 语音合成与本地模型 ---------- */
-export type {
-  TtsModelDefinition,
-  TtsModelFile,
-  TtsModelStatus,
-  TtsModelProgress,
-  TtsDownloadResult,
-  TtsSynthesizeRequest,
-  TtsSynthesizeResult,
-} from './ipc/tts'

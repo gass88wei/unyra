@@ -1,10 +1,15 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { AnnotationStyle, DocKind, DocNotepadItem, KnowledgeNode } from '../../learn/types'
+import type { Annotation, AnnotationAnchor, AnnotationStyle, AnnotationTurn, DocKind, DocNotepadItem, GoalKnowledgeItem, KnowledgeNode } from '../../learn/types'
+import type { UnderstandRequest, UnderstandTabContext } from '../../learn/ai/understand'
+import { annotationDomKey, annotationAnchorOf, newAnnotationId } from '../../learn/annotationModel'
+import UnderstandChatPanel from './understand/UnderstandChatPanel'
+import type { NoteFormat } from '../../learn/noteFormat'
+import { renderTypst } from '../../lib/typst/render'
+import { sanitizeHtml } from '../../lib/sanitize'
 import type { LocalImageResolver } from '../../lib/docImages'
 import { canAnnotate } from '../../lib/annotation'
 import { renderNote } from '../../lib/markdown'
 import { maskChipTokens, restoreChipTokens } from '../../lib/chipSyntax'
-import { countVisibleWords, countVisibleWordsFromHtml } from '../../lib/wordCount'
 import type { OutlineHandle } from '../../lib/outline'
 import { DocBody } from './note/DocBody'
 import type { NotepadPatch } from './note/DocNotepad'
@@ -13,9 +18,14 @@ import { useDocContextMenu, type SourceSpan } from './note/useDocContextMenu'
 import { useAnnotationLayer } from './note/useAnnotationLayer'
 import { useDocOutline, useDocScrollMemory, useDocZoom } from './note/useDocView'
 import { useQuoteHighlight } from './note/useQuoteHighlight'
+import { useMemoryMode } from './note/useMemoryMode'
+import { memoryDocKey } from '../../lib/memoryMode'
 import { useSelectionMenu } from './note/useSelectionMenu'
 import { SelectionMenuPopup, type MenuAction } from './note/selectionMenu'
 import { t } from '../../i18n'
+import { revealAnnotation, revealAnnotationById } from '../../lib/annotation/locate'
+import { setAnnotHost, type AnnotHost } from './annotStatsHost'
+import { finishAnnotationJump, subscribeAnnotationJump } from './annotationJump'
 
 /**
  * 正在看的那份文档：类型 + 正文（笔记带上它的名字）。
@@ -28,6 +38,8 @@ export interface DocSource {
   kind: DocKind
   /** 笔记名；教学文档没有这一项 */
   note?: string
+  /** 笔记格式（未指定默认 markdown） */
+  format?: NoteFormat
   content: string
 }
 
@@ -43,22 +55,38 @@ interface Props {
   onGenerateDoc?: (node: KnowledgeNode) => void
   /** 手动写教学文档（进入源码编辑或填充初始标题） */
   onManualWrite?: () => void
-  /** 选中词条 → 展开一个下级节点（深入学习） */
-  onLearnConcept: (term: string) => void
-  /** 选中词条 → 只在原文挂一段短释义（了解），不改动知识树 */
-  /** 「了解」：把词条、出现序号与选中的原文交给上层（它去跑工作流，见 LearnWorkspace） */
-  onUnderstand: (term: string, occurrence: number, snippet?: string) => void
-  /** 选中一段文字 → 就该段向 AI 提问（带源文位置，便于 Agent 精确定位） */
-  onAsk: (payload: {
-    question: string
-    text: string
-    start?: number
-    end?: number
-  }) => void | Promise<void>
-  /** 保存一条自己写的注解（Markdown + 样式）；同一词条再次保存即覆盖 */
-  onSaveAnnotation?: (term: string, body: string, style?: AnnotationStyle, occurrence?: number) => void
-  /** 删除某词条上的注解 */
-  onDeleteAnnotation?: (term: string) => void
+  /** 「了解」：把词条、出现序号、选中的原文与页签上下文交给上层（它走带工具的轻量 Agent） */
+  onUnderstand: (
+    term: string,
+    occurrence: number,
+    snippet?: string,
+    tab?: UnderstandTabContext,
+    anchor?: AnnotationAnchor,
+  ) => void
+  /** 更新「了解」的释义 / 追问记录（追问窗口写回时用） */
+  onUpdateAnnotation?: (
+    id: string,
+    patch: { body?: string; thread?: AnnotationTurn[] },
+  ) => void
+  /** 目标知识库里的词条没有本地注解：追问前先落一份本地副本，thread 才有地方存 */
+  onSaveUnderstand?: (
+    term: string,
+    body: string,
+    occurrence?: number,
+    anchor?: AnnotationAnchor,
+    id?: string,
+  ) => void
+  /** 保存一条自己写的注解（Markdown + 样式）；existingId 有值表示改这一条 */
+  onSaveAnnotation?: (
+    term: string,
+    body: string,
+    style?: AnnotationStyle,
+    occurrence?: number,
+    anchor?: AnnotationAnchor,
+    existingId?: string,
+  ) => void
+  /** 删除某一条注解；id 是稳定身份，不再按词条批量删除 */
+  onDeleteAnnotation?: (id: string) => void
   /**
    * 正文被就地改了一段（右键菜单的「粘贴」）：上层把它记进暂存区（见 learn/drafts）。
    * 预览本来是只读的，只有这一条路会写正文——用户自己按的粘贴，不算偷偷改。
@@ -103,6 +131,29 @@ interface Props {
   /** 滚动到哪儿了的上报（上层节流写盘；不写的话下次打开又从头开始） */
   onScrollTop?: (top: number) => void
   onUpdateNotepads?: (notepads: DocNotepadItem[]) => void
+  goalKnowledge?: GoalKnowledgeItem[]
+}
+
+/**
+ * 取选段在源文里的一小段前后文（±450 字），交给「了解」Agent 当页签上下文。
+ * 源文是 Markdown，位置只用于摘录，不要求与渲染后的偏移完全一致。
+ */
+function excerptAround(content: string, term: string, occurrence = 0): string {
+  const src = content ?? ''
+  const needle = term.trim()
+  if (!src || !needle) return ''
+  let at = -1
+  let from = 0
+  for (let i = 0; i <= occurrence; i++) {
+    at = src.indexOf(needle, from)
+    if (at < 0) break
+    from = at + 1
+  }
+  if (at < 0) at = src.indexOf(needle)
+  if (at < 0) return src.slice(0, Math.min(900, src.length))
+  const start = Math.max(0, at - 450)
+  const end = Math.min(src.length, at + needle.length + 450)
+  return `${start > 0 ? '…' : ''}${src.slice(start, end)}${end < src.length ? '…' : ''}`
 }
 
 /**
@@ -115,7 +166,7 @@ interface Props {
  *
  * 用解析库（marked + KaTeX + DOMPurify）把源文渲染成静态 HTML，
  * 因此不存在「点击後回落源码」这回事，也没有任何编辑入口。仍支持选中文字：
- * 学习（建下级节点）、了解（AI 释义）、注解（自己写批注）、询问（提问）。
+ * 了解（一次性轻量释义）、注解（自己写批注）、标记（高亮）。
  */
 export default memo(function NodeNote({
   node,
@@ -124,14 +175,15 @@ export default memo(function NodeNote({
   agentRunning = false,
   onGenerateDoc,
   onManualWrite,
-  onLearnConcept,
   onUnderstand,
-  onAsk,
   onSaveAnnotation,
   onDeleteAnnotation,
+  onUpdateAnnotation,
+  onSaveUnderstand,
   onEditContent,
   onRevealSource,
   onWarn,
+  goalKnowledge = [],
   knownConceptKeys,
   resolveLocalImage,
   active = true,
@@ -144,12 +196,47 @@ export default memo(function NodeNote({
   /** 正文滚动容器：标题定位要滚的是它，而不是整个文档区 */
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const bodyRef = useRef<HTMLDivElement | null>(null)
+  /**
+   * 注解统计：入口在文档页已有的左侧工具条（DocFloat）上，数据与「定位 / 修改 / 删除」在这里
+   * ——只有本组件拿得到正文 bodyRef 与删除回调。注册走 annotStatsHost。
+   * 卸载或换节点时撤掉，免得 tip 挂到别的文档上去。
+   */
+  const editAnnotationRef = useRef<(a: Annotation) => void>(() => {})
+  const annotHost = useMemo<AnnotHost>(
+    () => ({
+      annotations: node.annotations ?? [],
+      onLocate: (a: Annotation) => {
+        if (!revealAnnotationById(bodyRef.current, annotationDomKey(a)))
+          onWarn?.(t('正文里找不到这一处了'))
+      },
+      onEdit: (a: Annotation) => editAnnotationRef.current(a),
+      onDelete: (a: Annotation) => onDeleteAnnotation?.(annotationDomKey(a)),
+    }),
+    [node.annotations, onDeleteAnnotation, onWarn],
+  )
+  useEffect(() => {
+    setAnnotHost(annotHost)
+    return () => setAnnotHost(undefined)
+  }, [annotHost])
   /** 当前文档的正文（由上层给：见 DocSource 的说明） */
   const content = doc.content
   const html = useMemo(() => {
+    if (doc.format === 'typst') {
+      return renderTypst(content)
+    }
+    if (doc.format === 'text') {
+      const escaped = content
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+      return `<pre class="whitespace-pre-wrap font-sans text-ink leading-relaxed text-[13px]">${escaped}</pre>`
+    }
+    if (doc.format === 'html') {
+      return sanitizeHtml(content)
+    }
     const { masked, tokens } = maskChipTokens(content)
     return restoreChipTokens(renderNote(masked), tokens)
-  }, [content])
+  }, [content, doc.format])
 
   /**
    * 词条还注解得了吗。两种不放行的情况：
@@ -180,18 +267,26 @@ export default memo(function NodeNote({
   const {
     menu,
     menuRef,
-    inputRef,
-    asking,
-    setAsking,
-    question,
-    setQuestion,
+    noteRef,
+    noting,
+    setNoting,
+    note,
+    setNote,
     menuMounted,
     menuClosing,
-    setMenuOpen,
     dismiss,
   } = useSelectionMenu({ bodyRef, content, html })
 
   const notepads = useMemo(() => node.notepads ?? [], [node.notepads])
+
+  /** 追问窗口：term 非空即打开；request 在打开时冻结，页签上下文不会中途变 */
+  const [understandChat, setUnderstandChat] = useState<{
+    id: string
+    term: string
+    explanation: string
+    request: UnderstandRequest
+    anchor?: { x: number; y: number }
+  } | null>(null)
 
   const handleInsertNotepad = useCallback(
     (blockIndex: number) => {
@@ -296,33 +391,61 @@ export default memo(function NodeNote({
   // 引文高亮：点对话气泡里的选段 → 回到正文里把对应文字闪一下（见 note/useQuoteHighlight）
   useQuoteHighlight({ bodyRef, content, html })
 
-  const doLearn = () => {
-    if (!menu) return
-    const term = menu.text
-    dismiss()
-    onLearnConcept(term)
-  }
+  /*
+   * 拓扑卡注解统计点进来：等这份教学文档挂载（或正文更新）后，把待定位的注解
+   * 闪一下。正文还没到时不消费请求，等 content 变化重试；笔记页签不抢同一节点的
+   * teaching 请求。
+   */
+  useEffect(() => {
+    if (doc.kind !== 'teaching') return
+    return subscribeAnnotationJump((jump) => {
+      if (jump.target !== 'teaching' || jump.nodeId !== node.id) return
+      if (jump.action === 'edit') {
+        editAnnotationRef.current(jump.annotation)
+        finishAnnotationJump(jump)
+        return
+      }
+      const body = bodyRef.current
+      if (!body || !content.trim()) return
+      if (
+        revealAnnotationById(body, annotationDomKey(jump.annotation)) ||
+        revealAnnotation(body, jump.annotation.term, jump.annotation.occurrence ?? 0)
+      ) {
+        finishAnnotationJump(jump)
+      } else {
+        onWarn?.(t('正文里找不到这一处了'))
+        finishAnnotationJump(jump)
+      }
+    })
+  }, [content, doc.kind, node.id, onWarn])
+
+  /*
+   * 记忆模式（教学文档专属，按钮在 DocFloat 上）：正文里的块元素按持久化的随机种子
+   * 盖上遮罩，悬停揭示——主动回忆的自测。笔记走的是 TyporaLiveEditor（编辑态），
+   * 不做遮罩；key 在按钮（GroupBody→DocFloat）与这里各算一次，公式必须一致。
+   */
+  useMemoryMode({
+    bodyRef,
+    docKey: doc.kind === 'teaching' ? memoryDocKey(node.id, doc.kind, doc.note) : undefined,
+    // Agent 写作中遮罩挂起：正文每几十毫秒被替换一次，反复全量重切会卡死主线程
+    suspended: agentRunning === true,
+  })
 
   const doUnderstand = () => {
     if (!menu) return
     const term = menu.term
     // 选段一并交给导师：它不必为了看一眼这个词先读整篇（序号仍以 term 为准）
     const snippet = menu.text
+    const tab: UnderstandTabContext = {
+      kind: doc.kind === 'note' ? 'note' : 'doc',
+      title:
+        doc.kind === 'note' ? `${node.title} · 笔记「${doc.note ?? ''}」` : node.title,
+      detail: doc.kind === 'note' ? '笔记文档' : '教学文档',
+      surroundings: excerptAround(content, term, menu.occurrence),
+    }
     dismiss()
     if (cannotAnnotate(term)) return
-    onUnderstand(term, menu.occurrence, snippet)
-  }
-
-  const submitAsk = () => {
-    if (!menu) return
-    const q = question.trim()
-    if (!q) return
-    const { text, loc } = menu
-    setAsking(false)
-    setQuestion('')
-    setMenuOpen(false)
-    // 保留选区，便于用户回看自己问的是哪一段
-    void onAsk({ question: q, text, start: loc?.start, end: loc?.end })
+    onUnderstand(term, menu.occurrence, snippet, tab, menu.anchor)
   }
 
   /**
@@ -331,82 +454,136 @@ export default memo(function NodeNote({
    * 也会让「渲染」与「做事」两份东西各走各的。
    */
   const runAction = (key: MenuAction['key']): void => {
-    if (key === 'learn') return doLearn()
     if (key === 'understand') return doUnderstand()
-    if (key === 'ask') return setAsking(true)
     if (key === 'mark') {
       const term = menu?.term ?? ''
       const at = menu?.occurrence ?? 0
+      const anchor = menu?.anchor ?? { type: 'term' as const, term, occurrence: at }
+      // 先按菜单里已经量好的精确目标判断，不能等 dismiss() 清空选区后再查 DOM
+      const targets = menu?.targets ?? []
       dismiss()
       if (!term) return
 
-      // 检查当前选区是否包含或相交了既有标记（DOM 级检测 + 词条文本重叠检测）
-      const overlappedTerms = new Set<string>()
-      const sel = window.getSelection()
-      const body = bodyRef.current
-
-      if (body && sel && !sel.isCollapsed && sel.rangeCount > 0) {
-        const range = sel.getRangeAt(0)
-        const markSpans = body.querySelectorAll<HTMLElement>('.moji-anno.moji-anno-note')
-        for (const span of markSpans) {
-          const isHit = range.intersectsNode ? range.intersectsNode(span) : sel.containsNode(span, true)
-          if (isHit) {
-            const t = span.dataset.annoTerm
-            if (t) overlappedTerms.add(t)
-          }
-        }
-      }
-
-      // 数据级交叉比对：既有笔记/标记词条是否与选区词条相同或互相包含
-      for (const a of node.annotations) {
-        if (a.kind === 'note') {
-          if (a.term === term || term.includes(a.term) || a.term.includes(term)) {
-            overlappedTerms.add(a.term)
-          }
-        }
-      }
-
-      if (overlappedTerms.size > 0) {
-        // 如果选择的文字包含了标记，再次标记则是取消原本的标记（杜绝叠层）
-        for (const t of overlappedTerms) {
-          onDeleteAnnotation?.(t)
-        }
+      const markTarget = [...targets].reverse().find((target) => target.mark)
+      if (markTarget) {
+        onDeleteAnnotation?.(markTarget.id)
         onWarn?.(t('已取消标记'))
-      } else {
-        // 全新标记：添加马克笔标记
-        onSaveAnnotation?.(term, '', undefined, at)
-        onWarn?.(t('已标记'))
+        return
       }
+      // 这里已经有一条普通注解：不要像旧逻辑那样按 term 把它删掉
+      if (targets.some((target) => target.hasBody)) {
+        onWarn?.(t('这里已有注解，请先修改或删除那条注解'))
+        return
+      }
+      onSaveAnnotation?.(term, '', undefined, at, anchor)
+      onWarn?.(t('已标记'))
       return
     }
     // 注解：用 term（按选区 DOM 重取的词条）而不是 text——跨元素选择时 text 里混着
-    // 公式的排版字符，存下来永远匹配不上正文；occurrence 一并带上，同一个词出现
-    // 好几回时要标的是用户划的那一处
+    // 公式的排版字符，存下来永远匹配不上正文；精确地址用 menu.anchor，occurrence 只做旧数据兜底
     const term = menu?.term ?? ''
     const at = menu?.occurrence ?? 0
+    const screenAnchor = menu ? { x: menu.caretX, y: menu.caretY } : undefined
+    // 当前选区命中的本地标注：有 id 就编辑那一条；goalKnowledge 是只读共享条目，不拿它的 id
+    const hit = [...(menu?.targets ?? [])].reverse().find(
+      (target) => node.annotations.some((a) => annotationDomKey(a) === target.id),
+    )
     dismiss()
-    openNote(term, at)
+    openNote(term, at, screenAnchor, menu?.anchor, hit?.id)
   }
 
-  // 预览模式只统计实际渲染呈现给用户的可视文字（过滤 Markdown/HTML/LaTeX 语法符号）
-  const [wordCount, setWordCount] = useState(() => countVisibleWordsFromHtml(html))
-  useEffect(() => {
-    if (bodyRef.current) {
-      setWordCount(countVisibleWords(bodyRef.current, html))
+  // 聚合目标级知识库（整门目标全局共享并在全文引用）与节点私有笔记/标记
+  const mergedAnnotations = useMemo(() => {
+    const knowledgeAnnos: Annotation[] = (goalKnowledge ?? []).map((k) => ({
+      term: k.term,
+      body: k.summary,
+      kind: 'understand',
+    }))
+    const userNoteTerms = new Set(node.annotations.filter((a) => a.kind === 'note').map((a) => a.term))
+    const filteredKnowledge = knowledgeAnnos.filter((k) => !userNoteTerms.has(k.term))
+    return [...node.annotations, ...filteredKnowledge]
+  }, [node.annotations, goalKnowledge])
+
+  /**
+   * 打开「了解」追问窗口。
+   *
+   * 目标知识库里的释义没有本地注解：先让上层落一份本地副本（同词条 understand），
+   * 追问记录才有地方持久化。页签上下文与首次释义使用同一份构造口径。
+   */
+  const openUnderstandChat = (id: string, term: string, anchor?: { x: number; y: number }) => {
+    // 先按 id 找这一条；旧调用/目标知识库没有 id 时才退回同词条 understand
+    const byId = mergedAnnotations.find((a) => annotationDomKey(a) === id)
+    const local = node.annotations.find(
+      (a) =>
+        (a.kind ?? 'understand') === 'understand' &&
+        a.body.trim() &&
+        (annotationDomKey(a) === id ||
+          (!byId && a.term === term && (a.kind ?? 'understand') === 'understand')),
+    )
+    const any = local ?? byId ?? mergedAnnotations.find(
+      (a) => a.term === term && (a.kind ?? 'understand') === 'understand' && a.body.trim(),
+    )
+    if (!any) return
+    const occurrence = any.occurrence ?? 0
+    let localId = local ? annotationDomKey(local) : undefined
+    if (!local) {
+      // 目标知识库是只读共享条目：先落一份本地副本，追问才有持久化落点
+      localId = newAnnotationId()
+      onSaveUnderstand?.(term, any.body, occurrence, annotationAnchorOf(any), localId)
     }
-  }, [html])
+    const tab: UnderstandTabContext = {
+      kind: doc.kind === 'note' ? 'note' : 'doc',
+      title:
+        doc.kind === 'note' ? `${node.title} · 笔记「${doc.note ?? ''}」` : node.title,
+      detail: doc.kind === 'note' ? '笔记文档' : '教学文档',
+      surroundings: excerptAround(content, term, occurrence),
+    }
+    setUnderstandChat({
+      id: localId ?? annotationDomKey(any),
+      term,
+      anchor,
+      explanation: any.body,
+      request: { term, tab },
+    })
+  }
+
+  /**
+   * 划词菜单里就地写好的注解：与 PDF 页签一样直接保存，不再开底部大弹窗。
+   * 已存在本地注解时按 id 更新那一条；没有才用当前选区的精确 anchor 新建。
+   */
+  const saveInlineNote = (body: string): boolean => {
+    const term = menu?.term ?? ''
+    if (!term || !body.trim() || !onSaveAnnotation) return false
+    if (cannotAnnotate(term)) return false
+    const hit = [...(menu?.targets ?? [])].reverse().find(
+      (target) => node.annotations.some((a) => annotationDomKey(a) === target.id),
+    )
+    dismiss()
+    onSaveAnnotation?.(
+      term,
+      body.trim(),
+      undefined,
+      hit?.occurrence ?? menu?.occurrence ?? 0,
+      menu?.anchor ?? { type: 'term', term, occurrence: menu?.occurrence ?? 0 },
+      hit?.id,
+    )
+    return true
+  }
 
   /*
-   * 注解输入区：开合、保存/删除、样式预览与它自己的 JSX 都在 note/useAnnotationLayer。
+   * 注解输入区：开合、保存/删除与它自己的 JSX 都在 note/useAnnotationLayer。
    * 词条校验用上面那个 cannotAnnotate（「了解」那条路也用它，口径只有一份）。
    */
   const { dialog: noteDialogEl, openNote, annotationActions } = useAnnotationLayer({
-    annotations: node.annotations,
-    bodyRef,
+    annotations: mergedAnnotations,
     cannotAnnotate,
     onSaveAnnotation,
     onDeleteAnnotation,
+    onFollowUp: openUnderstandChat,
   })
+  // 拓扑卡可能在挂载前就留下一发「直接编辑」请求：这个 ref 必须在订阅 effect 之前就指向真正的开框函数
+  editAnnotationRef.current = (a) =>
+    annotationActions.onEdit?.(annotationDomKey(a), a.term)
 
   /*
    * 交给 DocBody 的「生成教学文档」零参回调。
@@ -438,11 +615,10 @@ export default memo(function NodeNote({
           nodeId={node.id}
           content={content}
           html={html}
-          annotations={node.annotations}
+          annotations={mergedAnnotations}
           knownConceptKeys={knownConceptKeys}
           annotationActions={annotationActions}
           resolveLocalImage={resolveLocalImage}
-          wordCount={wordCount}
           onEditContent={onEditContent}
           notepads={doc.kind === 'teaching' ? notepads : undefined}
           onUpdateNotepad={handleUpdateNotepad}
@@ -456,14 +632,25 @@ export default memo(function NodeNote({
                 menu={menu}
                 pending={pending}
                 menuRef={menuRef}
-                inputRef={inputRef}
-                asking={asking}
-                question={question}
-                setQuestion={setQuestion}
-                setAsking={setAsking}
+                noteRef={noteRef}
+                noting={noting}
+                note={note}
+                setNote={setNote}
+                setNoting={setNoting}
+                existingNote={
+                  menu
+                    ? mergedAnnotations.find(
+                        (a) =>
+                          a.kind === 'note' &&
+                          !!a.body.trim() &&
+                          !!menu.targets?.some((target) => target.id === annotationDomKey(a)),
+                      )?.body
+                    : ''
+                }
+                onSaveNote={saveInlineNote}
                 menuClosing={menuClosing}
                 runAction={runAction}
-                submitAsk={submitAsk}
+                onClose={dismiss}
               />
             )
           }
@@ -504,6 +691,23 @@ export default memo(function NodeNote({
         <span className="text-[13px] font-medium tabular-nums text-ink-strong">{zoomPct}%</span>
       </div>
 
+      {understandChat && (
+        <UnderstandChatPanel
+          key={understandChat.id}
+          term={understandChat.term}
+          tabLabel={
+            doc.kind === 'note'
+              ? `${node.title} · 笔记「${doc.note ?? ''}」`
+              : `${node.title} · 教学文档`
+          }
+          request={understandChat.request}
+          explanation={understandChat.explanation}
+          initialThread={node.annotations.find((a) => annotationDomKey(a) === understandChat.id)?.thread ?? []}
+          anchor={understandChat.anchor}
+          onPersist={(patch) => onUpdateAnnotation?.(understandChat.id, patch)}
+          onClose={() => setUnderstandChat(null)}
+        />
+      )}
     </div>
   )
 })

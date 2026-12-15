@@ -33,7 +33,7 @@ import {
 } from './keyCombo'
 
 /*
- * 组合键那几个纯函数从这里转出去：调用方（设置面板、按键浮层）只认 lib/shortcuts 这一个门，
+ * 组合键那几个纯函数从这里转出去：调用方（设置面板）只认 lib/shortcuts 这一个门，
  * 不必知道它们其实住在 keyCombo 里。
  */
 export {
@@ -94,16 +94,10 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
     def: 'Ctrl+W',
   },
   {
-    id: 'agent.focus',
-    label: '收起 / 展开右侧栏',
-    hint: '右侧那一栏在收起与展开之间切换；它装着导师时，展开后光标直接落到导师的输入框里',
-    def: 'Ctrl+Q',
-  },
-  {
-    id: 'doc.zen',
-    label: '纯净阅读模式',
-    hint: '收起两侧栏、页签栏与顶栏，只留正文；再按一次退出，Esc 也能退出（文档区右上角那颗按钮是同一件事）',
-    def: 'F11',
+    id: 'view.explorer',
+    label: '资源管理器',
+    hint: '开 / 关左侧全局浮动资源管理器；顶栏那三条杠按钮是同一个动作',
+    def: 'Alt+R',
   },
   {
     id: 'tools.screenshot',
@@ -122,6 +116,18 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
     label: '新建网页页签',
     hint: '在焦点格里开一个网页页签（内置浏览器）；焦点已经在网页页签上时，把光标挪到它的地址栏',
     def: 'Ctrl+L',
+  },
+  {
+    id: 'source.foldCurrent',
+    label: '折叠当前代码块',
+    hint: '折叠当前光标所在或包裹的最内层代码块',
+    def: 'Ctrl+-',
+  },
+  {
+    id: 'source.unfoldCurrent',
+    label: '展开当前代码块',
+    hint: '展开当前光标所在或覆盖的代码块',
+    def: 'Ctrl+=',
   },
 ]
 
@@ -165,9 +171,49 @@ function normalizeBindings(raw: unknown): Record<string, string> {
   return out
 }
 
+/**
+ * 截图热键还有一层系统级实现：screenHelper 的低级键盘钩子脱离页面焦点工作。
+ * 改键/启动载入后必须把新组合同步过去，否则旧 F1 仍会在任意应用里唤起截图。
+ * Node 探针没有 window/native 桥，这里静默跳过。
+ */
+function syncGlobalScreenshotShortcut(): void {
+  if (typeof window === 'undefined') return
+  const win = window as unknown as {
+    unyraNative?: { tools?: { setScreenshotShortcut?: (combo: string) => Promise<{ ok: boolean; error?: string }> } }
+    mojiNative?: { tools?: { setScreenshotShortcut?: (combo: string) => Promise<{ ok: boolean; error?: string }> } }
+  }
+  const tools = (win.unyraNative ?? win.mojiNative)?.tools
+  if (!tools?.setScreenshotShortcut) return
+  try {
+    void tools.setScreenshotShortcut(bindingOf('tools.screenshot')).catch(() => {})
+  } catch {
+    // 桥不可用时截图仍可用页面内快捷键，不影响主流程
+  }
+}
+
+const bindingListeners = new Set<() => void>()
+
+/** 改键 / 重置 / 切换用户后通知展示层（如工具菜单里的快捷键徽标）刷新 */
+export function subscribeShortcutBindings(listener: () => void): () => void {
+  bindingListeners.add(listener)
+  return () => bindingListeners.delete(listener)
+}
+
+function notifyBindingsChanged(): void {
+  for (const listener of bindingListeners) {
+    try {
+      listener()
+    } catch {
+      // 展示层订阅失败不影响快捷键本身
+    }
+  }
+}
+
 /** 启动 / 切换用户时调用（见 lib/boot）；未登录时回到全默认 */
 export function refreshShortcuts(): void {
   bindings = normalizeBindings(readUserSettings('shortcuts'))
+  notifyBindingsChanged()
+  syncGlobalScreenshotShortcut()
 }
 
 /** 当前的组合串：没改过就是默认值 */
@@ -179,6 +225,8 @@ export function bindingOf(id: string): string {
 
 function commit(): void {
   writeUserSettings('shortcuts', bindings)
+  notifyBindingsChanged()
+  syncGlobalScreenshotShortcut()
 }
 
 /** 占了同一个组合的另一条（返回 id 与名字） */
@@ -271,6 +319,23 @@ const handlers = new Map<string, ShortcutHandlers>()
 const active = new Map<string, KeyCombo>()
 let listening = false
 
+/**
+ * 编程式主动触发已登记的快捷键动作（供 Vim 冒号命令模式或外部调用）
+ */
+export function triggerShortcutAction(id: string): boolean {
+  const h = handlers.get(id)
+  if (h?.down) {
+    try {
+      const evt = typeof KeyboardEvent !== 'undefined' ? new KeyboardEvent('keydown') : ({} as any)
+      h.down(evt)
+      return true
+    } catch {
+      return false
+    }
+  }
+  return false
+}
+
 /** 焦点在能打字的地方吗（输入框、文本域、可编辑区域） */
 function typingTarget(): boolean {
   const el = document.activeElement as HTMLElement | null
@@ -284,7 +349,7 @@ function typingTarget(): boolean {
  * 唯一的例外写在上面：正在打字时，不带 Ctrl/Alt/Win 的组合一律放过（让键照常进输入框）。
  *
  * **F1~F12 是第二条例外**：功能键不会往输入框里落字，而它们绑的多半是「整个界面的事」
- * （纯净阅读、开发者工具这类）。光标恰好在源码编辑器或对话输入框里时按不动 F11，
+ * （开发者工具这类）。光标恰好在源码编辑器或对话输入框里时按不动 F11，
  * 用户只会以为这个快捷键坏了。这与 setShortcut 放行单独绑 F 键是同一条口径
  * （见那里「或改用 F1~F12」那句）。
  */
@@ -321,35 +386,6 @@ export function setShortcutRecording(on: boolean): void {
   recording = on
 }
 
-/** 快捷键触发通知（用于教学演示与辅助指示） */
-export interface ShortcutTriggerInfo {
-  id?: string
-  label: string
-  combo: string
-}
-
-type ShortcutTriggerListener = (info: ShortcutTriggerInfo) => void
-const triggerListeners = new Set<ShortcutTriggerListener>()
-
-export function subscribeShortcutTrigger(listener: ShortcutTriggerListener): () => void {
-  triggerListeners.add(listener)
-  ensureListening()
-  return () => {
-    triggerListeners.delete(listener)
-    maybeStopListening()
-  }
-}
-
-function notifyTrigger(info: ShortcutTriggerInfo): void {
-  for (const listener of triggerListeners) {
-    try {
-      listener(info)
-    } catch {
-      // 容错
-    }
-  }
-}
-
 function onKeyDown(e: KeyboardEvent): void {
   if (recording) return
   const combo = comboFromEvent(e)
@@ -360,27 +396,10 @@ function onKeyDown(e: KeyboardEvent): void {
     e.preventDefault()
     e.stopPropagation()
     for (const id of ids) {
-      const def = SHORTCUT_DEFS.find((d) => d.id === id)
-      notifyTrigger({
-        id,
-        label: def ? t(def.label) : id,
-        combo: comboLabel(formatCombo(combo)),
-      })
       if (active.has(id)) continue
       active.set(id, combo)
       handlers.get(id)?.down?.(e)
     }
-    return
-  }
-
-  // 检查是否命中保留的常用快捷键（如 Ctrl+C, Ctrl+V, Ctrl+Z 等）
-  const canonical = formatCombo(combo)
-  const reserved = RESERVED.find((r) => r.combo === canonical)
-  if (reserved) {
-    notifyTrigger({
-      label: t(reserved.why),
-      combo: comboLabel(canonical),
-    })
   }
 }
 
@@ -402,6 +421,55 @@ function onBlur(): void {
   releaseAll()
 }
 
+/**
+ * 直接按组合触发一次（**不经过 DOM 事件**）。
+ *
+ * 为什么需要这个口子：焦点在内置浏览器的 <webview> 里时，按键根本到不了宿主文档——
+ * 那枚键由 guest 进程吃掉，宿主连 keydown 都收不到。主进程把组合转回来之后，如果还在
+ * 宿主文档上合成一枚 KeyboardEvent 再指望它一路冒泡到 window 的捕获监听，任何一环
+ * （合成事件的 target、冒泡路径、别的监听器 stopPropagation）出问题都会静默失败，
+ * 而这类失败没有任何错误可看。所以转发回来的键走这里：按组合直接查登记表、直接调用，
+ * 少掉整整一层「事件能不能传到」的不确定性。
+ *
+ * 语义与 onKeyDown 一致：录制改键时不触发；焦点在输入框里时只认带修饰键（或 F 键）的组合；
+ * 同一个 id 在 keyup 之前不重复触发（按住不会连发）。
+ * 返回「有没有被宿主认领」，供日志与调用方判断。
+ */
+export function fireShortcut(combo: KeyCombo, e?: KeyboardEvent): boolean {
+  if (recording) return false
+  if (!shouldFire(combo)) return false
+  const ids = idsFor(combo)
+  if (!ids.length) return false
+  for (const id of ids) {
+    if (active.has(id)) continue
+    active.set(id, combo)
+    handlers.get(id)?.down?.(e as KeyboardEvent)
+  }
+  return true
+}
+
+/** 与 fireShortcut 配对的松手：把这次按下的 id 收尾（按住型功能的 up 在这里回调） */
+export function releaseShortcut(combo: KeyCombo, e?: KeyboardEvent): void {
+  const ids = idsFor(combo)
+  if (!ids.length) return
+  for (const id of ids) {
+    if (!active.has(id)) continue
+    active.delete(id)
+    handlers.get(id)?.up?.(e as KeyboardEvent)
+  }
+}
+
+/**
+ * 把所有「按住中」的组合一次性收尾。
+ *
+ * 用于「松手事件永远不会来了」的场合：网页页签被关掉 / 页面跳走时，
+ * 里面按着的键再也发不出 keyup，宿主这边那枚组合就会一直停在按住状态，
+ * 而这个状态是**去重**用的——从此那个快捷键按不动，且没有任何报错。
+ */
+export function releaseAllShortcuts(): void {
+  releaseAll()
+}
+
 function ensureListening(): void {
   if (listening || typeof window === 'undefined') return
   listening = true
@@ -411,7 +479,7 @@ function ensureListening(): void {
 }
 
 function maybeStopListening(): void {
-  if (!listening || handlers.size || triggerListeners.size) return
+  if (!listening || handlers.size) return
   listening = false
   window.removeEventListener('keydown', onKeyDown, true)
   window.removeEventListener('keyup', onKeyUp, true)
@@ -422,11 +490,32 @@ function maybeStopListening(): void {
 export function subscribeShortcut(id: string, h: ShortcutHandlers): () => void {
   handlers.set(id, h)
   ensureListening()
+  // 登记面变了，转发集也跟着变（见 components/learn/workspace/guestKeyBridge）
+  notifyBindingsChanged()
   return () => {
     handlers.delete(id)
     active.delete(id)
     maybeStopListening()
+    notifyBindingsChanged()
   }
+}
+
+/**
+ * 焦点在网页页签里时**值得转发**的组合（规范串）。
+ *
+ * 只算「真有登记」的绑定：没挂监听的组合转发过去也没人接，反而白拦网页的按键。
+ * 主进程拿这张表比对 `before-input-event`（经 web:forward-keys 推过去），
+ * 所以它必须与改键同步——`subscribeShortcutBindings` 会在改键与登记面变化时通知，
+ * 见 guestKeyBridge。
+ */
+export function forwardableCombos(): string[] {
+  const out = new Set<string>()
+  for (const def of SHORTCUT_DEFS) {
+    if (!handlers.has(def.id)) continue
+    const combo = canonicalCombo(bindingOf(def.id))
+    if (combo) out.add(combo)
+  }
+  return [...out]
 }
 
 /*
@@ -440,4 +529,5 @@ export function __resetRuntime(): void {
   releaseAll()
   handlers.clear()
   maybeStopListening()
+  notifyBindingsChanged()
 }

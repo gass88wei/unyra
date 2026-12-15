@@ -16,6 +16,7 @@
  */
 
 import type { LearnTab, TabRef } from '../types'
+import { SETTINGS_TAB_ID } from '../tabs'
 import type { DocWorkspace } from './types'
 
 /** 不属于任何目标的页签（设置 / 用量 / 网页 / 本地文件……）都记在这个键下 */
@@ -48,11 +49,18 @@ export function refOwner(ref: TabRef, goalOfNode: (nodeId: string) => string | n
       return goalOfNode(ref.nodeId) ?? PUBLIC_OWNER
     case 'outline':
       return (ref as { goalId?: string }).goalId ?? goalOfNode(ref.nodeId) ?? ref.nodeId ?? PUBLIC_OWNER
+    // 大纲导读跟着大纲走（2026-11-14 修：旧口径落 default 成公共页签——「关闭目标
+    // 页签组」时导读孤零零挂着不跟组关）。游离大纲自带 goalId（没挂目标的兜回公共）；
+    // 附身大纲的 outlineId 是宿主文档（节点）id，按节点的目标归组
+    case 'guide':
+      return ref.goalId || goalOfNode(ref.nodeId) || PUBLIC_OWNER
     // 记忆页签本身就是「一枚目标一份」的（见 tabs 的 `m:` + goalId），归属直接照抄
     case 'mind':
       return ref.goalId
+    case 'agentTeam':
+      return ref.goalId ?? PUBLIC_OWNER
     // 绑定到目标的视频页签（视频节点建立的绑定，ref.goalId 在打开时解析写入）：
-    // 跟着那个目标的组走——切走收起、锚大纲关闭时整组（含它）进停靠场。
+    // 跟着那个目标的组走——切走收起、锚大纲关闭时整组（含它）一起关闭。
     // 没绑定的视频是公共页签（不挂任何目标）
     case 'video':
     case 'web':
@@ -85,10 +93,25 @@ export function visibleTabs(
 ): LearnTab[] {
   if (!owners) return [...tabs]
   const gid = goalId ?? PUBLIC_OWNER
-  // 当前目标的页签 ∪ 公共页签：公共的那些（设置、外部文件）不属于任何目标，切目标时一直看得见
-  const wanted = new Set([...(owners[gid] ?? []), ...(gid === PUBLIC_OWNER ? [] : (owners[PUBLIC_OWNER] ?? []))])
+  // 切换tab组不再过滤保留非目标相关的tab：只展示属于当前目标页签组的页签；
+  // 但设置页是全局常驻页，单独在下面放行（否则切到目标页签时它会被过滤成「自动关闭」）。
+  const wanted = new Set(owners[gid] ?? [])
   const out: LearnTab[] = []
   for (const tab of tabs) {
+    // 设置页是全局常驻页：归属表即使脏了也不能把它藏起来
+    if (tab.ref.kind === 'settings') {
+      out.push(tab)
+      continue
+    }
+    // 公共页签恒在（用户 2026-12-02 报的「切换页签时某些页签自动关闭」就是这一条）：
+    // 插件页、单智能体设置页、没有目标归属的网页 / 视频 / 游离笔记，归属表登记在
+    // PUBLIC_OWNER 名下——它们跟人走、不跟目标走。原先只有设置页被单独放行，于是
+    // 只要打开着一个目标，这批页签就整片从栏上消失；页签实体还在 groups 里，
+    // 用户看到的却是「它自己关了」。
+    if (knownOwner(owners, tab.id) === PUBLIC_OWNER) {
+      out.push(tab)
+      continue
+    }
     // 某一格正在看它：不看归属（理由见上面的 pinned 说明）
     if (pinned?.has(tab.id)) {
       out.push(tab)
@@ -143,16 +166,37 @@ export function tabsOf(owners: TabOwners | undefined, goalId: string): string[] 
 }
 
 /**
+ * 这枚页签此刻在栏上是否属于「当前目标 + 公共」这一套。
+ *
+ * **入参必须是 `reconcileOwners` 补全后的表**（渲染层就是这么拿的）。补全之后每枚
+ * 页签都有归属：没登记的页签按 `refOwner` 归到它真正的目标，别的目标的会被栏藏起来。
+ * 所以这里遇到「表里查不到」不能退回「看得见」——那正是「关掉当前页签，落点却
+ * 落到一枚栏上看不见的页签，正文当场换成它」的来源。没有归属表（旧存档）时整张表
+ * 都不存在，此时才退回「全部可见」，与 visibleTabs 的 `if (!owners)` 对齐。
+ */
+export function isTabVisibleForGoal(
+  owners: TabOwners | undefined,
+  tabId: string,
+  goalId: string | null,
+): boolean {
+  if (!owners) return true
+  const gid = goalId ?? PUBLIC_OWNER
+  const owner = ownerOfTab(owners, tabId)
+  return owner === gid || owner === PUBLIC_OWNER
+}
+
+/**
  * 把一枚页签登记到某个目标名下（已登记在别处则先摘掉——一个页签只属于一个目标）。
  *
- * 顺序语义：新登记的**排在前面**。页签栏的排布另有其人（见 focusTabsInGroup），
- * 这里只管归属，顺序只影响「同一目标里谁先开」这个次要事实。
+ * 顺序语义：新登记的**排在末尾**。新打开的页签永远在末尾，保持与打开时间一致。
  */
 export function claimTab(owners: TabOwners | undefined, owner: string, tabId: string): TabOwners {
+  // 设置页是全局常驻页签（恒固定、切目标不消失），归属永远是公共，不受调用点传入的 owner 影响
+  const effective = tabId === SETTINGS_TAB_ID ? PUBLIC_OWNER : owner
   const base = dropTab(owners, tabId)
-  const list = base[owner] ?? []
+  const list = base[effective] ?? []
   if (list.includes(tabId)) return base
-  return { ...base, [owner]: [tabId, ...list] }
+  return { ...base, [effective]: [...list, tabId] }
 }
 
 /** 把一个页签从归属表里摘掉（关闭页签、或它转投别处时） */
@@ -190,25 +234,47 @@ export function reconcileOwners(
   owners: TabOwners | undefined,
   tabs: readonly LearnTab[],
   goalOfNode: (nodeId: string) => string | null,
+  activeGoalId?: string | null,
 ): TabOwners {
   const live = new Set(tabs.map((t) => t.id))
+  const tabById = new Map(tabs.map((t) => [t.id, t] as const))
   const out: TabOwners = {}
   const seen = new Set<string>()
+  /** 归属被修正过的（返回 desired owner）：登记与推导不一致时以推导为准 */
+  let changed = false
   for (const [owner, ids] of Object.entries(owners ?? {})) {
     const kept: string[] = []
     for (const id of ids) {
       // 已经不存在的摘掉；同一枚被重复登记在多个目标下的，只认第一条
       if (!live.has(id) || seen.has(id)) continue
       seen.add(id)
+      // 大纲导读的归属是 ref 的**纯函数**（旧版本曾把附身导读错记成公共页签，组关
+      // 了它还孤零零挂着）——登记与推导不一致时以推导为准重登记，存量页签升级即正确。
+      // 设置页则反过来：它必须恒为公共，历史版本曾被错记在当前目标名下，一并纠正。
+      const ref = tabById.get(id)?.ref
+      if (ref?.kind === 'guide' || ref?.kind === 'settings') {
+        const desired = ref.kind === 'settings' ? PUBLIC_OWNER : refOwner(ref, goalOfNode)
+        if (desired !== owner) {
+          out[desired] = [...(out[desired] ?? []), id]
+          changed = true
+          continue
+        }
+      }
       kept.push(id)
     }
     if (kept.length > 0) out[owner] = kept
   }
-  // 没登记过的补上：按页签**出现顺序**追加，于是补出来的组里顺序与原页签栏一致
-  let changed = false
+  // 没登记过的补上：按页签**出现顺序**追加，优先归入特定目标或当前激活目标
   for (const tab of tabs) {
     if (seen.has(tab.id)) continue
-    const owner = refOwner(tab.ref, goalOfNode)
+    const derived = refOwner(tab.ref, goalOfNode)
+    // 设置页恒为公共；其余无归属页签才跟着当前目标走（否则切目标就看不见了）
+    const owner =
+      tab.ref.kind === 'settings'
+        ? PUBLIC_OWNER
+        : derived !== PUBLIC_OWNER
+          ? derived
+          : activeGoalId || PUBLIC_OWNER
     out[owner] = [...(out[owner] ?? []), tab.id]
     seen.add(tab.id)
     changed = true
@@ -245,6 +311,54 @@ export function focusTabsInGroup(
 }
 
 /**
+ * 智能体页签自带的那个目标（`agentTeam` / `mind`）。
+ *
+ * 只有这两种页签「页签本身就是某个目标的智能体入口」：页面里显示哪一段会话
+ * 完全由它绑定的目标决定（见 AgentTeamPage → AgentSlot 的 tabGoalId）；
+ * 其余页签（教学文档、笔记、网页……）与目标的关系是「节点属于哪个目标」，不是入口。
+ */
+export function agentPageGoalOf(ref: TabRef | null | undefined): string | null {
+  if (!ref) return null
+  if (ref.kind === 'agentTeam' || ref.kind === 'mind') return ref.goalId ?? null
+  return null
+}
+
+/**
+ * 眼前这一屏若是**智能体页**，它绑定的目标（否则 null）。
+ *
+ * 为什么要单列一个「读」口径：智能体页里的会话按页签绑定的目标分桶（AgentTeamPage →
+ * AgentSlot 的 tabGoalId），而资源管理器、顶栏、页签栏原来只读 `store.activeGoalId`。
+ * 写入口（打开 / 激活 / 关闭落点）已经在 goalToFollow 里对齐，这里再补一层**读时兜底**：
+ * 万一某条旧路径或存档把 activeGoalId 写歪了，界面上也不会出现「页面在聊 a、
+ * 资源管理器却亮着 b」——两边都认眼前这枚智能体页。
+ */
+export function goalOfAgentPageInView(docs: DocWorkspace | undefined | null): string | null {
+  if (!docs) return null
+  const group = docs.groups.find((g) => g.id === docs.focus) ?? docs.groups[0]
+  if (!group) return null
+  const tab = group.tabs.find((t) => t.id === group.active)
+  return agentPageGoalOf(tab?.ref)
+}
+
+/**
+ * 落点 / 激活一枚页签时，`activeGoalId` 该跟着切到哪个目标（不必切就返回 null）。
+ *
+ * 由来（状态分叉 bug）：两个目标 a、b，人在 b；点交付打开 a 的一份文档，文档区那格
+ * 关掉后落点正好停在 **a 的智能体页签**上。落点逻辑原先只认「节点类页签」——
+ * 智能体页签没有 nodeId，于是 `activeGoalId` 原样留在 b。结果同一次落点写下了两套
+ * 「当前目标」：智能体面板按页签绑的 a 分桶会话，资源管理器、顶栏、页签栏按
+ * `store.activeGoalId` 说 b —— 页面上在聊 a、资源管理器上却亮着 b。
+ *
+ * 判据只有一条：落点既然是眼前这一屏，它绑定的目标就是当前目标。
+ * 反过来只在**智能体类页签**上生效——别的目标的节点页签不跟（既有口径，见 servesGoal），
+ * 跟过去会把整栏页签换成另一套，看起来像「全组被关掉」。
+ */
+export function goalToFollow(ref: TabRef | null | undefined, activeGoalId: string | null): string | null {
+  const goalId = agentPageGoalOf(ref)
+  return goalId && goalId !== activeGoalId ? goalId : null
+}
+
+/**
  * 工作区上带着归属表的新一份（不可变更新，`DocWorkspace.tabOwners` 是可选字段）。
  * 空表时不挂这个字段（不给 state.json 留一个空壳）。
  */
@@ -258,11 +372,11 @@ export function withOwners(docs: DocWorkspace, owners: TabOwners | undefined): D
 }
 
 /**
- * 目标名下**还开着**的页签（卸载一组时收拢用）。
+ * 目标名下**还开着**的页签（关闭整组时收拢用）。
  *
  * 判据与 refOwner 同源：登记在本目标名下的照表收，没登记过但按页签现算得出是它的
  * 也收（某个入口绕过了 claimTab 时，卸载不该把它漏在格子里）。
- * 传进来的 `tabs` 已是布局顺序（见 allTabs），收出来的顺序就是它——归队时按原顺序开回。
+ * 传进来的 `tabs` 已是布局顺序（见 allTabs），收出来的顺序就是它。
  */
 export function goalTabsOf(
   owners: TabOwners | undefined,
@@ -276,22 +390,4 @@ export function goalTabsOf(
     if (known === goalId || (known === null && refOwner(tab.ref, goalOfNode) === goalId)) out.push(tab)
   }
   return out
-}
-
-/**
- * 工作区上带着**停靠场**的新一份（不可变更新，`DocWorkspace.parkedTabs` 是可选字段）。
- *
- * 显式传 `undefined` 时把字段抹掉（回到「没有这张表」的旧形态）——
- * 与 withOwners 同一条规矩：归一化时不希望一个空对象被写进 state.json。
- */
-export function withParked(
-  docs: DocWorkspace,
-  parked: Record<string, LearnTab[]> | undefined,
-): DocWorkspace {
-  if (!parked || Object.keys(parked).length === 0) {
-    if (docs.parkedTabs === undefined) return docs
-    const { parkedTabs: _drop, ...rest } = docs
-    return rest
-  }
-  return { ...docs, parkedTabs: parked }
 }

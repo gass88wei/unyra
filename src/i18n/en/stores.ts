@@ -7,9 +7,11 @@
  */
 const dict: Record<string, string> = {
   // ---------- useAgent：过程提示 ----------
-  '没有叫「{0}」的工作流（列表见超级导师设置，或让导师 api.wf.list()）': 'No workflow named "{0}" (see the list in Super Tutor settings, or ask the tutor for api.wf.list())',
+  '没有叫「{0}」的工作流（列表见超级导师设置）': 'No workflow named "{0}" (see the list in Super Tutor settings)',
   '导师正在回答，等这一轮结束再压缩': 'The tutor is still answering; wait for this turn to finish before compacting',
   '这一段对话还很短，现在压缩省不下什么': 'This conversation is still short; compacting now would not save much',
+  '还有任务或 work 正在运行，等它空闲后再压缩': 'A task or work is still running; wait until it is idle before compacting',
+  '压缩失败：模型没有输出足够长的正文快照，上下文保持不变': 'Compaction failed: the model did not return a long enough body snapshot; context is unchanged',
   '上下文已用到 {0}%，正在压缩前面的对话…': 'Context is {0}% used; compacting the earlier conversation...',
 
   // ---------- agent/runtime：运行提示 ----------
@@ -218,7 +220,6 @@ const dict: Record<string, string> = {
   '全部工作流（内置 + 全局 + 当前目标），带 id、分级与完整指令': 'All workflows (built-in + global + current goal) with id, tier and full instruction',
   '登记一条工作流；instruction 写成能独立执行的步骤清单，tier 缺省 goal（global 则所有目标可用）；prompt（可选）是每次触发都要在场的规程知识——按 wf:<id> 作键、同一上下文只注入一次，之后触发只发 instruction；同名覆盖': 'Register a workflow; write instruction as a step list executable on its own; tier defaults to goal (global makes it available to all goals); prompt (optional) carries the stable procedure knowledge that must be present on every run — injected once per context under the wf:<id> key, later runs only send instruction; the same name overwrites',
   '删除一条登记的工作流（内置的删不掉）': 'Remove a registered workflow (built-ins cannot be removed)',
-  '代码块伪编译 · code': 'Code block pseudo-compile · code',
   '学习者画像 · userInfo': 'Learner profile · userInfo',
   '昵称、年龄、性别、语言、教育程度、专业背景、当前身份、工作经验、已掌握技能，外加 filled / missing（还缺哪些）': 'Nickname, age, gender, language, education, major, current role, work experience, mastered skills, plus filled / missing (what is still absent)',
   '增量写（只改给的字段）；认不出的字段与写不进去的值会逐条说明，不会整单丢弃': 'Incremental write (only the given fields change); unrecognized fields and unwritable values are explained item by item, never dropping the whole batch',

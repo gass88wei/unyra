@@ -18,27 +18,39 @@
  */
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import { createWebExtraBridge } from './preloadWebExtra'
+import { paddleCapsApi } from './preloadCapsPaddle'
 
 import type {
   AttachReadResult, BaseFileEditOpts, BaseFileEditResult, BaseFileEntry, BaseFileListResult, BaseFileOpResult, BaseFileReadResult,
   BaseFileStatResult, BaseFileWriteResult, BaseProcessCreateOpts, BaseProcessCreateResult, BaseProcessDeleteResult, BaseProcessGetResult,
   BaseProcessInfo, BaseProcessListResult, BaseProcessOutputResult, BaseProcessRunOpts, BaseProcessRunResult, BaseProcessStartResult, BaseProcessStatusResult,
-  BaseProcessStopResult, BaseProcessWaitOpts, BaseProcessWaitResult, CloseAction, CloseBehavior, CodeArtifact, ExamCloseReason,
+  BaseProcessStopResult, BaseProcessWaitOpts, BaseProcessWaitResult, CloseAction, CloseBehavior, ExamCloseReason,
   CropBoxInput, CropImageResult, PreviewCropResult, RotateImageResult,
-  ExamOpenResult, ExportPdfPayload, ExportPdfResult, FlushItem, McpStdioCallResult, McpStdioServerPayload, McpStdioToolsResult,
-  PluginEntry, PluginListResult, PluginSettingsResult,
-  PluginSourceResult, PluginTogglesResult, SaveBinaryPayload, SaveBinaryResult, SaveFilter, SilentMark, StorageEntry, StorageFail,
+  ExamOpenResult, ExportPdfPayload, ExportPdfResult, FlushItem,
+  PluginDataResult, PluginEntry, PluginListResult, PluginManifest, PluginCreateResult, PluginWriteTypesResult, PluginWebViewCookiesResult, PluginEnvironmentResult, PluginScriptRunResult,
+  PluginDeleteResult, PluginInstallResult, PluginKvGetResult, PluginKvKeysResult, PluginHttpRequest, PluginHttpResult,
+  PluginFilePickerOptions, PluginFilesHomeResult, PluginFilesListResult,
+  PluginFilesTextResult, PluginFilesPickResult, PluginFileHandleStatResult,
+  PluginSourceResult, SaveBinaryPayload, SaveBinaryResult, SaveFilter, StorageEntry, StorageFail,
   NoticeSettings,
   StorageInfo, StorageOk, StorageRootResult, UpdateChannel, UpdateFail, UpdatePhase, UpdateState,
-  VideoApiFetchResult, VideoStreamOpenResult, VoiceDownloadResult, VoiceModelProgress, VoiceModelStatus, VoiceTranscribeRequest,
-  VoiceTranscribeResult, OcrModelStatus, OcrModelProgress, OcrDownloadRequest, OcrDownloadResult, OcrRecognizeRequest, OcrRecognizeResult, OcrPageResult, WebDomOpResult, WebFastTranslateResult,
+  VideoApiFetchResult, VideoStreamOpenResult, WebDomOpResult, WebFastTranslateResult,
+  CapsCacheGetResult, CapsCacheSetResult, CapsFilesCreateRequest, CapsFilesCreateResult,
+  CapsFilesDeleteRequest, CapsFilesDeleteResult, CapsFilesListRequest, CapsFilesListResult,
+  CapsFilesRetrieveRequest, CapsFilesRetrieveResult, CapsOcrRequest, CapsOcrResult,
+  CapsSttRequest, CapsSttResult, CapsTtsRequest, CapsTtsResult,
   WebFetchResult, WebBinaryFetchResult, WebLogDetailResult, WebLogsOpts, WebLogsResult, WebPageFetchReq,
   WebPageFetchResult, WebPointResult, WebReadHtmlResult, WebRecordResult, WebScrollReq,
   WebScrollResult, WebSnapshotResult, WebTextResult, WebTextTarget, WebTranslatePayload, WebWaitReq, WebWaitResult,
+  WebCaptureRect, WebCaptureResult,
   LanDeviceInfo, LanRequestFileOptions, LanRequestFileResult, LanServerStatus, LanUploadedFile,
   ScreenCaptureResult, ScreenRecordResult, ImageSavePayload, ImageSaveResult, ImageCopyResult,
   ProjectFsRequest, ProjectFsResult,
+  DevConsoleOpenResult, DevLogEntry, DesignPreviewStatus,
+  McpCallRequest, McpCallResult,
 } from '../shared/ipc'
+import type { GuestKeyPayload } from '../shared/keyForward'
 
 // 这些契约形状统一在 shared/ipc.ts（渲染层与主进程共用一份，见该文件顶部）：
 // 两边原先各写一遍、逐字重复，漏改一侧不会编译报错，只会在运行时炸。
@@ -48,19 +60,19 @@ export type {
   AttachReadResult, BaseFileEditResult, BaseFileEntry, BaseFileListResult, BaseFileOpResult, BaseFileReadResult,
   BaseFileStatResult, BaseFileWriteResult, BaseProcessCreateOpts, BaseProcessCreateResult, BaseProcessDeleteResult, BaseProcessGetResult,
   BaseProcessInfo, BaseProcessListResult, BaseProcessOutputResult, BaseProcessRunOpts, BaseProcessRunResult, BaseProcessStartResult, BaseProcessStatusResult,
-  BaseProcessStopResult, BaseProcessWaitOpts, BaseProcessWaitResult, CloseAction, CloseBehavior, CodeArtifact, ExamCloseReason,
-  ExamOpenResult, ExportPdfPayload, ExportPdfResult, FlushItem, McpStdioCallResult, McpStdioServerPayload, McpStdioToolsResult,
-  PluginEntry, PluginListResult,
-  PluginSourceResult, PluginTogglesResult, SaveFilter, SilentMark, StorageEntry, StorageFail,
+  BaseProcessStopResult, BaseProcessWaitOpts, BaseProcessWaitResult, CloseAction, CloseBehavior, ExamCloseReason,
+  ExamOpenResult, ExportPdfPayload, ExportPdfResult, FlushItem,
+  PluginDataResult, PluginEntry, PluginListResult, PluginManifest, PluginCreateResult, PluginWriteTypesResult, PluginWebViewCookiesResult, PluginEnvironmentResult, PluginScriptRunResult,
+  PluginSourceResult, SaveFilter, StorageEntry, StorageFail,
   NoticeSettings,
   StorageInfo, StorageOk, StorageRootResult, UpdateChannel, UpdateFail, UpdatePhase, UpdateState,
-  VoiceDownloadResult, VoiceModelProgress, VoiceModelStatus, VoiceTranscribeRequest,
-  VoiceTranscribeResult, WebDomOpResult,
+  WebDomOpResult,
   WebFetchResult, WebBinaryFetchResult, WebPointResult, WebReadHtmlResult, WebSnapshotResult,
   LanDeviceInfo, LanRequestFileOptions, LanRequestFileResult, LanServerStatus, LanUploadedFile,
   CropBoxInput, CropImageResult, PreviewCropResult, RotateImageResult,
   ScreenCaptureResult, ScreenRecordResult, ImageSavePayload, ImageSaveResult, ImageCopyResult,
   ProjectFsRequest, ProjectFsResult,
+  DevConsoleOpenResult, DevLogEntry,
 }
 
 /* ---------- 只在 preload 这一侧用到的形状 ---------- */
@@ -71,15 +83,6 @@ export interface SaveTextResult {
   path?: string
   error?: string
 }
-
-export type ArtifactListResult =
-  | { ok: true; items: Record<string, CodeArtifact>; silent: Record<string, SilentMark> }
-  | { ok: false; error: string }
-
-/** 主进程替沙箱发出去的一次请求（真的结果，见 electron/runner.ts 的 runFetch） */
-export type RunnerFetchResult =
-  | { ok: true; status: number; statusText: string; headers: Array<[string, string]>; body: string; truncated: boolean }
-  | { ok: false; error: string }
 
 /** 外部文件（拖进来浏览的本地文件）的读写结果 */
 export type LocalReadResult = { ok: true; content: string } | { ok: false; error: string }
@@ -96,7 +99,35 @@ export type StorageYamlResult = { ok: true; data: unknown } | StorageFail
 /** 读二进制（图片通道与资源库通道共用）：dataUrl 为 null 表示文件不存在（不算错误） */
 export type StorageImageResult = { ok: true; dataUrl: string | null } | StorageFail
 
-import { ttsPreload } from './preload/tts'
+const processApi = {
+  create: (opts: BaseProcessCreateOpts): Promise<BaseProcessCreateResult> => ipcRenderer.invoke('base:process:create', opts),
+  start: (id: string): Promise<BaseProcessStartResult> => ipcRenderer.invoke('base:process:start', id),
+  status: (id: string): Promise<BaseProcessStatusResult> => ipcRenderer.invoke('base:process:status', id),
+  output: (id: string, opts?: { offset?: number; reset?: boolean }): Promise<BaseProcessOutputResult> => ipcRenderer.invoke('base:process:output', id, opts),
+  wait: (id: string, opts?: BaseProcessWaitOpts): Promise<BaseProcessWaitResult> => ipcRenderer.invoke('base:process:wait', id, opts),
+  run: (opts: BaseProcessRunOpts): Promise<BaseProcessRunResult> => ipcRenderer.invoke('base:process:run', opts),
+  stop: (id: string, opts?: { timeoutMs?: number; force?: boolean }): Promise<BaseProcessStopResult> => ipcRenderer.invoke('base:process:stop', id, opts),
+  list: (): Promise<BaseProcessListResult> => ipcRenderer.invoke('base:process:list'),
+  get: (id: string): Promise<BaseProcessGetResult> => ipcRenderer.invoke('base:process:get', id),
+  delete: (id: string): Promise<BaseProcessDeleteResult> => ipcRenderer.invoke('base:process:delete', id),
+  onData: (cb: (payload: { process_id: string; text: string; stream: 'stdout' | 'stderr' }) => void): (() => void) => {
+    const handler = (_e: unknown, data: { process_id: string; text: string; stream: 'stdout' | 'stderr' }) => cb(data)
+    ipcRenderer.on('base:process:data', handler)
+    return () => ipcRenderer.removeListener('base:process:data', handler)
+  },
+  onExit: (cb: (payload: { process_id: string; exitCode: number | null; signal: string | null }) => void): (() => void) => {
+    const handler = (_e: unknown, data: { process_id: string; exitCode: number | null; signal: string | null }) => cb(data)
+    ipcRenderer.on('base:process:exit', handler)
+    return () => ipcRenderer.removeListener('base:process:exit', handler)
+  },
+}
+
+/** MCP 客户端桥：一次调用 = 一台服务器上的一个动作（连接由主进程按配置复用） */
+const mcpApi = {
+  call: (req: McpCallRequest): Promise<McpCallResult> => ipcRenderer.invoke('base:mcp:call', req),
+}
+
+const webExtra = createWebExtraBridge(ipcRenderer)
 
 const api = {
   /** 是否运行在 Electron 壳里。渲染层的 http 层据此选择直连还是走主进程 */
@@ -168,6 +199,7 @@ const api = {
     write: (path: string, content: string): Promise<LocalWriteResult> =>
       ipcRenderer.invoke('local:write', path, content),
     reveal: (path: string): Promise<StorageOk | StorageFail> => ipcRenderer.invoke('local:reveal', path),
+    ensureVimConfig: () => ipcRenderer.invoke('local:ensureVimConfig'),
     pick: (): Promise<{ ok: boolean; canceled?: boolean; paths?: string[] }> =>
       ipcRenderer.invoke('local:pick'),
     /**
@@ -202,24 +234,6 @@ const api = {
       ipcRenderer.on('ws:changed', listener)
       return () => ipcRenderer.removeListener('ws:changed', listener)
     },
-  },
-
-  /**
-   * 外部 MCP 服务（**stdio 传输**）的本地进程会话：命令在主进程里起
-   * （渲染层拿不到 child_process），JSON-RPC 走子进程的 stdin/stdout，
-   * 会话按服务配置复用（见 electron/mcp）。SSE 传输不走这里——那条由渲染层
-   * 直接 fetch（见 src/agent/mcp/client）。
-   */
-  mcp: {
-    discover: (server: McpStdioServerPayload): Promise<McpStdioToolsResult> =>
-      ipcRenderer.invoke('mcp:discover', server),
-    call: (
-      server: McpStdioServerPayload,
-      tool: string,
-      args: Record<string, unknown>,
-    ): Promise<McpStdioCallResult> => ipcRenderer.invoke('mcp:call', server, tool, args),
-    /** 停掉某个服务的会话（设置里禁用 / 删除时来一发，不留没用的子进程）；省略 = 停掉全部 */
-    stop: (serverId?: string): Promise<StorageOk> => ipcRenderer.invoke('mcp:stop', serverId),
   },
 
   /**
@@ -300,127 +314,118 @@ const api = {
   },
 
   /**
-   * 插件目录（`{root}/plugins/`）。主进程只递源码与开关，执行在渲染层
-   * （见 src/lib/plugins：那里用 new Function 编译，插件通过 register() 交回对象）。
+   * 插件目录（`{root}/plugins/{uuid}/`）。主进程只递入口源码、封面、开关、
+   * data.jsonl 与 kv.json；执行在渲染层（见 src/lib/plugins：Sucrase 编译 main.tsx）。
    */
   plugins: {
     list: (): Promise<PluginListResult> => ipcRenderer.invoke('plugins:list'),
 
-    read: (file: string): Promise<PluginSourceResult> => ipcRenderer.invoke('plugins:read', file),
+    read: (id: string): Promise<PluginSourceResult> => ipcRenderer.invoke('plugins:read', id),
 
-    settingsGet: (file: string): Promise<PluginSettingsResult> => ipcRenderer.invoke('plugins:settingsGet', file),
-    settingsSet: (
-      file: string,
-      values: Record<string, string | number | boolean>,
-      secrets: string[],
-    ): Promise<PluginSettingsResult> => ipcRenderer.invoke('plugins:settingsSet', file, values, secrets),
+    dataRead: (id: string): Promise<PluginDataResult> => ipcRenderer.invoke('plugins:dataRead', id),
+    dataAppend: (id: string, value: unknown): Promise<StorageOk | StorageFail> =>
+      ipcRenderer.invoke('plugins:dataAppend', id, value),
+    dataReplace: (id: string, values: unknown[]): Promise<StorageOk | StorageFail> =>
+      ipcRenderer.invoke('plugins:dataReplace', id, values),
 
-    /** 开关插件；写 enabled.json，**重启后生效** */
-    setEnabled: (file: string, enabled: boolean): Promise<StorageOk | StorageFail> =>
-      ipcRenderer.invoke('plugins:setEnabled', file, enabled),
+    /** 插件 KV 小存储（plugins/{uuid}/kv.json） */
+    kvGet: (id: string, key: string): Promise<PluginKvGetResult> =>
+      ipcRenderer.invoke('plugins:kvGet', id, key),
+    kvSet: (id: string, key: string, value: unknown): Promise<StorageOk | StorageFail> =>
+      ipcRenderer.invoke('plugins:kvSet', id, key, value),
+    kvDelete: (id: string, key: string): Promise<StorageOk | StorageFail> =>
+      ipcRenderer.invoke('plugins:kvDelete', id, key),
+    kvKeys: (id: string): Promise<PluginKvKeysResult> => ipcRenderer.invoke('plugins:kvKeys', id),
 
-    /** 在系统文件管理器里打开插件目录（用户要往里放 .js） */
-    reveal: (): Promise<StorageOk | StorageFail> => ipcRenderer.invoke('plugins:reveal'),
+    /** 通用 HTTP：方法 / 头 / 文本体，主进程执行 */
+    http: (req: PluginHttpRequest): Promise<PluginHttpResult> => ipcRenderer.invoke('plugins:http', req),
 
-    /** 内置插件的开关（存在 appdata 的 global.yaml，跟机器走；只有被改过的 id 才在里面） */
-    toggles: (): Promise<PluginTogglesResult> => ipcRenderer.invoke('plugins:toggles'),
+    /** 插件私有 files/ 目录：home、列举、文本读写、建目录、删除 */
+    filesHome: (id: string): Promise<PluginFilesHomeResult> => ipcRenderer.invoke('plugins:filesHome', id),
+    filesList: (id: string, rel?: string): Promise<PluginFilesListResult> =>
+      ipcRenderer.invoke('plugins:filesList', id, rel),
+    filesRead: (id: string, rel: string): Promise<PluginFilesTextResult> =>
+      ipcRenderer.invoke('plugins:filesRead', id, rel),
+    filesWrite: (id: string, rel: string, text: string): Promise<StorageOk | StorageFail> =>
+      ipcRenderer.invoke('plugins:filesWrite', id, rel, text),
+    filesMkdir: (id: string, rel: string): Promise<StorageOk | StorageFail> =>
+      ipcRenderer.invoke('plugins:filesMkdir', id, rel),
+    filesRemove: (id: string, rel: string, recursive?: boolean): Promise<StorageOk | StorageFail> =>
+      ipcRenderer.invoke('plugins:filesRemove', id, rel, recursive),
 
-    /** 改一个内置插件的开关；**重启后生效** */
-    setToggle: (id: string, enabled: boolean): Promise<StorageOk | StorageFail> =>
-      ipcRenderer.invoke('plugins:setToggle', id, enabled),
+    /** 用户通过系统对话框选文件 / 存文件；返回 token 句柄，不直接给任意路径能力 */
+    filesPick: (id: string, opts: PluginFilePickerOptions): Promise<PluginFilesPickResult> =>
+      ipcRenderer.invoke('plugins:filesPick', id, opts),
+    filesHandleRead: (id: string, token: string): Promise<PluginFilesTextResult> =>
+      ipcRenderer.invoke('plugins:filesHandleRead', id, token),
+    filesHandleWrite: (id: string, token: string, text: string): Promise<StorageOk | StorageFail> =>
+      ipcRenderer.invoke('plugins:filesHandleWrite', id, token, text),
+    filesHandleStat: (id: string, token: string): Promise<PluginFileHandleStatResult> =>
+      ipcRenderer.invoke('plugins:filesHandleStat', id, token),
+    filesHandleRelease: (id: string, token: string): Promise<StorageOk | StorageFail> =>
+      ipcRenderer.invoke('plugins:filesHandleRelease', id, token),
+
+    /** 系统剪贴板（只写；读剪贴板不在插件 API 里） */
+    clipboardWrite: (text: string): Promise<StorageOk | StorageFail> =>
+      ipcRenderer.invoke('plugins:clipboardWrite', text),
+
+    /** 开关插件：写 enabled.json；渲染层的管理器随后立即编译 / 卸载 */
+    setEnabled: (id: string, enabled: boolean): Promise<StorageOk | StorageFail> =>
+      ipcRenderer.invoke('plugins:setEnabled', id, enabled),
+
+    /** 在系统文件管理器里打开插件目录（用户往里放 uuid 目录） */
+    reveal: (id?: string): Promise<StorageOk | StorageFail> => ipcRenderer.invoke('plugins:reveal', id),
+
+    /** 一键创建插件模板目录（manifest / main / src / cover / unyra.d.ts / data.jsonl） */
+    create: (name?: string): Promise<PluginCreateResult> => ipcRenderer.invoke('plugins:create', name),
+
+    /** 把内置的 unyra.d.ts 模板写到插件目录（修类型声明/升级模板） */
+    writeTypes: (id: string): Promise<PluginWriteTypesResult> => ipcRenderer.invoke('plugins:writeTypes', id),
+
+    /** 插件详情：探测 node / npm，读 package.json scripts */
+    detail: (id: string): Promise<PluginEnvironmentResult> => ipcRenderer.invoke('plugins:detail', id),
+
+    /** 一键执行 package.json 里的 script（只允许真实存在的脚本名） */
+    runScript: (id: string, name: string): Promise<PluginScriptRunResult> =>
+      ipcRenderer.invoke('plugins:runScript', id, name),
+
+    /** 插件详情页的 npm install */
+    installDeps: (id: string): Promise<PluginScriptRunResult> =>
+      ipcRenderer.invoke('plugins:installDeps', id),
+
+    /** 导入外部 .uxt 包；默认安装但不启用 */
+    installUxt: (filePath: string): Promise<PluginInstallResult> =>
+      ipcRenderer.invoke('plugins:installUxt', filePath),
+
+    /** 删除插件目录（enabled.json 同步摘除） */
+    delete: (id: string): Promise<PluginDeleteResult> => ipcRenderer.invoke('plugins:delete', id),
+
+    /** 读插件专属 webview 分区的 Cookie；主进程会校验插件 id 与 webContents 的 session */
+    webviewCookies: (id: string, webContentsId: number, url?: string): Promise<PluginWebViewCookiesResult> =>
+      ipcRenderer.invoke('plugins:webviewCookies', id, webContentsId, url),
   },
 
+
   /**
-   * 代码块伪编译的产物与联网出口（见 electron/runner.ts）。
-   *
-   * 两件事都只能在这儿做：产物要落在**数据目录**里（活过重启），
-   * 联网要被 CSP 挡在门外（渲染层的 Worker 连不上外网，只能请主进程代发）。
+   * 模型能力（设置 → 模型 → 能力接入）：TTS / STT / OCR 三个能力的合成与识别、
+   * 结果缓存与 Files API。**网络调用全部在主进程**（见 electron/capabilities/）：
+   * 渲染层 CSP 够不着外网，multipart 表单与二进制音频也由主进程发起更省心。
+   * 接入方式由渲染层读好配置传进来（engine 字段），主进程只分流、不读设置。
    */
-  runner: {
-    /** 全量产物表（渲染层启动时拉一次，之后本地维护） */
-    artifacts: (): Promise<ArtifactListResult> => ipcRenderer.invoke('runner:artifacts'),
-
-    /** 存一份产物（按「代码 + 语言」的指纹） */
-    putArtifact: (key: string, value: CodeArtifact): Promise<StorageOk | StorageFail> =>
-      ipcRenderer.invoke('runner:putArtifact', key, value),
-
-    /** 记下「这段代码没有输出」：导师判定的结论，落盘之后那块不再可编译、不可运行 */
-    putSilent: (key: string, value: SilentMark): Promise<StorageOk | StorageFail> =>
-      ipcRenderer.invoke('runner:putSilent', key, value),
-
-    /** 清空全部产物（设置页里的清理入口） */
-    clearArtifacts: (): Promise<StorageOk | StorageFail> => ipcRenderer.invoke('runner:clearArtifacts'),
-
-    /** 替沙箱发一次请求。**用户同不同意是渲染层弹窗的事**，这里只负责发 */
-    fetch: (url: string, init: {
-      method?: string
-      headers?: Record<string, string>
-      body?: string
-    }): Promise<RunnerFetchResult> => ipcRenderer.invoke('runner:fetch', url, init),
+  caps: {
+    ocr: (req: CapsOcrRequest): Promise<CapsOcrResult> => ipcRenderer.invoke('caps:ocr', req),
+    tts: (req: CapsTtsRequest): Promise<CapsTtsResult> => ipcRenderer.invoke('caps:tts', req),
+    stt: (req: CapsSttRequest): Promise<CapsSttResult> => ipcRenderer.invoke('caps:stt', req),
+    cacheGet: (key: string): Promise<CapsCacheGetResult> => ipcRenderer.invoke('caps:cacheGet', key),
+    cacheSet: (key: string, value: unknown): Promise<CapsCacheSetResult> => ipcRenderer.invoke('caps:cacheSet', key, value),
+    filesList: (req: CapsFilesListRequest): Promise<CapsFilesListResult> => ipcRenderer.invoke('caps:files:list', req),
+    filesCreate: (req: CapsFilesCreateRequest): Promise<CapsFilesCreateResult> => ipcRenderer.invoke('caps:files:create', req),
+    filesRetrieve: (req: CapsFilesRetrieveRequest): Promise<CapsFilesRetrieveResult> =>
+      ipcRenderer.invoke('caps:files:retrieve', req),
+    filesDelete: (req: CapsFilesDeleteRequest): Promise<CapsFilesDeleteResult> =>
+      ipcRenderer.invoke('caps:files:delete', req),
+    paddle: paddleCapsApi,
   },
-
-  /**
-   * 语音：模型的下载与状态，以及一次识别。
-   * **整条链都在主进程**（见 electron/voice.ts）：渲染层的 CSP 连不上外网，
-   * 而推理走的是 sherpa-onnx 的原生构建——228 MB 的模型该直接落盘，
-   * 音频也只在这一趟 IPC 里过一下，不写盘、不留存。
-   */
-  voice: {
-    modelStatus: (): Promise<VoiceModelStatus> => ipcRenderer.invoke('voice:modelStatus'),
-
-    /** 下一份 SenseVoiceSmall（约 228 MB）；进度走 onModelProgress */
-    downloadModel: (): Promise<VoiceDownloadResult> => ipcRenderer.invoke('voice:downloadModel'),
-
-    cancelDownload: (): Promise<boolean> => ipcRenderer.invoke('voice:cancelDownload'),
-
-    /** 从本机挑一份 model.int8.onnx（词表从同一个目录里找） */
-    chooseModel: (): Promise<{ ok: boolean; canceled?: boolean; error?: string; bytes?: number }> =>
-      ipcRenderer.invoke('voice:chooseModel'),
-
-    removeModel: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('voice:removeModel'),
-
-    /** 识别一段 16 kHz 单声道 PCM：结果里带「这一趟用了多久」与后端 */
-    transcribe: (req: VoiceTranscribeRequest): Promise<VoiceTranscribeResult> =>
-      ipcRenderer.invoke('voice:transcribe', req),
-
-    /** 这台机器上有没有显卡：设置页拿它决定「GPU 加速」的默认值 */
-    gpuInfo: (): Promise<{ hasGpu: boolean; name: string }> => ipcRenderer.invoke('voice:gpuInfo'),
-
-    /** 在文件管理器里定位模型目录 */
-    revealModel: (): Promise<boolean> => ipcRenderer.invoke('voice:revealModel'),
-
-    /** 订阅下载进度；返回取消订阅函数 */
-    onModelProgress: (cb: (p: VoiceModelProgress) => void): (() => void) => {
-      const listener = (_e: unknown, p: VoiceModelProgress) => cb(p)
-      ipcRenderer.on('voice:modelProgress', listener)
-      return () => ipcRenderer.removeListener('voice:modelProgress', listener)
-    },
-  },
-  /**
-   * OCR 文字识别：多模型管理与下载、页面识别与缓存
-   */
-  ocr: {
-    modelStatus: (): Promise<OcrModelStatus> => ipcRenderer.invoke('ocr:modelStatus'),
-    setActiveModel: (modelId: string): Promise<boolean> => ipcRenderer.invoke('ocr:setActiveModel', modelId),
-    downloadModel: (req: OcrDownloadRequest): Promise<OcrDownloadResult> => ipcRenderer.invoke('ocr:downloadModel', req),
-    cancelDownload: (): Promise<boolean> => ipcRenderer.invoke('ocr:cancelDownload'),
-    chooseModel: (): Promise<{ ok: boolean; canceled?: boolean; error?: string }> =>
-      ipcRenderer.invoke('ocr:chooseModel'),
-    removeModel: (modelId: string): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('ocr:removeModel', modelId),
-    revealModel: (): Promise<boolean> => ipcRenderer.invoke('ocr:revealModel'),
-    onModelProgress: (cb: (p: OcrModelProgress) => void): (() => void) => {
-      const listener = (_e: unknown, p: OcrModelProgress) => cb(p)
-      ipcRenderer.on('ocr:modelProgress', listener)
-      return () => ipcRenderer.removeListener('ocr:modelProgress', listener)
-    },
-    recognize: (req: OcrRecognizeRequest): Promise<OcrRecognizeResult> => ipcRenderer.invoke('ocr:recognize', req),
-    getCache: (key: string): Promise<OcrPageResult | null> => ipcRenderer.invoke('ocr:getCache', key),
-    setCache: (key: string, data: OcrPageResult): Promise<boolean> => ipcRenderer.invoke('ocr:setCache', key, data),
-  },
-  /**
-   * 语音合成 (TTS)：离线轻量模型管理与下载、文本音频合成
-   */
-  tts: ttsPreload,
   /**
    * 自动更新。渲染层不决定任何事：什么时候查、下没下完、能不能装，
    * 全由主进程的状态说了算，这里只转发。
@@ -492,10 +497,15 @@ const api = {
      */
     capture: (rect?: { x: number; y: number; width: number; height: number }): Promise<CaptureResult> =>
       ipcRenderer.invoke('window:capture', rect),
-    /** logo.svg 原文（运行时给任务栏 / 托盘图标染色用，见 lib/appIcon） */
+    /** logo.svg 原文（运行时画成壳上图标用，见 lib/appIcon） */
     logoSource: (): Promise<string> => ipcRenderer.invoke('app:logoSource'),
-    /** 把染色后的 PNG 设为窗口（任务栏）与托盘图标 */
+    /** 把渲染层画好的 PNG 设为窗口（任务栏）与托盘图标 */
     setAppIcon: (dataUrl: string): Promise<boolean> => ipcRenderer.invoke('app:setAppIcon', dataUrl),
+    setTrayUnread: (payload: {
+      icon: string
+      count: number
+      entries: Array<{ name: string; count: number }>
+    }): Promise<boolean> => ipcRenderer.invoke('app:setTrayUnread', payload),
     /** 一条系统级通知（Windows toast）：点击把主窗口叫到前台。守卫的警告与熔断用它 */
     notify: (payload: { title: string; body?: string }): Promise<{ ok: boolean; error?: string }> =>
       ipcRenderer.invoke('notify', payload),
@@ -636,31 +646,26 @@ const api = {
   },
 
   /**
-   * 上下文轨迹窗口（第三个 BrowserWindow，`?contextTrace=1` 分支，见 app/traceWindow）的
-   * **主窗口那一侧**。轨迹是**纯只读**的：主窗口把当前会话的原始数据整份推过去，轨迹
-   * 窗口没有任何回发通道。已经开着再 open 会聚焦并把数据换成新会话的。
+   * 开发者控制台：主窗口那侧用 open；控制台窗口那侧用 logs / onEntry。
+   * 日志缓冲在主进程（见 electron/app/devLogs），控制台晚开也能回放之前的日志。
    */
-  traceHost: {
-    /** 开轨迹窗口（payload = 当前会话数据）；已经开着就聚焦并换数据（reused: true） */
-    open: (payload: unknown): Promise<ExamOpenResult> => ipcRenderer.invoke('trace:open', payload),
-    /** 把当前会话数据推给轨迹窗口（主窗口侧随数据变化持续推） */
-    push: (payload: unknown): void => ipcRenderer.send('trace:push', payload),
-    /** 轨迹窗口关掉了（任何原因）；主窗口据此停止推送。返回取消订阅函数 */
-    onClosed: (cb: () => void): (() => void) => {
-      const listener = () => cb()
-      ipcRenderer.on('trace:windowClosed', listener)
-      return () => ipcRenderer.removeListener('trace:windowClosed', listener)
+  devConsole: {
+    /** 打开独立控制台窗口；已经开着就聚焦并回 reused */
+    open: (): Promise<DevConsoleOpenResult> => ipcRenderer.invoke('dev:open'),
+    /** 当前日志快照（仅控制台窗口可读） */
+    logs: (): Promise<DevLogEntry[]> => ipcRenderer.invoke('dev:logs'),
+    /** 订阅实时日志；返回取消订阅函数（组件卸载时必须调用） */
+    onEntry: (cb: (entry: DevLogEntry) => void): (() => void) => {
+      const listener = (_e: unknown, entry: DevLogEntry) => cb(entry)
+      ipcRenderer.on('dev:entry', listener)
+      return () => ipcRenderer.removeListener('dev:entry', listener)
     },
   },
 
-  /** 轨迹窗口那一侧：只收状态，没有任何写盘或回发通道 */
-  traceGuest: {
-    /** 订阅主窗口推来的会话数据；返回取消订阅函数（组件卸载时必须调用） */
-    onState: (cb: (payload: unknown) => void): (() => void) => {
-      const listener = (_e: unknown, payload: unknown) => cb(payload)
-      ipcRenderer.on('trace:state', listener)
-      return () => ipcRenderer.removeListener('trace:state', listener)
-    },
+  /** 设计预览内置服务：应用启动时已监听，这里只查状态 / 兜底拉起 */
+  designPreview: {
+    status: (): Promise<DesignPreviewStatus> => ipcRenderer.invoke('designPreview:status'),
+    ensure: (): Promise<DesignPreviewStatus> => ipcRenderer.invoke('designPreview:ensure'),
   },
 
   /**
@@ -677,6 +682,12 @@ const api = {
     fetch: (url: string): Promise<WebFetchResult> => ipcRenderer.invoke('web:fetch', url),
     /** 抓一个网络二进制（图片/PDF，web:fetchBinary）：字节以 base64 data URL 过 IPC，api.see 的取字节通道 */
     fetchBinary: (url: string): Promise<WebBinaryFetchResult> => ipcRenderer.invoke('web:fetchBinary', url),
+    /**
+     * 按 guest 的 webContents id 抓图（web:capture）：主进程走 CDP 强制出一帧，
+     * 所以隐藏/后台的网页也能截（渲染层的 webview.capturePage 在那种状态下回空图）。
+     */
+    capture: (wcId: number, rect?: WebCaptureRect): Promise<WebCaptureResult> =>
+      ipcRenderer.invoke('web:capture', wcId, rect ?? null),
   },
 
   /**
@@ -693,24 +704,41 @@ const api = {
   },
 
   /**
-   * 内置浏览器页签（见 src/components/learn/web 与 electron/app/webSession）。
-   * 两条都是主进程推、渲染层收：
-   * - onOpenTab —— 网页的弹窗 / target=_blank 要开的新页签（拦截与协议判定在主进程）；
-   * - onShortcut —— 焦点在网页里时按下的应用快捷键（Ctrl+Q/W/L），转发回来当 DOM 键用。
-   * - onGuestInput —— guest 里的鼠标指针事件（electron/guestPreload 上报），
-   *   渲染层据此在 <webview> 元素上合成可冒泡的 PointerEvent。
-   * 都返回取消订阅函数。
+   * 网页页签 / 智能体浏览器（见 src/components/learn/workspace 与 electron/app/webSession）。
+   * 主进程推、渲染层收，都返回取消订阅函数：
+   * - onOpenTab 弹窗 / target=_blank 要开的新页签（wcId 用来判断是不是智能体 guest）；
+   * - onGuestKey 焦点在网页里时按下的应用快捷键（整条组合，见 shared/keyForward），
+   *   渲染层据此**直接按组合调快捷键模块**（不做事件合成：合成事件要赌冒泡路径，
+   *   而这功能就是死在「什么都没发生、也没有报错」上的）；
+   * - setForwardKeys 反向的那一步：宿主把「当前登记着的绑定」推给主进程，
+   *   主进程才知道哪些组合该拦下来转发（改键后要重推）；
+   * - onGuestInput guest 里的鼠标指针事件（electron/guestPreload 上报），
+   *   渲染层据此在 <webview> 元素上合成可冒泡的 PointerEvent；
+   * - onPageMakeNode 页面右键菜单里点了「生成节点」：这张页面要落成拓扑图上的卡。
    */
   browser: {
-    onOpenTab: (cb: (url: string) => void): (() => void) => {
-      const listener = (_e: unknown, url: string): void => cb(url)
+    onOpenTab: (cb: (url: string, wcId?: number) => void): (() => void) => {
+      const listener = (_e: unknown, url: string, wcId?: number): void => cb(url, wcId)
       ipcRenderer.on('web:openTab', listener)
       return () => ipcRenderer.removeListener('web:openTab', listener)
     },
-    onShortcut: (cb: (key: string) => void): (() => void) => {
-      const listener = (_e: unknown, key: string): void => cb(key)
-      ipcRenderer.on('web:shortcut', listener)
-      return () => ipcRenderer.removeListener('web:shortcut', listener)
+    setForwardKeys: (combos: string[]): void => {
+      ipcRenderer.send('web:forward-keys', combos)
+    },
+    onGuestKey: (cb: (p: GuestKeyPayload) => void): (() => void) => {
+      const listener = (_e: unknown, p: GuestKeyPayload): void => cb(p)
+      ipcRenderer.on('web:guest-key', listener)
+      return () => ipcRenderer.removeListener('web:guest-key', listener)
+    },
+    onGuestDoubleMod: (cb: (kind: 'Shift' | 'Control') => void): (() => void) => {
+      const listener = (_e: unknown, kind: 'Shift' | 'Control'): void => cb(kind)
+      ipcRenderer.on('web:guest-double-mod', listener)
+      return () => ipcRenderer.removeListener('web:guest-double-mod', listener)
+    },
+    onGuestResetKeys: (cb: () => void): (() => void) => {
+      const listener = (): void => cb()
+      ipcRenderer.on('web:guest-reset-keys', listener)
+      return () => ipcRenderer.removeListener('web:guest-reset-keys', listener)
     },
     onGuestInput: (
       cb: (p: { wcId: number; type: string; button: number; buttons: number; x: number; y: number }) => void,
@@ -724,6 +752,12 @@ const api = {
       ipcRenderer.on('web:translate', listener)
       return () => ipcRenderer.removeListener('web:translate', listener)
     },
+    onPageMakeNode: (cb: (wcId: number) => void): (() => void) => {
+      const listener = (_e: unknown, wcId: number): void => cb(wcId)
+      ipcRenderer.on('web:page-make-node', listener)
+      return () => ipcRenderer.removeListener('web:page-make-node', listener)
+    },
+    ...webExtra.browserHooks,
     fastTranslate: (text: string, targetLang?: string): Promise<WebFastTranslateResult> =>
       ipcRenderer.invoke('web:fastTranslate', { text, targetLang }),
     /** 页面快照：Accessibility 树 → 带 ref 的可交互元素清单（browser.* 的「看」通道） */
@@ -818,10 +852,10 @@ const api = {
       ipcRenderer.invoke('base:files:write', p, content, opts),
     edit: (p: string, opts?: BaseFileEditOpts): Promise<BaseFileEditResult> =>
       ipcRenderer.invoke('base:files:edit', p, opts),
-    list: (p?: string): Promise<BaseFileListResult> =>
-      ipcRenderer.invoke('base:files:list', p),
-    stat: (p: string): Promise<BaseFileStatResult> =>
-      ipcRenderer.invoke('base:files:stat', p),
+    list: (p?: string, opts?: { trusted?: boolean }): Promise<BaseFileListResult> =>
+      ipcRenderer.invoke('base:files:list', p, opts),
+    stat: (p: string, opts?: { trusted?: boolean }): Promise<BaseFileStatResult> =>
+      ipcRenderer.invoke('base:files:stat', p, opts),
     mkdir: (p: string): Promise<BaseFileOpResult> =>
       ipcRenderer.invoke('base:files:mkdir', p),
     copy: (from: string, to: string, opts?: { overwrite?: boolean }): Promise<BaseFileOpResult> =>
@@ -837,21 +871,10 @@ const api = {
     },
   },
 
-  process: {
-    create: (opts: BaseProcessCreateOpts): Promise<BaseProcessCreateResult> => ipcRenderer.invoke('base:process:create', opts),
-    start: (id: string): Promise<BaseProcessStartResult> => ipcRenderer.invoke('base:process:start', id),
-    status: (id: string): Promise<BaseProcessStatusResult> => ipcRenderer.invoke('base:process:status', id),
-    output: (id: string, opts?: { offset?: number; reset?: boolean }): Promise<BaseProcessOutputResult> => ipcRenderer.invoke('base:process:output', id, opts),
-    wait: (id: string, opts?: BaseProcessWaitOpts): Promise<BaseProcessWaitResult> => ipcRenderer.invoke('base:process:wait', id, opts),
-    run: (opts: BaseProcessRunOpts): Promise<BaseProcessRunResult> => ipcRenderer.invoke('base:process:run', opts),
-    stop: (id: string, opts?: { timeoutMs?: number; force?: boolean }): Promise<BaseProcessStopResult> => ipcRenderer.invoke('base:process:stop', id, opts),
-    list: (): Promise<BaseProcessListResult> => ipcRenderer.invoke('base:process:list'),
-    get: (id: string): Promise<BaseProcessGetResult> => ipcRenderer.invoke('base:process:get', id),
-    delete: (id: string): Promise<BaseProcessDeleteResult> => ipcRenderer.invoke('base:process:delete', id),
-  },
+  process: processApi,
 
-  syncPermissions: (dirs: string[]): Promise<{ ok: boolean }> =>
-    ipcRenderer.invoke('base:permissions:sync', dirs),
+  /** MCP 客户端（stdio 子进程 / Streamable HTTP）：见 shared/ipc/mcp */
+  mcp: mcpApi,
 
   /**
    * 项目节点路径的文件操作（声明即授权）：请求里随行本次允许的 roots
@@ -891,20 +914,8 @@ const api = {
         return () => ipcRenderer.removeListener('base:files:changed', listener)
       },
     },
-    process: {
-      create: (opts: BaseProcessCreateOpts): Promise<BaseProcessCreateResult> => ipcRenderer.invoke('base:process:create', opts),
-      start: (id: string): Promise<BaseProcessStartResult> => ipcRenderer.invoke('base:process:start', id),
-      status: (id: string): Promise<BaseProcessStatusResult> => ipcRenderer.invoke('base:process:status', id),
-      output: (id: string, opts?: { offset?: number; reset?: boolean }): Promise<BaseProcessOutputResult> => ipcRenderer.invoke('base:process:output', id, opts),
-      wait: (id: string, opts?: BaseProcessWaitOpts): Promise<BaseProcessWaitResult> => ipcRenderer.invoke('base:process:wait', id, opts),
-      run: (opts: BaseProcessRunOpts): Promise<BaseProcessRunResult> => ipcRenderer.invoke('base:process:run', opts),
-      stop: (id: string, opts?: { timeoutMs?: number; force?: boolean }): Promise<BaseProcessStopResult> => ipcRenderer.invoke('base:process:stop', id, opts),
-      list: (): Promise<BaseProcessListResult> => ipcRenderer.invoke('base:process:list'),
-      get: (id: string): Promise<BaseProcessGetResult> => ipcRenderer.invoke('base:process:get', id),
-      delete: (id: string): Promise<BaseProcessDeleteResult> => ipcRenderer.invoke('base:process:delete', id),
-    },
-    syncPermissions: (dirs: string[]): Promise<{ ok: boolean }> =>
-      ipcRenderer.invoke('base:permissions:sync', dirs),
+    process: processApi,
+    mcp: mcpApi,
   },
   /** 局域网互联服务器与移动端文件传输 */
   lan: {
@@ -945,8 +956,14 @@ const api = {
   tools: {
     captureScreen: (): Promise<ScreenCaptureResult> => ipcRenderer.invoke('tools:capture-screen'),
     openScreenshot: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('screenshot:open'),
+    /** 把当前截图快捷键同步给系统级热键助手（改键后旧组合必须立即失效） */
+    setScreenshotShortcut: (combo: string): Promise<{ ok: boolean; error?: string }> =>
+      ipcRenderer.invoke('screenshot:set-shortcut', combo),
     getScreenshotImage: (): Promise<string | null> => ipcRenderer.invoke('screenshot:getImage'),
     getScreenshotSystemRects: (): Promise<Array<{ x: number; y: number; width: number; height: number }>> => ipcRenderer.invoke('screenshot:getSystemRects'),
+    // 输入法自动切换（vim 普通模式切英文直通，见 src/lib/imeSwitch）
+    imeGetActive: (): Promise<number | null> => ipcRenderer.invoke('ime:get'),
+    imeSetActive: (hkl: number): Promise<boolean> => ipcRenderer.invoke('ime:set', hkl),
     onScreenshotUpdate: (cb: (payload: { imageSrc: string; systemRects?: Array<{ x: number; y: number; width: number; height: number }> }) => void): (() => void) => {
       const handler = (_: unknown, data: { imageSrc: string; systemRects?: Array<{ x: number; y: number; width: number; height: number }> }) => cb(data)
       ipcRenderer.on('screenshot:update', handler)
@@ -975,6 +992,8 @@ const api = {
   },
 }
 
-export type MojiNative = typeof api
+export type UnyraNative = typeof api
+export type MojiNative = UnyraNative
 
+contextBridge.exposeInMainWorld('unyraNative', api)
 contextBridge.exposeInMainWorld('mojiNative', api)

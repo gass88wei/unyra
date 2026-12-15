@@ -7,8 +7,15 @@
  */
 
 import { useEffect, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
-import { Check, Palette, Sparkles } from 'lucide-react'
-import { type Appearance } from '../../lib/appearance'
+import { Palette } from 'lucide-react'
+import {
+  CARD_STACK_DEPTH_DEFAULT,
+  CARD_STACK_FEEL_DEFAULT,
+  CARD_STACK_MOTION_DEFAULT,
+  type Appearance,
+  type CardStackFeel,
+  type CardStackMotion,
+} from '../../lib/appearance'
 import {
   DEFAULT_CUSTOM_BACKGROUND,
   PRESET_GROUPS,
@@ -23,9 +30,9 @@ import { t, useLocale } from '../../i18n'
 import { pane } from '../Pane'
 import { AppearanceThemeSection } from './AppearanceThemeSection'
 import { AppearanceBackgroundSection } from './AppearanceBackgroundSection'
+import { AppearanceCardsSection } from './AppearanceCardsSection'
 import { AppearanceTypographySection } from './AppearanceTypographySection'
 import { AppearanceLocaleSection } from './AppearanceLocaleSection'
-import { AppearanceFeaturesSection } from './AppearanceFeaturesSection'
 
 interface Props {
   appearance: Appearance
@@ -282,13 +289,6 @@ export function AppearancePanel({
             <Palette size={16} className="text-seal" />
             <h2 className="text-[14px] font-semibold text-ink-strong">{t('外观与主题')}</h2>
           </div>
-          <p className="mt-1 text-[11.5px] text-ink-soft">
-            {t('自定义墨记的界面色彩、界面语言与辅助教学演示模式。')}
-          </p>
-        </div>
-        <div className="flex items-center gap-1.5 rounded-full border border-ok/40 bg-ok/10 px-2.5 py-1 text-[11px] text-ok-deep">
-          <Sparkles size={11} />
-          <span>{t('即时生效 · 自动保存')}</span>
         </div>
       </div>
 
@@ -335,6 +335,18 @@ export function AppearancePanel({
         />
       )}
 
+      {/* 消息气泡牌堆的 3D 手感 */}
+      {(!activeSubTab || activeSubTab === 'cards') && (
+        <AppearanceCardsSection
+          depth={appearance.cardStackDepth ?? CARD_STACK_DEPTH_DEFAULT}
+          feel={(appearance.cardStackFeel ?? CARD_STACK_FEEL_DEFAULT) as CardStackFeel}
+          motion={(appearance.cardStackMotion ?? CARD_STACK_MOTION_DEFAULT) as CardStackMotion}
+          onChange={onChange}
+          highlighted={isHighlighted('cards')}
+          highlightKey={getHighlightKey('cards')}
+        />
+      )}
+
       {/* 全局字体与文字描边 */}
       {(!activeSubTab || activeSubTab === 'typography') && (
         <AppearanceTypographySection
@@ -367,22 +379,6 @@ export function AppearancePanel({
           highlightKey={getHighlightKey('locale')}
         />
       )}
-
-      {/* 辅助与提示（教学演示模式） */}
-      {(!activeSubTab || activeSubTab === 'features') && (
-        <AppearanceFeaturesSection
-          teachingMode={appearance.teachingMode}
-          onChange={onChange}
-          highlighted={isHighlighted('features')}
-          highlightKey={getHighlightKey('features')}
-        />
-      )}
-
-      {/* 自动保存状态提示条 */}
-      <div className="flex items-center gap-1.5 rounded-lg border border-line bg-card/50 px-3 py-2 text-[11px] text-ink-soft">
-        <Check size={12} className="text-ok-deep stroke-[2.5]" />
-        <span>{t('外观改动即时生效并自动保存。')}</span>
-      </div>
     </div>
   )
 }

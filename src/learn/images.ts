@@ -6,7 +6,7 @@
  * 1. **取**：发请求前把历史里引用到的图读回来，拼成中立的 content 片段（见 ai/content）。
  *    读回来的 base64 进缓存——同一张图每一轮都要重放，不缓存就每轮读一次盘；
  * 2. **共用**：这份缓存是全应用**唯一**的一份图字节，键是 rel。聊天气泡、文档里的
- *    `moji:static` 引用、Agent 读图（res.read）都走它（见 learn/static 的 loadImageByRel）；
+ *    `moji:static` 引用、Agent 看图（api.see）都走它（见 learn/static 的 loadImageByRel）；
  * 3. **清**：删消息 / 删对话之后，把 `{目标}/images/` 里没人再引用的图删掉（pruneImages）。
  *    那已经是**旧目录**：新附件一律转存进 static/ 的资源库，成为目标的资产，
  *    不跟着消息的增删走。这里的清理只为迁移前的老数据保留。
@@ -17,12 +17,16 @@
 
 import type { ConversationMessage, MessageImage, PendingImage } from '../agent/types'
 import type { LearnStore } from './types'
-import { DOCS_DIR, IMAGES_DIR, nodeLayout } from './layout'
+import { IMAGES_DIR } from './v4/paths'
+import { goalDir } from './v4/paths'
 import { listUserDir, readUserImage, removeUserPath } from '../lib/storage'
 import { t } from '../i18n'
 
-/** 一条消息最多带几张图：再多模型也看不过来，token 更吃不消 */
-export const MAX_IMAGES = 6
+/**
+ * 一条消息最多带几张图：与消息气泡里的九宫格同数（9 张）。
+ * 再多模型也看不过来，token 更吃不消；界面上也正好排满 3×3。
+ */
+export const MAX_IMAGES = 9
 
 /** 单张原图上限。超过就拒绝，而不是硬压——几千万像素的图压起来也要几秒 */
 export const MAX_SOURCE_BYTES = 12 * 1024 * 1024
@@ -48,13 +52,9 @@ export const MIME_EXT: Record<string, string> = {
 /** 重新编码统一用 webp：同画质下比 jpeg 小、比 png 小得多，三家协议都收 */
 const REENCODE_MIME = 'image/webp'
 
-/** 一个目标里的图片目录；目标目录就是根节点的目录（见 files.ts 的 nodeLayout） */
+/** 一个目标里的图片目录：`goals/{goalId}/images`（V4 UUID 路径，与标题无关） */
 export function goalImagesDir(store: LearnStore, goalId: string): string | null {
-  const rootId = store.goals.find((g) => g.id === goalId)?.rootNodeId
-  if (!rootId) return null
-  const layout = nodeLayout(store).get(rootId)
-  if (!layout) return null
-  return `${DOCS_DIR}/${layout.dir.join('/')}/${IMAGES_DIR}`
+  return store.goals.some((g) => g.id === goalId) ? `${goalDir(goalId)}/${IMAGES_DIR}` : null
 }
 
 export interface Loaded {

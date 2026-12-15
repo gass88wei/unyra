@@ -1,33 +1,55 @@
 /**
- * 这个文件负责应用图标与应用菜单：窗口与托盘上那枚图标从哪来、运行时染色的结果怎么应用，
+ * 这个文件负责应用图标与应用菜单：窗口与托盘上那枚图标从哪来、运行时画出的结果怎么应用，
  * 以及那份「只为把 Ctrl+W / Ctrl+Q 让出来」的编辑菜单。
  */
-import { Menu, nativeImage } from 'electron'
+import { BrowserWindow, Menu, nativeImage } from 'electron'
 import path from 'node:path'
 import { t } from '../i18n'
 import { isDev } from './startup'
 
-/* 把染色后的图标应用出去那件事住在 ./applyIcon：它要碰托盘，而托盘要用本文件的 appIcon()，
+/* 把画好的图标应用出去那件事住在 ./applyIcon：它要碰托盘，而托盘要用本文件的 appIcon()，
    放这儿两边就成环（转出也不行——转出同样是一条 import 边）。用它的 ipc.ts 直接引那一份。 */
 
 /**
  * 应用图标。
  *
  * dev 下渲染层由 Vite 直接服务 public/，生产构建会把 public/ 整份拷进 dist/，
- * 两种运行方式各取一处；图标只有 public/logo.png 一份，不另存副本——
- * 壳上显示的 logo 因此与应用内那个（src/components/Logo.tsx）永远是同一个。
+ * 两种运行方式各取一处；图标只有 public/ 下那两份位图，不另存副本——它们都是
+ * public/logo.svg 的光栅化结果（npm run icons 生成）：logo.png 是品牌原图，
+ * logo-badge.png 是「圆角底板 + 标志」的任务栏 / 托盘版（默认浅色纸色，运行时随主题）。
+ * 界面里那枚字标由 src/components/Logo.tsx 内联同一份矢量绘制，所以壳上与窗口里永远是同一枚标志。
  */
-function appIconPath(): string {
-  return path.join(__dirname, '..', isDev ? 'public' : 'dist', 'logo.png')
+function assetPath(name: string): string {
+  return path.join(__dirname, '..', isDev ? 'public' : 'dist', name)
 }
 
-export function appIcon(): Electron.NativeImage {
-  const img = nativeImage.createFromPath(appIconPath())
+function bitmap(name: string): Electron.NativeImage {
+  const img = nativeImage.createFromPath(assetPath(name))
   // 读不到就给一张空图：窗口图标缺一个不至于让应用起不来
   return img.isEmpty() ? nativeImage.createEmpty() : img
 }
 
-/** 运行时给图标染色的 SVG 原文：与 appIconPath 同一目录（开发时 public，打包后 dist） */
+/** 品牌原图：favicon、通知、气泡，以及其他不该垫底板的位置。 */
+export function appIcon(): Electron.NativeImage {
+  return bitmap('logo.png')
+}
+
+/**
+ * 任务栏 / 托盘图标：带圆角底板的那一版。
+ *
+ * 只在这两处用：深色任务栏上透明底标志容易糊成一块，底板把轮廓托出来；
+ * 界面字标、favicon、通知仍然走 appIcon()。
+ *
+ * macOS 的托盘是菜单栏 template image（系统按明暗自动反色），底板会变成一块
+ * 不随系统走的色块；dock 也按平台惯例保持品牌原图，所以那边退回 appIcon()。
+ */
+export function appTaskbarIcon(): Electron.NativeImage {
+  if (process.platform === 'darwin') return appIcon()
+  const badge = bitmap('logo-badge.png')
+  return badge.isEmpty() ? appIcon() : badge
+}
+
+/** 运行时画图标用的 SVG 原文：与 appIcon 的位图同一目录（开发时 public，打包后 dist） */
 export function logoSvgPath(): string {
   return path.join(__dirname, '..', isDev ? 'public' : 'dist', 'logo.svg')
 }
@@ -77,8 +99,30 @@ export function rebuildAppMenu(): void {
           { role: 'toggleDevTools', label: t('开发者工具') },
           { type: 'separator' },
           { role: 'resetZoom', label: t('实际大小') },
-          { role: 'zoomIn', label: t('放大') },
-          { role: 'zoomOut', label: t('缩小') },
+          /*
+           * 放大 / 缩小**不挂原生加速键**：role: zoomIn / zoomOut 自带的 Ctrl+= / Ctrl+-
+           * 会在浏览器进程先一步吃掉按键，渲染层收不到，而且改键后的旧组合仍会生效
+           * （见 lib/shortcuts 的 source.foldCurrent / unfoldCurrent）。这里改成普通菜单项，
+           * 缩放只走菜单点击；键盘上的 Ctrl+- / Ctrl+= 交给渲染层按当前绑定处理。
+           */
+          {
+            label: t('放大'),
+            click: (_item, win) => {
+              if (win instanceof BrowserWindow) {
+                const wc = win.webContents
+                wc.setZoomLevel(wc.getZoomLevel() + 0.5)
+              }
+            },
+          },
+          {
+            label: t('缩小'),
+            click: (_item, win) => {
+              if (win instanceof BrowserWindow) {
+                const wc = win.webContents
+                wc.setZoomLevel(wc.getZoomLevel() - 0.5)
+              }
+            },
+          },
           { type: 'separator' },
           {
             /*

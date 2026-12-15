@@ -3,7 +3,8 @@
  * 手势（Gesture）：中键或空格+左键平移、节点拖动（含多选整组拖与垃圾桶删除）、
  * 连线（大纲目标项菱形口认领 portKey / 圆把手普通连线）、palette 落地（按类型认宿主，
  * 离开过列表才建节点）、拉框多选。另有双击（适应画布 / 聚焦阅读位）、右键菜单、
- * 键盘（Escape / Ctrl+Z / Delete）、空格抓手、候选落点高亮（candidateIds）。
+ * 键盘（Escape / Delete）、空格抓手、候选落点高亮（candidateIds）。Ctrl+Z 由
+ * 工作区的 useExplorerUndo 在 window 上统一接（画布不再自己处理，否则一次按键会撤两步）。
  * port 认领逻辑（portKey 落树边只下游侧）是敏感区，搬运一行未动。
  */
 
@@ -11,8 +12,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Dispatch, RefObject, SetStateAction } from 'react'
 import type { HeightOf } from '../../../learn/structure'
 import { cardWidthOf, type EdgeStyle } from '../../../learn/structure'
-import { docIdOfOutlineUuid, type GNodeKind } from '../../../learn/nodeKinds'
+import { docIdOfOutlineUuid } from '../../../learn/outlineId'
+import type { NodeKind } from '../../../learn/v4/types'
 import { t } from '../../../i18n'
+import { clientToLocal, dropAnchorAt, ghostSizeOf } from './canvasCoords'
 import { PALETTE, type ChannelResult, type Gesture, type MenuState } from './canvasTypes'
 import {
   edgeAt,
@@ -62,7 +65,6 @@ export interface CanvasPointerDeps {
   toWorld: (clientX: number, clientY: number) => { x: number; y: number }
   isOverTrash: (clientX: number, clientY: number) => boolean
   /* ---------- useCanvasActions ---------- */
-  undo: () => void
   report: (r: ChannelResult) => boolean
   removeNode: (uuid: string) => void
   onSlotClick: (parentId: string, key: string) => void
@@ -76,7 +78,7 @@ export interface CanvasPointerDeps {
   onDisconnect?: (fromUuid: string, toUuid: string) => ChannelResult
   /** 节点落地（统一通道）：palette 拖出落地时建实体 */
   onCreateNode?: (
-    kind: GNodeKind,
+    kind: NodeKind,
     under: string | null,
     at?: { x: number; y: number },
     extra?: Record<string, unknown>,
@@ -114,7 +116,6 @@ export function useCanvasPointer({
   focusCard,
   toWorld,
   isOverTrash,
-  undo,
   report,
   removeNode,
   onSlotClick,
@@ -148,7 +149,7 @@ export function useCanvasPointer({
   const [linkSlot, setLinkSlot] = useState<string | null>(null)
   /** 从列表拖出来的那一下：指针的屏幕坐标 */
   const [paletteAt, setPaletteAt] = useState<{ x: number; y: number } | null>(null)
-  const [paletteKind, setPaletteKind] = useState<GNodeKind | null>(null)
+  const [paletteKind, setPaletteKind] = useState<NodeKind | null>(null)
   /** 正拖着一个节点在垃圾桶上方 */
   const [overTrash, setOverTrash] = useState(false)
   /** 空格按住时左键也能拖画布（见 onPointerDown） */
@@ -170,38 +171,42 @@ export function useCanvasPointer({
    */
   const candidateIds = useMemo(() => {
     if (paletteKind) {
-      const wants: GNodeKind[] =
+      const wants: NodeKind[] =
         paletteKind === 'doc'
           ? ['outline', 'video', 'file']
           : paletteKind === 'outline'
             ? ['doc', 'outline', 'file']
             : paletteKind === 'video'
               ? ['doc'] // 视频节点可落在文档之下或空白处
-              : paletteKind === 'file'
-                ? ['doc', 'note', 'superdoc', 'exam']
-                : ['doc']
+              : paletteKind === 'classroom'
+                ? ['doc', 'superdoc']
+                : paletteKind === 'file'
+                  ? ['doc', 'note', 'superdoc', 'exam', 'classroom']
+                  : ['doc', 'classroom']
       return new Set(cards.filter((c) => wants.includes(c.kind)).map((c) => c.uuid))
     }
     const g = gestureRef.current
     if (g?.mode === 'link') {
       // fromKind 收进局部量再比较：ref 只读一次（同一访问模式的警告少一条是一条）
       const fk = g.fromKind
-      const wants: GNodeKind[] | null =
+      const wants: NodeKind[] | null =
         fk === 'outline'
           ? ['doc', 'outline']
           : fk === 'video'
             ? ['doc']
             : fk === 'doc'
-              ? ['outline', 'video', 'project', 'note', 'exam', 'superdoc', 'file']
-              : fk === 'project'
-                ? ['doc'] // 项目只能挂到文档之下：从项目卡拉出去，文档卡是唯一落点
-                : fk === 'exam' || fk === 'superdoc'
-                  ? ['note', 'file']
-                  : fk === 'note'
-                    ? ['file']
-                    : fk === 'file'
-                      ? ['outline', 'doc', 'note', 'superdoc', 'exam']
-                      : null
+              ? ['outline', 'video', 'project', 'note', 'exam', 'superdoc', 'file', 'classroom']
+              : fk === 'classroom'
+                ? ['note', 'exam', 'superdoc', 'file']
+                : fk === 'project'
+                  ? ['doc'] // 项目只能挂到文档之下：从项目卡拉出去，文档卡是唯一落点
+                  : fk === 'exam' || fk === 'superdoc'
+                    ? ['note', 'file', 'classroom']
+                    : fk === 'note'
+                      ? ['file', 'classroom']
+                      : fk === 'file'
+                        ? ['outline', 'doc', 'note', 'superdoc', 'exam', 'classroom']
+                        : null
       // 从大纲拉到大纲：自己那张不算落点（连自己没有意义）
       return wants
         ? new Set(cards.filter((c) => wants.includes(c.kind) && c.uuid !== g.from).map((c) => c.uuid))
@@ -286,7 +291,7 @@ export function useCanvasPointer({
 
       const paletteEl = target.closest<HTMLElement>('[data-palette-kind]')
       if (paletteEl) {
-        const kind = paletteEl.dataset.paletteKind as GNodeKind
+        const kind = paletteEl.dataset.paletteKind as NodeKind
         gestureRef.current = { mode: 'palette', kind }
         setPaletteKind(kind)
         setPaletteAt({ x: e.clientX, y: e.clientY })
@@ -549,7 +554,7 @@ export function useCanvasPointer({
           const fromCard = cards.find((c) => c.uuid === g.from)
           const toCard = target
           const kinds = [fromCard?.kind, toCard.kind]
-          const isPair = (a: GNodeKind, b: GNodeKind) => kinds.includes(a) && kinds.includes(b)
+          const isPair = (a: NodeKind, b: NodeKind) => kinds.includes(a) && kinds.includes(b)
           if (isPair('outline', 'doc')) {
             const outline = fromCard?.kind === 'outline' ? g.from : target.uuid
             const doc = fromCard?.kind === 'doc' ? g.from : target.uuid
@@ -565,10 +570,26 @@ export function useCanvasPointer({
              */
             if (g.slotKey && fromCard?.kind === 'outline') tryConnect(g.from, target.uuid, g.slotKey)
             else tryConnect(target.uuid, g.from)
-          } else if (isPair('doc', 'note') || isPair('doc', 'exam') || isPair('doc', 'superdoc') || isPair('doc', 'project')) {
-            const doc = fromCard?.kind === 'doc' ? g.from : target.uuid
-            const widget = fromCard?.kind === 'doc' ? target.uuid : g.from
-            tryConnect(doc, widget)
+          } else if (
+            isPair('doc', 'note') ||
+            isPair('doc', 'exam') ||
+            isPair('doc', 'superdoc') ||
+            isPair('doc', 'project') ||
+            isPair('doc', 'classroom') ||
+            isPair('superdoc', 'classroom')
+          ) {
+            const parent = (fromCard?.kind === 'doc' || fromCard?.kind === 'superdoc') ? g.from : target.uuid
+            const child = (fromCard?.kind === 'doc' || fromCard?.kind === 'superdoc') ? target.uuid : g.from
+            tryConnect(parent, child)
+          } else if (
+            isPair('classroom', 'note') ||
+            isPair('classroom', 'exam') ||
+            isPair('classroom', 'superdoc') ||
+            isPair('classroom', 'file')
+          ) {
+            const classroom = fromCard?.kind === 'classroom' ? g.from : target.uuid
+            const child = fromCard?.kind === 'classroom' ? target.uuid : g.from
+            tryConnect(classroom, child)
           } else if (isPair('exam', 'note')) {
             const exam = fromCard?.kind === 'exam' ? g.from : target.uuid
             const note = fromCard?.kind === 'exam' ? target.uuid : g.from
@@ -577,11 +598,11 @@ export function useCanvasPointer({
             const sdoc = fromCard?.kind === 'superdoc' ? g.from : target.uuid
             const note = fromCard?.kind === 'superdoc' ? target.uuid : g.from
             tryConnect(sdoc, note)
-          } else if (fromCard?.kind === 'file') {
+          } else if (fromCard?.kind === 'file' || fromCard?.kind === 'web') {
             if (['outline', 'doc', 'note', 'superdoc', 'exam'].includes(target.kind)) {
               tryConnect(g.from, target.uuid)
             }
-          } else if (target.kind === 'file') {
+          } else if (target.kind === 'file' || target.kind === 'web') {
             if (['doc', 'note', 'superdoc', 'exam'].includes(fromCard?.kind ?? '')) {
               tryConnect(g.from, target.uuid)
             } else if (fromCard?.kind === 'outline') {
@@ -642,6 +663,12 @@ export function useCanvasPointer({
          */
         if (PALETTE.includes(g.kind)) {
           const world2 = toWorld(e.clientX, e.clientY)
+          /*
+           * 拖影是**以指针为中心**画的（CanvasPaletteGhost：left = x - 宽/2、top = y - 高/2），
+           * 所以落点也按中心换算回左上角（dropAnchorAt）。以前直接拿指针当左上角，
+           * 松手后卡就跳半个卡高、往右下偏半张宽，看着像「坐标错位」。
+           */
+          const dropAt = dropAnchorAt(world2, ghostSizeOf(g.kind).width, ghostSizeOf(g.kind).height)
           const target = hitTest(cards, world2.x, world2.y, height)
           if (!onCreateNode) return
           // 视频节点：可落在文档之下作为下游，也可拖到空白处独立放置
@@ -650,12 +677,12 @@ export function useCanvasPointer({
               onToast?.(t('视频节点只能挂在文档之下或放在空白处'))
               return
             }
-            const r = onCreateNode('video', target ? target.uuid : null, world2)
+            const r = onCreateNode('video', target ? target.uuid : null, dropAt)
             if ('error' in r) {
               onToast?.(r.error)
               return
             }
-            writePos(r.uuid, world2.x, world2.y)
+            writePos(r.uuid, dropAt.x, dropAt.y)
             setSelectedId(r.uuid)
             onToast?.(t('已创建视频节点：在第二行输入视频唯一标识，点击标题打开视频 Tab'))
             return
@@ -670,7 +697,7 @@ export function useCanvasPointer({
               onToast?.(r.error)
               return
             }
-            writePos(r.uuid, world2.x, world2.y)
+            writePos(r.uuid, dropAt.x, dropAt.y)
             setSelectedId(r.uuid)
             onToast?.(t('已在这张大纲之下开了新的一层：目标项写在大纲卡上，往下挂文档或再开一层'))
             return
@@ -680,31 +707,33 @@ export function useCanvasPointer({
             if (g.kind === 'doc') {
               // 文档能挂进大纲之下，也能挂在视频节点之下（与发光的候选同一口径，见 candidateIds）
               under = target.kind === 'outline' || target.kind === 'video' ? target.uuid : null
+            } else if (g.kind === 'classroom') {
+              under = target.kind === 'doc' || target.kind === 'superdoc' ? target.uuid : null
             } else if (g.kind === 'outline') {
-              // 大纲拖到文档上 = 给它补一份大纲（附身，node.outline）
+              // 大纲拖到文档上 = 给它补一份附身大纲
               under = target.kind === 'doc' ? target.uuid : null
             } else if (g.kind === 'file') {
-              under = ['doc', 'note', 'superdoc', 'exam'].includes(target.kind) ? target.uuid : null
+              under = ['doc', 'note', 'superdoc', 'exam', 'classroom'].includes(target.kind) ? target.uuid : null
             } else {
-              // 挂件：拖到文档卡 = 绑到它；拖到大纲卡 = 绑到那张大纲的宿主文档（游离大纲没有宿主，接不住）
+              // 挂件：拖到文档卡或课堂卡 = 绑到它
               under =
-                target.kind === 'doc'
+                target.kind === 'doc' || target.kind === 'classroom'
                   ? target.uuid
                   : target.kind === 'outline' && !target.free
                     ? docIdOfOutlineUuid(target.uuid)
                     : null
             }
             if (!under) {
-              onToast?.(t('这种组合连不成：文档拖到大纲卡上，大纲拖到文档卡或大纲卡上，挂件拖到文档卡上，再不然拖到空白处'))
+              onToast?.(t('这种组合连不成：文档拖到大纲卡上，大纲拖到文档卡或大纲卡上，课堂拖到文档卡上，挂件拖到文档或课堂卡上，再不然拖到空白处'))
               return
             }
           }
-          const r = onCreateNode(g.kind, under, under ? undefined : world2)
+          const r = onCreateNode(g.kind, under, under ? undefined : dropAt)
           if ('error' in r) {
             onToast?.(r.error)
             return
           }
-          if (!under) writePos(r.uuid, world2.x, world2.y)
+          if (!under) writePos(r.uuid, dropAt.x, dropAt.y)
           setSelectedId(r.uuid)
           onToast?.(
             g.kind === 'note'
@@ -717,9 +746,11 @@ export function useCanvasPointer({
                     ? t('已建一张独立的大纲卡：目标项写在卡上，往下挂文档或再开一层大纲')
                     : g.kind === 'project'
                       ? t('已建一枚项目节点：右键卡片 →「设置路径」声明一条真实路径，之后 agent 可以读写它下面的所有文件')
-                      : g.kind === 'file'
-                        ? t('已建文件节点「{0}」', r.title || '')
-                        : t('已建文档「{0}」：点标题打开写正文', r.title || ''),
+                      : g.kind === 'classroom'
+                        ? t('已建课堂「{0}」：点标题打开 16:9 连续播放课件', r.title || '')
+                        : g.kind === 'file'
+                          ? t('已建文件节点「{0}」', r.title || '')
+                          : t('已建文档「{0}」：点标题打开写正文', r.title || ''),
           )
         }
       }
@@ -770,9 +801,16 @@ export function useCanvasPointer({
       setMultiIds(null)
       setSelectedId(uuid)
       setMenuText(card.note ?? '')
-      setMenu({ x: e.clientX, y: e.clientY, uuid, mode: 'actions' })
+      /*
+       * 菜单是画布容器里的 absolute，它的 left/top 得是**容器内部坐标**。
+       * 直接把 clientX/clientY 塞进去，只要容器外面有一层平移/缩放，菜单就会
+       * 离开鼠标（历史上低 90px、偏 50px 就是这个）。统一走 clientToLocal。
+       */
+      const el = containerRef.current
+      const at = el ? clientToLocal(el, e.clientX, e.clientY) : { x: e.clientX, y: e.clientY }
+      setMenu({ x: at.x, y: at.y, w: el?.clientWidth, h: el?.clientHeight, uuid, mode: 'actions' })
     },
-    [cards, setMultiIds, setSelectedId, setMenu, setMenuText, tourOpen],
+    [cards, containerRef, setMultiIds, setSelectedId, setMenu, setMenuText, tourOpen],
   )
 
   /* ---------- 键盘 ---------- */
@@ -790,11 +828,6 @@ export function useCanvasPointer({
        * 按键会冒上来。不拦的话，写注释时按个退格就会把**当前选中的节点**删掉。
        */
       if (isTextEntryTarget(e.target)) return
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
-        e.preventDefault()
-        undo()
-        return
-      }
       if (e.key !== 'Delete' && e.key !== 'Backspace') return
       if (selectedEdge) {
         e.preventDefault()
@@ -814,7 +847,7 @@ export function useCanvasPointer({
       setMultiIds(null)
       setMenu(null)
     },
-    [cards, undo, onToast, removeNode, multiIds, onDisconnect, report, selectedEdge, selectedId, setMultiIds, setSelectedId, setMenu, setSelectedEdge, tourOpen],
+    [removeNode, multiIds, onDisconnect, report, selectedEdge, selectedId, setMultiIds, setSelectedId, setMenu, setSelectedEdge, tourOpen],
   )
   return {
     onPointerDown,

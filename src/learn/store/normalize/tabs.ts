@@ -1,10 +1,12 @@
 /** 页签与本地文件列表的反序列化：指向已不存在的东西的页签一律丢掉，本地文件只校验形状、不查磁盘。 */
 
+import { isAlwaysPinnedRef, newBlankKey, newWebKey, tabKey } from '../../tabs'
 import type { DocScroll, DocView, FavoriteItem, FavoriteRef, KnowledgeNode, LearnTab, LocalFile, TabRef } from '../../types'
 import type { Exam } from '../../exam'
+import type { AgentProfileId } from '../../../agent/agentProfile'
 import { sortLocalFiles } from '../../localfiles'
-import { newBlankKey, newWebKey, tabKey } from '../../tabs'
 import { favoriteKey } from '../../favorites'
+import { isSafeAgentBrowserScope } from '../../../../shared/agentWebScope'
 
 /* ---------- 页签与本地文件列表 ---------- */
 
@@ -23,14 +25,29 @@ export function normalizeTab(raw: unknown, byId: Map<string, KnowledgeNode>): Le
   const r = raw as Record<string, unknown>
   const ref = normalizeTabRef(r.ref, byId)
   if (!ref) return null
-  const view: DocView | undefined = r.view === 'source' || r.view === 'preview' ? r.view : undefined
-  if (view && 'kind' in ref && !('view' in ref)) {
-    (ref as any).view = view
-  }
+  // 视图只住在页签上（LearnTab.view）：老 state.json 里的视图（页签层或 ref 层都有，
+  // 对偶页签时代的遗留）在这里收拢到页签层、ref 上的剥掉；页签 id 由 tabKey 重算——
+  // 同一份文档的两枚对偶页签从此撞成同一枚，由 normalizeDocs 的「同 id 只认第一次」去重合并。
+  const rawRef = (r.ref ?? {}) as Record<string, unknown>
+  const view: DocView | undefined =
+    r.view === 'source' || r.view === 'preview'
+      ? r.view
+      : rawRef.view === 'source' || rawRef.view === 'preview'
+        ? rawRef.view
+        : undefined
+  const id = tabKey(ref)
+  const pinned = isAlwaysPinnedRef(ref)
+    ? true
+    : r.pinned === true
+      ? true
+      : r.pinned === false
+        ? false
+        : undefined
   return {
-    id: tabKey(ref),
+    id,
     ref,
     ...(view ? { view } : {}),
+    ...(pinned !== undefined ? { pinned } : {}),
     createdAt:
       typeof r.createdAt === 'number' && Number.isFinite(r.createdAt) ? r.createdAt : Date.now(),
   }
@@ -39,70 +56,152 @@ export function normalizeTab(raw: unknown, byId: Map<string, KnowledgeNode>): Le
 function normalizeTabRef(raw: unknown, byId: Map<string, KnowledgeNode>): TabRef | null {
   if (!raw || typeof raw !== 'object') return null
   const r = raw as Record<string, unknown>
-  const v: { view?: 'source' | 'preview' } =
-    r.view === 'source' || r.view === 'preview' ? { view: r.view } : {}
   if (r.kind === 'local') {
-    return typeof r.path === 'string' && r.path
-      ? { kind: 'local', path: r.path, ...(typeof r.title === 'string' && r.title ? { title: r.title } : {}), ...v }
-      : null
+    if (!(typeof r.path === 'string' && r.path)) return null
+    return {
+      kind: 'local',
+      path: r.path,
+      ...(typeof r.title === 'string' && r.title ? { title: r.title } : {}),
+      ...(typeof r.fileNodeId === 'string' && r.fileNodeId ? { fileNodeId: r.fileNodeId } : {}),
+      ...(typeof r.goalId === 'string' && r.goalId ? { goalId: r.goalId } : {}),
+    }
   }
   // 网页页签不挂节点：只认 http(s) 与空（起始页）；身份 key 缺了现场补一枚（页签各自独立）
   if (r.kind === 'web') {
     const url = typeof r.url === 'string' ? r.url : ''
     if (url && !/^https?:\/\//i.test(url)) return null
-    return { kind: 'web', url, key: typeof r.key === 'string' && r.key ? r.key : newWebKey() }
+    const key = typeof r.key === 'string' && r.key ? r.key : newWebKey()
+    const owner = r.owner === 'agent' ? 'agent' : undefined
+    if (owner === 'agent') {
+      // agent 页签的作用域是数据隔离的根：id 不合法就不收，绝不回落成用户页签
+      const agentId = typeof r.agentId === 'string' ? r.agentId : ''
+      if (!isSafeAgentBrowserScope(agentId)) return null
+      return { kind: 'web', url, key, owner: 'agent', agentId }
+    }
+    return { kind: 'web', url, key }
   }
-  // 设置页、用量页与日程表：全局各只有一份，没有需要校验的「指向」，形状对就收下
-  if (r.kind === 'settings' || r.kind === 'usage' || r.kind === 'schedule') return { kind: r.kind }
+  // 设置页、用户页、终端页、用量页与日程表：全局各只有一份，没有需要校验的「指向」，形状对就收下
+  if (r.kind === 'settings' || r.kind === 'user' || r.kind === 'terminal' || r.kind === 'usage' || r.kind === 'schedule') return { kind: r.kind }
+  // 插件配置页：pluginId 是 uuid 目录名，pageId 是插件内页 id；缺 pluginId 的丢掉
+  if (r.kind === 'pluginPage') {
+    const pluginId = typeof r.pluginId === 'string' ? r.pluginId.trim() : ''
+    if (!pluginId) return null
+    const pageId = typeof r.pageId === 'string' && r.pageId.trim() ? r.pageId.trim() : undefined
+    return { kind: 'pluginPage', pluginId, ...(pageId ? { pageId } : {}) }
+  }
   // 视频学习（实验）：同样全局一份。绑定到目标的视频页签带 goalId（页签组的归属判据，
   // 见 groups/goals 的 video 分支）；它不是身份（tabKey 只看 videoId），形状不对就丢掉
   if (r.kind === 'video') {
     const videoId = typeof r.videoId === 'string' && r.videoId.trim() ? r.videoId.trim() : ''
+    const nodeId =
+      typeof r.nodeId === 'string' && r.nodeId.trim()
+        ? r.nodeId.trim()
+        : typeof r.videoNodeId === 'string' && r.videoNodeId.trim()
+          ? r.videoNodeId.trim()
+          : ''
     const goalId = typeof r.goalId === 'string' && r.goalId.trim() ? r.goalId.trim() : ''
-    return videoId
-      ? { kind: 'video', videoId, ...(goalId ? { goalId } : {}) }
-      : { kind: 'video' }
+    return nodeId
+      ? { kind: 'video', nodeId, ...(videoId ? { videoId } : {}), ...(goalId ? { goalId } : {}) }
+      : videoId
+        ? { kind: 'video', videoId, ...(goalId ? { goalId } : {}) }
+        : { kind: 'video' }
   }
   // 插件文档页签：纯静态文档，没有可校验的指向
-  if (r.kind === 'pluginDoc') return { kind: r.kind }
   // 记忆页签一枚目标一份：goalId 缺了（或不是字符串）就没法认领，丢弃
   if (r.kind === 'mind') {
     const goalId = typeof r.goalId === 'string' ? r.goalId : ''
     return goalId ? { kind: 'mind', goalId } : null
   }
-  if (r.kind === 'agentSettings') return { kind: r.kind }
+  // 内置提示词只读页签：文件是否还在由页面渲染时判断，这里只校验形状
+  if (r.kind === 'prompt') {
+    const agentId = typeof r.agentId === 'string' ? r.agentId.trim() : ''
+    const fileId = typeof r.fileId === 'string' ? r.fileId.trim() : ''
+    const title = typeof r.title === 'string' ? r.title.trim() : ''
+    if (!agentId || !fileId) return null
+    return {
+      kind: 'prompt',
+      agentId: agentId as AgentProfileId,
+      layer: r.layer === 'work' ? 'work' : 'role',
+      fileId,
+      title: title || fileId,
+    }
+  }
+  // 旧「智能体设置」页签（那枚全局的超级导师设置，kind 已删）：并入统一设置页的智能体分页
+  if (r.kind === 'agentSettings') return { kind: 'settings' }
+  // 单智能体设置页签：agentId 是认领它的全部身份，缺了就没法显示是谁的设置，丢弃
+  if (r.kind === 'agentProfile') {
+    const agentId = typeof r.agentId === 'string' ? r.agentId.trim() : ''
+    return agentId ? { kind: 'agentProfile', agentId: agentId as AgentProfileId } : null
+  }
+  if (r.kind === 'classroom') {
+    const nodeId =
+      typeof r.nodeId === 'string' && r.nodeId.trim()
+        ? r.nodeId.trim()
+        : typeof r.classroomId === 'string' && r.classroomId.trim()
+          ? r.classroomId.trim()
+          : ''
+    const goalId = typeof r.goalId === 'string' && r.goalId ? r.goalId : undefined
+    return nodeId ? { kind: 'classroom', nodeId, ...(goalId ? { goalId } : {}) } : null
+  }
+  if (r.kind === 'agentTeam') {
+    const goalId = typeof r.goalId === 'string' && r.goalId.trim() ? r.goalId.trim() : undefined
+    return { kind: 'agentTeam', ...(goalId ? { goalId } : {}) }
+  }
   if (r.kind === 'blank') {
     return { kind: 'blank', key: typeof r.key === 'string' && r.key ? r.key : newBlankKey() }
+  }
+  // 大纲导读（只读页签）：认大纲成员 id。不查宿主节点在不在——宿主没了页签还开着时
+  // 由渲染层说一句「这份大纲已经不在了」（与试卷副本同一待遇）
+  if (r.kind === 'guide') {
+    const nodeId =
+      typeof r.nodeId === 'string' && r.nodeId
+        ? r.nodeId
+        : typeof r.outlineId === 'string' && r.outlineId
+          ? r.outlineId.startsWith('o:')
+            ? r.outlineId
+            : `o:${r.outlineId}`
+          : ''
+    const goalId = typeof r.goalId === 'string' && r.goalId ? r.goalId : undefined
+    return nodeId ? { kind: 'guide', nodeId, ...(goalId ? { goalId } : {}) } : null
   }
   const nodeId = typeof r.nodeId === 'string' ? r.nodeId : ''
   if (r.kind === 'outline') {
     const goalId = typeof r.goalId === 'string' && r.goalId ? r.goalId : undefined
     return nodeId ? { kind: 'outline', nodeId, ...(goalId ? { goalId } : {}) } : null
   }
-  const node = byId.get(nodeId)
-  if (!node) return null
-  if (r.kind === 'teach') return { kind: 'teach', nodeId, ...v }
+  // 试卷：nodeId 就是试卷节点；旧形状的 examId 兜底。attemptId 缺失 = 打开卷子原件。
+  if (r.kind === 'exam') {
+    const examId =
+      nodeId || (typeof r.examId === 'string' && r.examId ? r.examId : '')
+    const attemptId = typeof r.attemptId === 'string' && r.attemptId ? r.attemptId : undefined
+    return examId ? { kind: 'exam', nodeId: examId, ...(attemptId ? { attemptId } : {}) } : null
+  }
   if (r.kind === 'note') {
-    const note = typeof r.note === 'string' ? r.note : ''
-    if (!note) return null
-    // 笔记也被删掉/改过名时这个页签就没有内容可指了（名字就是它的身份）
-    const exists = (node.notes ?? []).some((n) => n.name.toLowerCase() === note.toLowerCase())
-    return exists ? { kind: 'note', nodeId, note, ...v } : null
+    const legacyNote = typeof r.note === 'string' ? r.note : ''
+    const host = byId.get(nodeId)
+    const target = legacyNote
+      ? (host?.notes ?? []).find((n) => n.name.toLowerCase() === legacyNote.toLowerCase())
+      : [...byId.values()].flatMap((n) => n.notes ?? []).find((n) => n.id === nodeId)
+    return target ? { kind: 'note', nodeId: target.id } : null
   }
   if (r.kind === 'super') {
-    const name = typeof r.name === 'string' ? r.name : ''
-    if (!name) return null
-    // 超级文档同理：名字就是身份，Agent 删了它，页签也不该再留
-    const exists = (node.superdocs ?? []).some((n) => n.name.toLowerCase() === name.toLowerCase())
-    return exists ? { kind: 'super', nodeId, name, ...v } : null
+    const legacyName = typeof r.name === 'string' ? r.name : ''
+    const host = byId.get(nodeId)
+    const target = legacyName
+      ? (host?.superdocs ?? []).find((n) => n.name.toLowerCase() === legacyName.toLowerCase())
+      : [...byId.values()].flatMap((n) => n.superdocs ?? []).find((n) => n.id === nodeId)
+    return target ? { kind: 'super', nodeId: target.id } : null
   }
+  const node = byId.get(nodeId)
+  if (!node) return null
+  if (r.kind === 'teach') return { kind: 'teach', nodeId }
   // 工作区内部文件：节点在（上面查过）就收下；文件本身在不在磁盘**不查**——
   // 与本地文件同一条纪律（查存在性要逐个访问磁盘，而这一步在启动的关键路径上），
   // 点开时读不到会由 LocalDoc 说一句「文件不在了」并关掉页签。seg 是判空的全部要求。
   if (r.kind === 'ws') {
     const seg = typeof r.seg === 'string' ? r.seg.trim().replace(/\\/g, '/') : ''
     if (!seg || seg.startsWith('/') || seg.split('/').some((s) => !s || s === '.' || s === '..')) return null
-    return { kind: 'ws', nodeId, seg, ...v }
+    return { kind: 'ws', nodeId, seg }
   }
   return null
 }
@@ -205,23 +304,28 @@ export function normalizeFavorites(
     }
     const nodeId = typeof r.nodeId === 'string' ? r.nodeId : ''
     const node = byId.get(nodeId)
-    if (!node) continue
-    if (r.kind === 'teach') push({ kind: 'teach', nodeId }, at, group)
-    else if (r.kind === 'outline') push({ kind: 'outline', nodeId }, at, group)
+    if (r.kind === 'teach') {
+      if (node) push({ kind: 'teach', nodeId }, at, group)
+    } else if (r.kind === 'outline') push({ kind: 'outline', nodeId }, at, group)
     else if (r.kind === 'note') {
-      const note = typeof r.note === 'string' ? r.note : ''
-      if (note && (node.notes ?? []).some((n) => n.name.toLowerCase() === note.toLowerCase()))
-        push({ kind: 'note', nodeId, note }, at, group)
+      const legacyNote = typeof r.note === 'string' ? r.note : ''
+      const target = legacyNote
+        ? (node?.notes ?? []).find((n) => n.name.toLowerCase() === legacyNote.toLowerCase())
+        : [...byId.values()].flatMap((n) => n.notes ?? []).find((n) => n.id === nodeId)
+      if (target) push({ kind: 'note', nodeId: target.id }, at, group)
     } else if (r.kind === 'super') {
-      const name = typeof r.name === 'string' ? r.name : ''
-      if (name && (node.superdocs ?? []).some((n) => n.name.toLowerCase() === name.toLowerCase()))
-        push({ kind: 'super', nodeId, name }, at, group)
+      const legacyName = typeof r.name === 'string' ? r.name : ''
+      const target = legacyName
+        ? (node?.superdocs ?? []).find((n) => n.name.toLowerCase() === legacyName.toLowerCase())
+        : [...byId.values()].flatMap((n) => n.superdocs ?? []).find((n) => n.id === nodeId)
+      if (target) push({ kind: 'super', nodeId: target.id }, at, group)
     } else if (r.kind === 'exam') {
-      const examId = typeof r.examId === 'string' ? r.examId : ''
-      const attemptId = typeof r.attemptId === 'string' ? r.attemptId : ''
+      const examId =
+        nodeId || (typeof r.examId === 'string' ? r.examId : '')
+      const attemptId = typeof r.attemptId === 'string' && r.attemptId ? r.attemptId : undefined
       const exam = exams.find((e) => e.id === examId)
-      if (examId && attemptId && exam?.attempts.some((a) => a.id === attemptId))
-        push({ kind: 'exam', nodeId, examId, attemptId }, at, group)
+      if (exam && attemptId && !exam.attempts.some((a) => a.id === attemptId)) continue
+      if (exam) push({ kind: 'exam', nodeId: examId, ...(attemptId ? { attemptId } : {}) }, at, group)
     }
   }
   return out

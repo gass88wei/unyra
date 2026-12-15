@@ -27,12 +27,11 @@
  * 由第一个 import 触发，仍然早于所有测试函数——顺序与副作用时机与拆分前一致。
  */
 import { fails, pass } from './agent-ops/harness'
-import { apiNameTests, resourceApiTests, toolTests } from './agent-ops/docs.test'
+import { apiNameTests, toolTests } from './agent-ops/docs.test'
 import { scrollTests } from './agent-ops/reading.test'
 import { examTests, methodAndSdocTests, userInfoTests, workflowTests } from './agent-ops/exam.test'
 import { budgetAndAttachTests, imageTests, staticTests } from './agent-ops/media.test'
 import { cspTests, proxyTests, shortcutTests, themeTokensTests } from './agent-ops/misc.test'
-import { workspaceTests } from './agent-ops/workspace.test'
 
 // 名单检查由文件末尾的总链路调用一次（原先这里又调了一次，两组断言都会重复记账）
 toolTests()
@@ -42,13 +41,11 @@ apiNameTests()
   .then(() => scrollTests())
   .then(() => imageTests())
   .then(() => staticTests())
-  .then(() => resourceApiTests())
   .then(() => budgetAndAttachTests())
   .then(() => examTests())
   .then(() => cspTests())
   .then(() => methodAndSdocTests())
   .then(() => workflowTests())
-  .then(() => workspaceTests())
   .then(() => userInfoTests())
   .then(() => themeTokensTests())
   .then(() => proxyTests())

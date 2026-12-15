@@ -9,7 +9,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
-import { app } from 'electron'
+import { app, nativeTheme } from 'electron'
 import { isUpdateChannel } from '../update-core'
 import { getLocale, t } from '../i18n'
 import { getUserDataDir } from './userData'
@@ -48,14 +48,6 @@ export interface GlobalSettings {
    * 默认正式版——最稳；想要尝鲜的人自己去设置里切（判据与语义见 update-core 的注释）。
    */
   updateChannel: UpdateChannel
-  /**
-   * 内置插件的开关：插件 id → 要不要开（只记被改过的那些，没记的按各自的默认值）。
-   *
-   * 为什么进全局设置：内置插件是编译进包里的代码，属于这台机器上的这个应用，
-   * 不属于任何一份数据目录——用户插件（数据目录里的 .js）的启用清单因此另有其文件，
-   * 见 electron/plugins.ts。
-   */
-  plugins: Record<string, boolean>
   /**
    * 远程公告在本机的状态（要不要自动弹、上次弹时的版本号、读过哪些 id）。
    *
@@ -143,7 +135,8 @@ export const defaultRoot = (): string => getUserDataDir()
  * 启动窗口背景色：按「会话用户 → setting.yaml → appearance.theme」解析成纸色。
  *
  * backgroundColor 在第一帧渲染之前就生效——纯黑这类主题若先开浅色窗、等渲染层
- * 再换色，每次启动都白闪一下。跟随系统按主进程的 nativeTheme 解析成浅 / 深。
+ * 再换色，每次启动都白闪一下。`system` 才按主进程的 nativeTheme 解析成浅 / 深；
+ * 显式主题直接用用户选的那一套。
  * 会话文件、设置文件读不到（新装、未登录、手改损坏）一律回落默认纸色：
  * 这是开窗前的一次尽力而为，不该有任何抛出。
  */
@@ -164,28 +157,36 @@ const THEME_BACKGROUND: Record<string, string> = {
 }
 
 export function startupBackground(): string {
+  return THEME_BACKGROUND[resolveThemeName()] ?? THEME_BACKGROUND.light
+}
+
+/** 这些主题的底色是深的；右键菜单 / 划词浮层要跟着用暗色面（与 src/lib/appearance.ts 的 DARK_THEMES 同组） */
+const DARK_THEME_NAMES = new Set(['dark', 'graphite', 'navy', 'contrast', 'black', 'cyber'])
+
+/**
+ * 当前**应用主题**（不是系统主题）：菜单是应用自己的界面，系统是深色、应用切到
+ * 浅色主题时不该弹出一张黑菜单。读取口径与开窗底色完全一致：会话用户 →
+ * setting.yaml → appearance.theme，system 再按 nativeTheme 解析。
+ */
+function resolveThemeName(): string {
   try {
     const raw = JSON.parse(fs.readFileSync(sessionPath(), 'utf-8')) as { userId?: unknown } | null
     const userId = typeof raw?.userId === 'string' ? raw.userId : ''
-    if (!userId) return THEME_BACKGROUND.light
+    if (!userId) return 'light'
     const settingPath = path.join(currentRoot(), 'users', userId, 'setting.yaml')
     const setting = parseYaml(fs.readFileSync(settingPath, 'utf-8')) as {
       appearance?: { theme?: unknown }
     } | null
     const theme = typeof setting?.appearance?.theme === 'string' ? setting.appearance.theme : 'system'
-    let isDark = false
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const electron = require('electron')
-      isDark = electron?.nativeTheme?.shouldUseDarkColors ?? false
-    } catch {
-      // not in electron
-    }
-    const resolved = theme === 'system' ? (isDark ? 'dark' : 'light') : theme
-    return THEME_BACKGROUND[resolved] ?? THEME_BACKGROUND.light
+    if (theme !== 'system') return theme
+    return nativeTheme.shouldUseDarkColors ? 'dark' : 'light'
   } catch {
-    return THEME_BACKGROUND.light
+    return 'light'
   }
+}
+
+export function currentThemeIsDark(): boolean {
+  return DARK_THEME_NAMES.has(resolveThemeName())
 }
 
 let globalCache: GlobalSettings | null = null
@@ -200,7 +201,6 @@ export function loadGlobal(): GlobalSettings {
   let autoUpdate = true
   // 默认正式版：最稳的那一档；尝鲜要用户自己在设置里明确切过去
   let updateChannel: UpdateChannel = 'stable'
-  const plugins: Record<string, boolean> = {}
   // 公告状态：认不出来的字段一律回落到默认（每次打开都弹、没读过任何一条）
   let notice: NoticeSettings = { ...DEFAULT_NOTICE }
   const raw = readGlobalFile()
@@ -210,11 +210,8 @@ export function loadGlobal(): GlobalSettings {
   if (raw && (raw.uiLocale === 'zh' || raw.uiLocale === 'en')) uiLocale = raw.uiLocale
   if (raw && typeof raw.autoUpdate === 'boolean') autoUpdate = raw.autoUpdate
   if (raw && isUpdateChannel(raw.updateChannel)) updateChannel = raw.updateChannel
-  if (raw && raw.plugins && typeof raw.plugins === 'object') {
-    for (const [id, on] of Object.entries(raw.plugins)) if (typeof on === 'boolean') plugins[id] = on
-  }
   if (raw && raw.notice && typeof raw.notice === 'object') notice = normalizeNotice(raw.notice)
-  globalCache = { version: 1, root, closeBehavior, uiLocale, autoUpdate, updateChannel, plugins, notice }
+  globalCache = { version: 1, root, closeBehavior, uiLocale, autoUpdate, updateChannel, notice }
   return globalCache
 }
 
@@ -350,7 +347,7 @@ export async function setRoot(dir: unknown): Promise<{ ok: boolean; root: string
   }
   try {
     await fsp.mkdir(next, { recursive: true })
-    const probe = path.join(next, '.moji-write-test')
+    const probe = path.join(next, '.unyra-write-test')
     await fsp.writeFile(probe, 'ok', 'utf-8')
     await fsp.rm(probe, { force: true })
   } catch (err) {
@@ -411,30 +408,6 @@ export function setUiLocale(value: unknown): string {
     // 存不下来：本次运行照样按新的来
   }
   return next.uiLocale
-}
-
-/* ---------- 内置插件的开关 ---------- */
-
-/** 内置插件的开关（只含被显式改过的那些 id） */
-export function pluginToggles(): Record<string, boolean> {
-  return { ...loadGlobal().plugins }
-}
-
-/**
- * 改一个内置插件的开关并落盘。开关要重启才生效（理由见 src/lib/plugins），
- * 所以这里只管把状态存对——写不进去就退回原值，免得界面显示的和实际的不一致。
- */
-export function setPluginToggle(id: unknown, enabled: unknown): Record<string, boolean> {
-  const current = loadGlobal().plugins
-  if (typeof id !== 'string' || !id.trim() || typeof enabled !== 'boolean') return { ...current }
-  const next: GlobalSettings = { ...loadGlobal(), plugins: { ...current, [id.trim()]: enabled } }
-  globalCache = next
-  try {
-    persistGlobal()
-  } catch {
-    // 存不下来：本次运行照样按新的来
-  }
-  return { ...next.plugins }
 }
 
 /* ---------- 自动更新开关 ---------- */

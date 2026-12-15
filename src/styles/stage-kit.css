@@ -1,0 +1,389 @@
+/* 互动课堂核心舞台、布局、表面卡片、徽标与动效辅助样式 (stage-kit.css) */
+
+.lesson-stage-wrapper {
+  width: 100%;
+  height: 100%;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background-color: var(--color-paper-deep, #0e1118);
+}
+
+.lesson-stage-canvas {
+  --bg-stage: var(--color-paper, #0f172a);
+  --bg-card: var(--color-card, rgba(24, 30, 44, 0.92));
+  --bg-sunken: var(--color-sunken, rgba(15, 21, 35, 0.55));
+  --bg-inset: var(--color-inset, rgba(30, 38, 56, 0.65));
+  --border-subtle: var(--color-line, rgba(148, 163, 184, 0.22));
+  --border-strong: var(--color-line-strong, rgba(148, 163, 184, 0.38));
+  --text-primary: var(--color-ink-strong, #f8fafc);
+  --text-body: var(--color-ink, #e2e8f0);
+  --text-secondary: var(--color-ink-soft, #94a3b8);
+  --text-muted: var(--color-ink-faint, #64748b);
+  --accent-primary: var(--color-seal, #a8432f);
+  --accent-sky: var(--color-anno-blue, #2f6ea8);
+  --accent-success: var(--color-ok, #5c7a3f);
+  --accent-warn: var(--color-warn, #c08a2d);
+  --accent-purple: var(--color-anno-purple, #7a4fa8);
+  --fx-color: var(--accent-primary);
+  --stage-specular: color-mix(in srgb, #ffffff 14%, transparent);
+  --stage-shadow: 0 18px 44px -18px color-mix(in srgb, var(--color-mask, #000000) 26%, transparent),
+    0 2px 8px color-mix(in srgb, var(--color-mask, #000000) 9%, transparent);
+  --stage-dot: color-mix(in srgb, var(--text-secondary) 14%, transparent);
+
+  background-color: var(--bg-stage);
+  background-image:
+    radial-gradient(ellipse 80% 55% at 50% -10%, color-mix(in srgb, var(--accent-primary) 7%, transparent), transparent 70%),
+    radial-gradient(circle at 1px 1px, var(--stage-dot) 1.2px, transparent 0);
+  background-size: 100% 100%, 32px 32px;
+  color: var(--text-primary);
+  font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+  font-size: 28px;
+  line-height: 1.5;
+  box-sizing: border-box;
+  padding: 56px 80px 120px 80px; /* 底部预留 120px 字幕安全避让区 */
+  user-select: none;
+  border-radius: 18px;
+  box-shadow: 0 28px 72px -18px color-mix(in srgb, var(--color-mask, #000) 35%, transparent);
+  border: 1px solid var(--border-subtle);
+}
+
+.lesson-stage-canvas [data-hidden] {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+.stage-eyebrow {
+  display: inline-block;
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--accent-primary);
+  line-height: 1.2;
+}
+
+.stage-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  margin-bottom: 8px;
+}
+
+.stage-title {
+  font-size: 44px;
+  font-weight: 800;
+  color: var(--text-primary);
+  margin: 0;
+  line-height: 1.18;
+  letter-spacing: -0.025em;
+}
+
+/* 预置布局容器 */
+.stage-center {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 28px;
+  box-sizing: border-box;
+}
+
+.stage-top-title {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  grid-template-rows: auto 1fr;
+  gap: 30px;
+  box-sizing: border-box;
+}
+
+.stage-split {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 44px;
+  align-items: stretch;
+  box-sizing: border-box;
+}
+
+.stage-split-3 {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 32px;
+  align-items: stretch;
+  box-sizing: border-box;
+}
+
+.stage-grid-2x2 {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  gap: 32px;
+  box-sizing: border-box;
+}
+
+/* 建筑感表面底座 (card-glass) */
+.card-glass {
+  position: relative;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 18px;
+  padding: 32px 38px;
+  box-shadow: var(--stage-shadow), inset 0 1px 0 var(--stage-specular);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  overflow: hidden;
+  transition: border-color 0.25s ease, box-shadow 0.25s ease;
+}
+
+.card-tone-sunken {
+  background: var(--bg-sunken);
+  box-shadow: none;
+}
+
+.card-tone-seal {
+  border-top: 3px solid var(--accent-primary);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent-primary) 7%, var(--bg-card)), var(--bg-card) 55%);
+}
+.card-tone-sky {
+  border-top: 3px solid var(--accent-sky);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent-sky) 7%, var(--bg-card)), var(--bg-card) 55%);
+}
+.card-tone-ok {
+  border-top: 3px solid var(--accent-success);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent-success) 7%, var(--bg-card)), var(--bg-card) 55%);
+}
+.card-tone-warn {
+  border-top: 3px solid var(--accent-warn);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent-warn) 8%, var(--bg-card)), var(--bg-card) 55%);
+}
+.card-tone-purple {
+  border-top: 3px solid var(--accent-purple);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent-purple) 7%, var(--bg-card)), var(--bg-card) 55%);
+}
+
+/* 通用 UI 卡片头部与正文 (ui-card) */
+.card-ui-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  margin-bottom: 20px;
+}
+
+.card-ui-title-group {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-width: 0;
+}
+
+.card-ui-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--accent-primary) 12%, var(--bg-sunken));
+  border: 1px solid color-mix(in srgb, var(--accent-primary) 24%, transparent);
+  color: var(--accent-primary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.card-tone-sky .card-ui-icon {
+  color: var(--accent-sky);
+  background: color-mix(in srgb, var(--accent-sky) 12%, var(--bg-sunken));
+  border-color: color-mix(in srgb, var(--accent-sky) 24%, transparent);
+}
+.card-tone-ok .card-ui-icon {
+  color: var(--accent-success);
+  background: color-mix(in srgb, var(--accent-success) 12%, var(--bg-sunken));
+  border-color: color-mix(in srgb, var(--accent-success) 24%, transparent);
+}
+.card-tone-warn .card-ui-icon {
+  color: var(--accent-warn);
+  background: color-mix(in srgb, var(--accent-warn) 12%, var(--bg-sunken));
+  border-color: color-mix(in srgb, var(--accent-warn) 24%, transparent);
+}
+.card-tone-purple .card-ui-icon {
+  color: var(--accent-purple);
+  background: color-mix(in srgb, var(--accent-purple) 12%, var(--bg-sunken));
+  border-color: color-mix(in srgb, var(--accent-purple) 24%, transparent);
+}
+
+.card-ui-title-box {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.card-ui-title {
+  font-size: 31px;
+  font-weight: 800;
+  color: var(--text-primary);
+  margin: 0;
+  line-height: 1.22;
+  letter-spacing: -0.015em;
+}
+
+.card-ui-subtitle {
+  font-size: 19px;
+  color: var(--text-secondary);
+  line-height: 1.35;
+}
+
+.card-ui-body {
+  font-size: 24px;
+  color: var(--text-body);
+  line-height: 1.6;
+  flex: 1;
+}
+
+.card-ui-body p { margin: 0 0 10px 0; }
+.card-ui-body p:last-child { margin-bottom: 0; }
+
+.card-ui-footer {
+  margin-top: 20px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 18px;
+  color: var(--text-muted);
+}
+
+/* 胶囊徽标体系 (ui-badge) */
+.badge-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 15px;
+  border-radius: 999px;
+  font-size: 17px;
+  font-weight: 700;
+  white-space: nowrap;
+  letter-spacing: 0.03em;
+  line-height: 1.2;
+}
+
+.badge-sm {
+  padding: 3px 11px;
+  font-size: 14px;
+}
+
+.badge-seal {
+  --_b: var(--accent-primary);
+  background: color-mix(in srgb, var(--_b) 13%, transparent);
+  color: var(--_b);
+  border: 1px solid color-mix(in srgb, var(--_b) 30%, transparent);
+}
+.badge-sky {
+  --_b: var(--accent-sky);
+  background: color-mix(in srgb, var(--_b) 13%, transparent);
+  color: var(--_b);
+  border: 1px solid color-mix(in srgb, var(--_b) 30%, transparent);
+}
+.badge-ok {
+  --_b: var(--accent-success);
+  background: color-mix(in srgb, var(--_b) 13%, transparent);
+  color: var(--_b);
+  border: 1px solid color-mix(in srgb, var(--_b) 30%, transparent);
+}
+.badge-warn {
+  --_b: var(--accent-warn);
+  background: color-mix(in srgb, var(--_b) 14%, transparent);
+  color: var(--_b);
+  border: 1px solid color-mix(in srgb, var(--_b) 32%, transparent);
+}
+.badge-purple {
+  --_b: var(--accent-purple);
+  background: color-mix(in srgb, var(--_b) 13%, transparent);
+  color: var(--_b);
+  border: 1px solid color-mix(in srgb, var(--_b) 30%, transparent);
+}
+
+.badge-variant-solid {
+  background: var(--_b, var(--accent-primary));
+  color: #ffffff;
+  border-color: transparent;
+}
+.badge-variant-outline {
+  background: transparent;
+  border-width: 1.5px;
+}
+
+.comp-icon {
+  width: 26px;
+  height: 26px;
+  display: inline-block;
+  vertical-align: middle;
+}
+
+/* 舞台特效样式 (highlight / shimmer / ripple / typewriter) */
+.fx-highlight {
+  border-color: var(--fx-color) !important;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--fx-color) 32%, transparent),
+    0 14px 36px -8px color-mix(in srgb, var(--fx-color) 40%, transparent) !important;
+}
+
+.fx-shimmer-host {
+  position: relative !important;
+  overflow: hidden !important;
+}
+
+.fx-shimmer-sheen {
+  position: absolute;
+  inset: -20% auto -20% 0;
+  width: 48%;
+  pointer-events: none;
+  z-index: 20;
+  background: linear-gradient(
+    105deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.06) 30%,
+    rgba(255, 255, 255, 0.32) 50%,
+    rgba(255, 255, 255, 0.06) 70%,
+    transparent 100%
+  );
+  transform: skewX(-18deg);
+}
+
+.fx-ripple-host {
+  position: relative !important;
+}
+
+.fx-ripple-ring {
+  position: absolute;
+  inset: -4px;
+  border-radius: inherit;
+  border: 2.5px solid var(--fx-color, var(--accent-primary));
+  pointer-events: none;
+  z-index: 20;
+}
+
+.fx-typing-caret::after {
+  content: '▍';
+  display: inline-block;
+  margin-left: 2px;
+  color: var(--accent-primary);
+  animation: fx-caret-blink 0.8s steps(2, start) infinite;
+}
+
+@keyframes fx-caret-blink {
+  to { visibility: hidden; }
+}
